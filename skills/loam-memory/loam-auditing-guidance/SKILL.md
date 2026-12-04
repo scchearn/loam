@@ -3,7 +3,7 @@ name: loam::auditing-guidance
 description: "Audit, prune, and improve agent guidance markdown files in repositories. Use when the user asks to check, audit, update, improve, or fix AGENTS.md, CLAUDE.md, or related guidance files. Adds missing commands and gotchas, removes stale entries, deduplicates, and keeps the file small and relevant. Scan for guidance files, evaluate quality against templates, output a quality report, then make targeted updates."
 allowed-tools: Read Glob Grep Bash Edit
 metadata:
-  version: "0.5.0"
+  version: "0.5.1"
   author: scchearn
 ---
 
@@ -12,6 +12,8 @@ metadata:
 Audit, evaluate, and improve agent guidance markdown files across a codebase so future agent sessions have better project context.
 
 **This skill can write to guidance files.** After presenting a quality report, it updates `AGENTS.md`, `CLAUDE.md`, or `.claude.local.md` with targeted improvements and direct stale/duplicate pruning.
+
+Before writing, apply the flow rule in `loam-using/references/hubs.md` `## Flow rule`; while `<native-runtime-command> state` has no `hub_tier`, follow its `## Interim tier rule` (ask once, unknown = restricted). A hub's `AGENTS.md` is a protected path (`## Harness-loaded files`), and memory-map titles leak by name.
 
 ## Workflow
 

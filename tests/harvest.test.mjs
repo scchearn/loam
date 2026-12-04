@@ -1271,3 +1271,41 @@ test('harvest_commit: the default writer wait polls an OpenCode child until idle
     assert.equal(result.memory_commit, 'committed');
   } finally { await ws.cleanup(); }
 });
+
+test('harvest_hub: tick and worker skip a hub workspace with a visible reason and launch nothing', async () => {
+  const ws = await createGitWorkspace();
+  const globalRoot = join(ws.root, '..', 'global');
+  try {
+    await ws.write('.loam-hub.json', '{}\n');
+    let spawns = 0;
+    let launches = 0;
+    let probes = 0;
+    let leases = 0;
+    const tick = await harvestTick({
+      harness: 'claude', payload: { cwd: ws.root, session_id: 'sess-hub' },
+      globalRoot, env: {}, now: 1000, storePath: join(ws.root, 'store.jsonl'),
+      startWorker: async () => { spawns += 1; },
+      measureStore: async () => ({ present: true, size: 999999, mtime_ms: 1 }),
+    });
+    assert.equal(tick.action, 'skip');
+    assert.equal(tick.reason, 'hub_workspace');
+    assert.equal(spawns, 0);
+    const before = ws.commitCount();
+    const run = await runHarvest({
+      harness: 'claude', workspace: ws.root, sessionId: 'sess-hub', globalRoot, env: ws.env,
+      probeFullState: async () => { probes += 1; return { ready: true, state: { wiki_root: ws.wiki, exists: true } }; },
+      acquireLease: async () => { leases += 1; return { status: 'held' }; },
+      backend: { readWindow: async () => ({ records: [] }), locateStore: async () => ({ path: join(ws.root, 'store.jsonl'), kind: 'jsonl' }) },
+      launch: async () => { launches += 1; return { category: null, completion: Promise.resolve({ code: 0 }) }; },
+      readWindow: async () => ({ records: [], boundaryCursor: 0 }),
+    });
+    assert.equal(run.reason, 'nothing_to_do');
+    assert.equal(run.detail, 'hub_workspace');
+    assert.equal(run.memory_commit, 'commit_skipped:hub_workspace');
+    assert.equal(launches, 0);
+    assert.equal(probes + leases, 0, 'hub check runs before lease and runtime probe');
+    assert.equal(ws.commitCount(), before);
+  } finally {
+    await ws.cleanup();
+  }
+});

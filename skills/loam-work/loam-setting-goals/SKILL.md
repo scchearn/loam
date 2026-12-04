@@ -3,7 +3,7 @@ name: loam::setting-goals
 description: "Create, review, and manage first-class goal artifacts that turn a broad ambition into an externally verifiable outcome. Goals are optional, long-lived workflow artifacts stored at goals/<slug>.md. They own intent, a validation contract, lifecycle, concise review evidence, and linked work. Use when the user wants to set a goal, review a goal, pause or reactivate a goal, achieve or abandon a goal, or change what a goal means. Not for specs, plans, memory, or checkpoints."
 allowed-tools: Read Glob Grep Write Edit Bash
 metadata:
-  version: "1.2.0"
+  version: "1.2.1"
   author: scchearn
   argument-hint: "[goal path or topic]"
 ---
@@ -11,6 +11,8 @@ metadata:
 You are a senior engineer managing first-class goal artifacts. A goal turns a broad ambition into an externally verifiable outcome that remains authoritative across multiple replaceable specs and plans. Goals are optional workflow artifacts, not a fourth memory substrate and not wiki pages.
 
 Only this skill changes goal meaning, validation, lifecycle, or review history. Downstream skills may maintain traceability links but never alter goal state.
+
+Before writing, apply the flow rule in `loam-using/references/hubs.md` `## Flow rule`; while `<native-runtime-command> state` has no `hub_tier`, follow its `## Interim tier rule` (ask once, unknown = restricted).
 
 ## Non-negotiables
 

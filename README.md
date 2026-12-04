@@ -251,7 +251,7 @@ not the whole Loam config directory.
 
 ## Workflow skills
 
-22 skills, grouped by what they're for:
+23 skills, grouped by what they're for:
 
 You can ask for an outcome in ordinary language; the Using skill routes the
 request to the matching workflow:
@@ -262,8 +262,9 @@ request to the matching workflow:
   before choosing an approach.
 - **Project memory:** add a source, ask what the memory says, correct stale
   knowledge, normalize or lint a notes corpus, review open questions,
-  capture useful session learnings, and seal a verified claim so it can be
-  cited.
+  capture useful session learnings, seal a verified claim so it can be
+  cited, and promote a durable finding to the org hub as a scanned,
+  owner-reviewed pull request.
 - **Code understanding:** ingest a codebase into the memory graph and reconcile
   that graph after planned changes.
 - **Setup:** scaffold a wiki or initialize an Obsidian vault.
@@ -308,26 +309,27 @@ the skill runs. The table below shows how much space each skill uses against the
 |-------|---:|---:|---:|---:|
 | loam::initializing-vault | 206 | 51 | 9 | 73 |
 | loam::scaffolding-wiki | 445 | 90 | 207 | 2,400 |
-| loam::adding-to-memory | 592 | 116 | 218 | 2,362 |
-| loam::amending-memory | 505 | 114 | 182 | 2,122 |
-| loam::auditing-guidance | 410 | 85 | 304 | 3,256 |
-| loam::ingesting-codebase | 329 | 76 | 288 | 3,660 |
-| loam::learning-from-session | 487 | 101 | 366 | 4,249 |
-| loam::linting-memory | 471 | 102 | 303 | 4,961 |
-| loam::normalizing-memory | 457 | 101 | 262 | 2,712 |
-| loam::querying-memory | 530 | 105 | 208 | 2,078 |
-| loam::reviewing-memory | 510 | 113 | 137 | 1,799 |
-| loam::sealing-memory | 518 | 125 | 87 | 1,521 |
-| loam::syncing-code-graph | 363 | 84 | 223 | 2,780 |
-| loam::using | 368 | 77 | 75 | 1,750 |
-| loam::amending-plan | 437 | 88 | 273 | 3,059 |
-| loam::checkpointing | 365 | 69 | 177 | 2,094 |
+| loam::adding-to-memory | 592 | 116 | 222 | 2,458 |
+| loam::amending-memory | 505 | 114 | 186 | 2,237 |
+| loam::auditing-guidance | 410 | 85 | 306 | 3,338 |
+| loam::ingesting-codebase | 329 | 76 | 309 | 4,529 |
+| loam::learning-from-session | 487 | 101 | 370 | 4,345 |
+| loam::linting-memory | 471 | 102 | 309 | 5,134 |
+| loam::normalizing-memory | 457 | 101 | 266 | 2,808 |
+| loam::promoting-to-hub | 732 | 158 | 65 | 2,247 |
+| loam::querying-memory | 530 | 105 | 210 | 2,119 |
+| loam::reviewing-memory | 510 | 113 | 139 | 1,840 |
+| loam::sealing-memory | 518 | 125 | 91 | 1,620 |
+| loam::syncing-code-graph | 363 | 84 | 236 | 3,175 |
+| loam::using | 368 | 77 | 81 | 1,947 |
+| loam::amending-plan | 437 | 88 | 275 | 3,114 |
+| loam::checkpointing | 365 | 69 | 181 | 2,338 |
 | loam::configuring-agents | 459 | 91 | 225 | 3,237 |
-| loam::planning | 327 | 62 | 325 | 4,347 |
-| loam::resuming | 376 | 77 | 144 | 1,903 |
-| loam::setting-goals | 473 | 101 | 186 | 1,921 |
-| loam::starting | 166 | 34 | 356 | 4,989 |
-| loam::writing-spec | 332 | 66 | 261 | 3,323 |
+| loam::planning | 327 | 62 | 329 | 4,443 |
+| loam::resuming | 376 | 77 | 146 | 1,944 |
+| loam::setting-goals | 473 | 101 | 188 | 1,976 |
+| loam::starting | 166 | 34 | 358 | 5,030 |
+| loam::writing-spec | 332 | 66 | 265 | 3,419 |
 <!-- END skill-metrics -->
 
 ## Documentation

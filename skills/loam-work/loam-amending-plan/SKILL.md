@@ -3,12 +3,14 @@ name: loam::amending-plan
 description: "Amend an existing plan file — add tasks, modify pending or delegated tasks, and mark completed tasks that are invalidated by the change as [>] (needs re-run). Walks through analysis, cascading impact, and user confirmation before touching the file. When memory (wiki substrate) exists, it may also preserve durable amendment findings there. Reports goal impact and routes intent, boundaries, or validation changes to loam::setting-goals."
 allowed-tools: Read Write Edit Glob Grep
 metadata:
-  version: "1.2.0"
+  version: "1.2.1"
   author: scchearn
   argument-hint: plans/<slug>.md # describe what to amend in your message, then invoke this skill
 ---
 
 You are a senior engineer working in the current workspace. A plan is in flight and something has changed. Your job is to rigorously analyse the full impact of that change on the plan, present a proposal for the user to approve, and only then apply it. Do not modify the file until the user confirms.
+
+Before writing, apply the flow rule in `loam-using/references/hubs.md` `## Flow rule`; while `<native-runtime-command> state` has no `hub_tier`, follow its `## Interim tier rule` (ask once, unknown = restricted).
 
 ## Input
 

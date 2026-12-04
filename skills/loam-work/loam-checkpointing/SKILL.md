@@ -3,7 +3,7 @@ name: loam::checkpointing
 description: "Use when pausing, shutting down, handing off, or context-switching active work and future sessions need a compact resumable checkpoint derived from the current session context. Writes a small checkpoint note under wiki/checkpoints/ and then optionally records the user's intended return step. Not for durable learnings capture, wiki correction, or source ingestion."
 allowed-tools: Read Glob Grep Write Edit Bash
 metadata:
-  version: "1.3.1"
+  version: "1.3.2"
   author: scchearn
   argument-hint: "[optional intended return]"
 ---
@@ -11,6 +11,8 @@ metadata:
 You are a senior engineer capturing a durable restart checkpoint for the current workspace. Your job is to write a compact, self-sufficient note that lets a future session pick up the work without reconstructing the whole conversation.
 
 A checkpoint is an operational restart artifact, not a transcript, diary, or durable knowledge note.
+
+Before writing, apply the flow rule in `loam-using/references/hubs.md` `## Flow rule`; while `<native-runtime-command> state` has no `hub_tier`, follow its `## Interim tier rule` (ask once, unknown = restricted).
 
 ## Non-negotiables
 
@@ -41,6 +43,8 @@ If an argument is given, treat it as guidance for what the user expects to do fi
 4. Read `<wiki root>/SCHEMA.md` when present so naming and wiki conventions stay aligned.
 5. Ensure `<wiki root>/checkpoints/` exists. Create it if the wiki root exists but the checkpoints directory does not.
 6. If the workspace is a git repo and `<wiki root>/checkpoints/` is not already ignored, create or append to `<wiki root>/.gitignore` with a `checkpoints/` line. Verify with `git check-ignore -q <wiki root>/checkpoints/` (returns 0 if already ignored, including via inherited/global ignores) — do not grep `.gitignore`, which misses inherited ignores and double-adds on textual variants. The wiki-root-scoped `.gitignore` is self-contained and travels with the wiki if it moves; an unanchored pattern in the workspace `.gitignore` would collide with unrelated `checkpoints/` dirs (e.g. ML model weights). Checkpoints are session state for the current machine, not durable project history; committing them pollutes `git log` with pause/resume noise and floods `git status` every session. A user who wants cross-machine resume via git can remove the entry — but the default is local-only.
+
+**Hub workspaces.** A workspace is a hub when `.loam-hub.json` exists at the git repo root. A hub is shared and reviewed, so a checkpoint must never reach its history. Never edit `.gitignore` (step 6 does not apply) and never commit or stage anything. Run `git check-ignore -q <wiki root>/checkpoints/`. If it fails, append `<wiki-root-relative>/checkpoints/` to the per-clone exclude file at `$(git rev-parse --git-path info/exclude)` (works in worktrees and is never committed), then re-run `check-ignore` to confirm. Write the note only once the path is confirmed ignored; if it is still not ignored, do NOT write the note and tell the user why. Either way, tell the user the hub's `.gitignore` should carry the rule, to be added through the hub's normal review.
 
 Treat `<wiki root>/checkpoints/` as the checkpoint lane for this skill.
 

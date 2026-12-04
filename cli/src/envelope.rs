@@ -2624,6 +2624,10 @@ mod tests {
             "codegraph.rs",
             "enrollment.rs",
             "federation.rs",
+            // Hub check: read-only forge calls through `gh`/`az` children.
+            "hub_check.rs",
+            // Hub lint: `git diff --name-only <ref>...HEAD` for `--changed-from`.
+            "hub_lint.rs",
             "main.rs",
             "provisioning.rs",
             // Seals: `sshsig.rs` and `trust.rs` run the reader's `ssh-keygen`;
@@ -2656,6 +2660,10 @@ mod tests {
             // integration used to assemble. Reads only — it opens no file for
             // writing and the registry connection it takes is read-only.
             "harness.rs",
+            // Reads `<configRoot>/hubs/check.json` only.
+            "hub_check.rs",
+            // Read-only pass over the wiki tree and seal store for the hub gate.
+            "hub_lint.rs",
             "hooks.rs",
             "ipc/unix.rs",
             // Machine-local workspaces store under the config dir; never reads
@@ -2674,6 +2682,8 @@ mod tests {
             "seal/evidence.rs",
             "seal/record.rs",
             "seal/sshsig.rs",
+            // Tier: reads the page; cache writes happen in verify.
+            "seal/tier.rs",
             "seal/trust.rs",
             "seal/lint.rs",
             "seal/verify.rs",

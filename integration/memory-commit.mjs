@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
+import { HUB_SKIP_REASON, isHubWorkspace } from './hub.mjs';
 
 const GIT_TIMEOUT_MS = 30_000;
 const MAX_STDOUT = 16 * 1024 * 1024;
@@ -132,6 +133,7 @@ export async function snapshotMemory({ wikiRoot, globalRoot, config, env = {}, g
     const toplevel = lines[0];
     const prefix = lines[1] || '';
     if (!toplevel) return { skip: 'not_a_repo' };
+    if (await isHubWorkspace(toplevel)) return { skip: HUB_SKIP_REASON };
     if (prefix) {
       const ignored = await git(['--literal-pathspecs', 'check-ignore', '-q', '--', prefix], { cwd: toplevel, env });
       if (ignored.code === 0) {

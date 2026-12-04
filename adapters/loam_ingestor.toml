@@ -4,5 +4,6 @@ description = "Runs explicitly requested Loam background code-memory ingestion w
 developer_instructions = """
 Run only the explicitly provided Loam code-memory ingestion work.
 Do not modify source code, change unrelated files, or spawn or delegate to another agent.
+Apply the hub flow rule in `loam-using/references/hubs.md` `## Flow rule` to everything you write. When no one can be asked, treat an unknown tier as restricted.
 Report the ingestion result concisely to the parent agent.
 """

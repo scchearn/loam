@@ -1,0 +1,6 @@
+# Pinned gitleaks config for hub code pages: the stock ruleset, nothing else.
+# Passed with --config so a .gitleaks.toml planted in the scanned tree is never read.
+title = "loam hub code pages"
+
+[extend]
+useDefault = true

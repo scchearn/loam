@@ -1,0 +1,162 @@
+# Loam hub gate (Azure DevOps). Install as azure-pipelines.yml and attach it as
+# a build-validation branch policy on the authoritative branch; the pipeline
+# name `loam-hub-gate` is the required check. Azure Repos ignores YAML `pr:`
+# triggers, so the branch policy is the trigger and `trigger`/`pr` stay off.
+#
+# BOOTSTRAP ORDER: first commit .gitleaks.toml (from gitleaks.toml) to the
+# authoritative branch, then install this pipeline. The gate reads the config
+# from the PR's base commit and fails closed if it is missing.
+#
+# WHAT PROTECTS THE GATE: a PR build runs the pipeline file from the PR's own
+# merge commit, so a PR can edit this file. Only code-owner review and an ADO
+# path policy (required reviewers on azure-pipelines.yml, .gitleaks.toml and
+# .gitleaksignore) stop a weakened gate; nothing in this file can.
+#
+# Hardening: pinned image, no credential persisted into the checkout, no
+# secrets or variable groups, config and ignore list taken from the base commit
+# (HEAD^1 of the PR merge commit), merge commits scanned, and every step may
+# set no pipeline variable except the two that must.
+# Also enable: "Limit job authorization scope to current project", "Protect
+# access to repositories in YAML pipelines", and disable classic pipelines.
+name: loam-hub-gate
+
+trigger: none
+pr: none
+
+pool:
+  vmImage: ubuntu-24.04
+
+variables:
+  # Pinned runtime release (cli-v<version>); bump through a reviewed PR.
+  LOAM_RUNTIME_VERSION: "1.2.0"
+  LOAM_RUNTIME_TARGET: x86_64-unknown-linux-musl
+  # SHA-256 of the loam-x86_64-unknown-linux-musl asset. PLACEHOLDER until the
+  # release is published; the release fills it from loam-runtime-manifest.json.
+  # The gate refuses to run while it is not 64 hex characters.
+  LOAM_RUNTIME_SHA256: PLACEHOLDER
+  GITLEAKS_VERSION: "8.28.0"
+  GITLEAKS_SHA256: a65b5253807a68ac0cafa4414031fd740aeb55f54fb7e55f386acb52e6a840eb
+
+jobs:
+  - job: loam_hub_gate
+    displayName: loam-hub-gate
+    timeoutInMinutes: 20
+    steps:
+      - checkout: self
+        fetchDepth: 0
+        persistCredentials: false
+
+      - bash: |
+          set -euo pipefail
+          # ADO builds the PR merge commit: its first parent is the target tip.
+          base="$(git rev-parse --verify HEAD^1)"
+          # A PR build must be a merge commit; refuse anything else.
+          git rev-parse --verify -q HEAD^2 > /dev/null || { echo "HEAD is not a merge commit; refusing to run" >&2; exit 1; }
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]] || { echo "could not resolve the PR base commit" >&2; exit 1; }
+          echo "##vso[task.setvariable variable=BASE_SHA]$base"
+        displayName: Resolve base commit
+        target:
+          commands: restricted
+          settableVariables:
+            - BASE_SHA
+
+      - bash: |
+          set -euo pipefail
+          release="https://github.com/scchearn/loam/releases/download/cli-v${LOAM_RUNTIME_VERSION}"
+          [[ "$LOAM_RUNTIME_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "LOAM_RUNTIME_SHA256 is not pinned; set it from the release manifest" >&2; exit 1; }
+          mkdir -p "$AGENT_TEMPDIRECTORY/bin"
+          curl -fsSL -o "$AGENT_TEMPDIRECTORY/loam-runtime-manifest.json" "$release/loam-runtime-manifest.json"
+          expected="$(jq -r --arg t "$LOAM_RUNTIME_TARGET" '.runtimes[] | select(.target == $t) | .sha256' "$AGENT_TEMPDIRECTORY/loam-runtime-manifest.json")"
+          [ "$expected" = "$LOAM_RUNTIME_SHA256" ] || { echo "manifest SHA-256 disagrees with the pinned LOAM_RUNTIME_SHA256" >&2; exit 1; }
+          curl -fsSL -o "$AGENT_TEMPDIRECTORY/bin/loam" "$release/loam-${LOAM_RUNTIME_TARGET}"
+          echo "$LOAM_RUNTIME_SHA256  $AGENT_TEMPDIRECTORY/bin/loam" | sha256sum -c -
+          chmod +x "$AGENT_TEMPDIRECTORY/bin/loam"
+          echo "##vso[task.setvariable variable=LOAM_BIN]$AGENT_TEMPDIRECTORY/bin/loam"
+        displayName: Install pinned loam runtime
+        target:
+          commands: restricted
+          settableVariables:
+            - LOAM_BIN
+
+      - bash: |
+          set -euo pipefail
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "BASE_SHA is not a 40-hex commit; refusing to run" >&2; exit 1; }
+          # Only hub, memory, markdown and seals run. The guidance and work domains are
+          # deliberately excluded: their findings are advisory and not a merge gate.
+          fail=0
+          for domain in hub memory markdown seals; do
+            args=(--only "$domain")
+            [ "$domain" = hub ] && args+=(--changed-from "$BASE_SHA")
+            out="$AGENT_TEMPDIRECTORY/lint-$domain.jsonl"
+            rc=0
+            "$LOAM_BIN" lint "${args[@]}" "$PWD" > "$out" 2> "$AGENT_TEMPDIRECTORY/lint-$domain.err" || rc=$?
+            # stderr can quote page text too: filter it before it reaches the log.
+            sed 's/##vso\[/##[blocked]/g; s/::/: :/g' "$AGENT_TEMPDIRECTORY/lint-$domain.err" >&2
+            if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ]; then
+              echo "lint $domain exited $rc" >&2
+              fail=1
+              continue
+            fi
+            if grep -qE '"severity":"error"|"rule":"(SEL002|SEL004|HUB[A-Za-z0-9_]*)"' "$out"; then
+              # Findings quote page text: neutralise CI log commands before printing.
+              grep -E '"severity":"error"|"rule":"(SEL002|SEL004|HUB[A-Za-z0-9_]*)"' "$out" | sed 's/##vso\[/##[blocked]/g; s/::/: :/g'
+              fail=1
+            fi
+          done
+          exit "$fail"
+        displayName: Lint (errors, SEL002, SEL004 and every HUB rule fail)
+        target:
+          commands: restricted
+          settableVariables: none
+
+      - bash: |
+          set -euo pipefail
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL -o "$AGENT_TEMPDIRECTORY/$archive" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$archive"
+          echo "$GITLEAKS_SHA256  $AGENT_TEMPDIRECTORY/$archive" | sha256sum -c -
+          mkdir -p "$AGENT_TEMPDIRECTORY/gitleaks"
+          tar -xzf "$AGENT_TEMPDIRECTORY/$archive" -C "$AGENT_TEMPDIRECTORY/gitleaks" gitleaks
+        displayName: Install pinned gitleaks
+        target:
+          commands: restricted
+          settableVariables: none
+
+      - bash: |
+          set -euo pipefail
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "BASE_SHA is not a 40-hex commit; refusing to run" >&2; exit 1; }
+          # A PR-supplied `-diff` attribute would hide added lines from git diff.
+          echo '* !diff' >> "$(git rev-parse --git-dir)/info/attributes"
+          # Never print the matched lines: they are attacker-controlled log text.
+          if git diff "$BASE_SHA"...HEAD | grep '^+' | grep -qF 'gitleaks:allow'; then
+            echo "gitleaks:allow is not permitted in a hub" >&2
+            exit 1
+          fi
+        displayName: Reject gitleaks:allow in the PR range
+        target:
+          commands: restricted
+          settableVariables: none
+
+      - bash: |
+          set -euo pipefail
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "BASE_SHA is not a 40-hex commit; refusing to run" >&2; exit 1; }
+          echo '* !diff' >> "$(git rev-parse --git-dir)/info/attributes"
+          # Config and ignore list come from the base commit, never from the PR head.
+          git show "$BASE_SHA:.gitleaks.toml" > "$AGENT_TEMPDIRECTORY/gitleaks.toml" || {
+            echo "base commit has no .gitleaks.toml; commit it before installing the gate" >&2
+            exit 1
+          }
+          git show "$BASE_SHA:.gitleaksignore" > "$AGENT_TEMPDIRECTORY/gitleaksignore" 2>/dev/null || : > "$AGENT_TEMPDIRECTORY/gitleaksignore"
+          # Scan a bare clone so no worktree file (.gitleaksignore, .gitattributes) applies.
+          git clone -q --bare . "$AGENT_TEMPDIRECTORY/pr.git"
+          [ "$(git -C "$AGENT_TEMPDIRECTORY/pr.git" rev-parse HEAD)" = "$(git rev-parse HEAD)" ] || { echo "bare clone HEAD differs from the checkout" >&2; exit 1; }
+          echo '* !diff' >> "$AGENT_TEMPDIRECTORY/pr.git/info/attributes"
+          "$AGENT_TEMPDIRECTORY/gitleaks/gitleaks" git \
+            --config "$AGENT_TEMPDIRECTORY/gitleaks.toml" \
+            --gitleaks-ignore-path "$AGENT_TEMPDIRECTORY/gitleaksignore" \
+            --ignore-gitleaks-allow \
+            --log-opts "-m $BASE_SHA..HEAD" \
+            --redact --no-banner "$AGENT_TEMPDIRECTORY/pr.git"
+        displayName: Secret scan of the PR range
+        target:
+          commands: restricted
+          settableVariables: none

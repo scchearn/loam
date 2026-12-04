@@ -372,3 +372,59 @@ test('memory_commit: a summary function receives the written set', async () => {
     assert.equal(ws.git(['log', '-1', '--format=%s']).trim(), 'loam(harvest): 1 files');
   } finally { await ws.cleanup(); }
 });
+
+test('memory_commit: a hub workspace (.loam-hub.json at the repo root) never receives a commit', async () => {
+  await withWorkspace(async (ws) => {
+    await ws.write('.loam-hub.json', '{}\n');
+    ws.git(['add', '-A']);
+    ws.git(['commit', '-q', '-m', 'hub marker']);
+    const { snapshot, commit } = await run(ws)();
+    assert.deepEqual(snapshot, { skip: 'hub_workspace' });
+    await ws.write('wiki/topics/new.md', '# New\n');
+    const before = ws.commitCount();
+    const result = await commit();
+    assert.equal(result.memory_commit, 'commit_skipped:hub_workspace');
+    assert.equal(ws.commitCount(), before);
+    assert.match(ws.git(['status', '--porcelain']), /wiki\/topics\/new\.md/);
+  });
+});
+
+test('isHubWorkspace: only the marker at the git root counts, from any subdirectory', async () => {
+  const { isHubWorkspace } = await import('../integration/hub.mjs');
+  await withWorkspace(async (ws) => {
+    assert.equal(await isHubWorkspace(ws.root), false);
+    assert.equal(await isHubWorkspace(ws.wiki), false);
+    await ws.write('.loam-hub.json', '{}\n');
+    assert.equal(await isHubWorkspace(ws.root), true);
+    assert.equal(await isHubWorkspace(ws.wiki), true);
+    assert.equal(await isHubWorkspace(join(ws.root, 'missing', 'dir')), true);
+  });
+});
+
+test('isHubWorkspace: a linked worktree (.git file) of a hub and a nested repo inside a hub', async () => {
+  const { isHubWorkspace } = await import('../integration/hub.mjs');
+  const { mkdir } = await import('node:fs/promises');
+  await withWorkspace(async (ws) => {
+    await ws.write('.loam-hub.json', '{}\n');
+    ws.git(['add', '-A']);
+    ws.git(['commit', '-q', '-m', 'hub marker']);
+    const wt = join(await ws.tempDir('wt'), 'linked');
+    ws.git(['worktree', 'add', '-q', '-b', 'linked', wt]);
+    assert.equal(await isHubWorkspace(wt), true, 'linked worktree carries the committed marker');
+    // A nested repo has its own git root, so the outer hub marker does not apply to it.
+    const nested = join(ws.root, 'vendor', 'nested');
+    await mkdir(nested, { recursive: true });
+    ws.git(['init', '-q'], { cwd: nested });
+    assert.equal(await isHubWorkspace(nested), false);
+    await ws.write('vendor/nested/.loam-hub.json', '{}\n');
+    assert.equal(await isHubWorkspace(nested), true);
+  });
+});
+
+test('checkpointing contract: the skill routes hub workspaces to an ignored path and never commits', async () => {
+  const text = await readFile(new URL('../skills/loam-work/loam-checkpointing/SKILL.md', import.meta.url), 'utf8');
+  assert.match(text, /\.loam-hub\.json/);
+  assert.match(text, /info\/exclude/);
+  assert.match(text, /do NOT write the note/);
+  assert.match(text, /Never edit `\.gitignore`/);
+});

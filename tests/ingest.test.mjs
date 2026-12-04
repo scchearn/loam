@@ -130,6 +130,20 @@ test('boundary gate defaults off without an environment override or config file'
   await assert.rejects(() => realpath(join(globalRoot, 'config.json')), (error) => error.code === 'ENOENT');
 });
 
+test('boundary gate skips a hub workspace even when background ingest is opted in', async () => {
+  const ws = await createGitWorkspace();
+  const globalRoot = join(await ws.tempDir('global-parent'), 'global');
+  try {
+    await ws.write('.loam-hub.json', '{}\n');
+    const result = await gate({ harness: 'claude', payload: { cwd: ws.root }, globalRoot, env: { ...ON } });
+    assert.equal(result.action, 'skip');
+    assert.equal(result.reason, 'nothing_to_do');
+    assert.equal(result.detail, 'hub_workspace');
+  } finally {
+    await ws.cleanup();
+  }
+});
+
 test('explicitly disabled boundary gate rejects before creating state or probing native runtime', async () => {
   const workspace = await mkdtemp(join(tmpdir(), 'loam-gate-disabled-'));
   const globalRoot = join(await mkdtemp(join(tmpdir(), 'loam-gate-disabled-parent-')), 'missing-global');

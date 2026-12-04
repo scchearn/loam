@@ -12,6 +12,7 @@ pub mod policy;
 pub mod record;
 pub mod sshsig;
 pub mod status;
+pub mod tier;
 pub mod trust;
 pub mod verdict;
 pub mod verify;
@@ -53,13 +54,14 @@ pub fn run(mut args: impl Iterator<Item = String>) -> i32 {
         Some("carry") => carry::run(args),
         Some("verify") => verify_command(args),
         Some("status") => status_command(args),
+        Some("tier") => tier::run(args),
         _ => usage(),
     }
 }
 
 fn usage() -> i32 {
     eprintln!(
-        "Usage:\n  loam seal hash <file> <anchor>\n  loam seal attest <page>#^<anchor> --level <l> --claim <text> --evidence <kind:ref>... (see `loam seal attest` for the optional flags)\n  loam seal mark <id> dispute|demote|supersede|retract --reason <text> [--to <level>]\n  loam seal carry <id>\n  loam seal verify [<page>[#^anchor]] [--json] [--now <stamp>]\n  loam seal status [--json] [--now <stamp>]\n  loam seal trust init|add <principal> <pubkey>|show"
+        "Usage:\n  loam seal hash <file> <anchor>\n  loam seal attest <page>#^<anchor> --level <l> --claim <text> --evidence <kind:ref>... (see `loam seal attest` for the optional flags)\n  loam seal mark <id> dispute|demote|supersede|retract --reason <text> [--to <level>]\n  loam seal carry <id>\n  loam seal verify [<page>[#^anchor]] [--json] [--now <stamp>]\n  loam seal status [--json] [--now <stamp>]\n  loam seal tier <page> [--json]\n  loam seal trust init|add <principal> <pubkey>|show"
     );
     EXIT_USAGE
 }

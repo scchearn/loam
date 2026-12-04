@@ -1,0 +1,5 @@
+# Install as .gitattributes. log.md is append-mostly; union merge keeps both
+# sides' lines when two promotion branches touch it. The index is not unioned:
+# a regenerated or reordered line would silently duplicate.
+wiki/log.md merge=union
+* text=auto eol=lf
