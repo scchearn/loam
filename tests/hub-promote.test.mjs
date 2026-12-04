@@ -11,7 +11,8 @@ import { fileURLToPath } from 'node:url';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const SKILL = join(root, 'skills', 'loam-memory', 'loam-promoting-to-hub');
 const S = (name) => join(SKILL, 'scripts', name);
-const DAY = new Date().toISOString().slice(0, 10).replaceAll('-', '');
+// Local date: promote.sh names the branch with `date +%Y%m%d` (local time), not UTC.
+const DAY = (() => { const d = new Date(); return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`; })();
 
 const runtime = ['target/release/loam', 'target/debug/loam'].map((p) => join(root, p)).find(existsSync);
 const have = (cmd) => spawnSync(cmd, ['--version'], { stdio: 'ignore' }).status === 0;
