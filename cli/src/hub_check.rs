@@ -525,8 +525,19 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn classify(stderr: &str) -> Fail {
-    let lower = stderr.to_ascii_lowercase();
+/// Classifies a failed call from everything it printed. `gh api` writes its
+/// summary to stderr and the forge's JSON error body to stdout, so both are
+/// read; whitespace (including CRLF and wrapped lines) is collapsed first.
+fn classify_output(stderr: &str, stdout: &str) -> Fail {
+    classify(&format!("{stderr}\n{stdout}"))
+}
+
+fn classify(output: &str) -> Fail {
+    let lower = output
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     if lower.contains("upgrade to github")
         || lower.contains("to enable this feature")
         || lower.contains("upgrade your plan")
@@ -659,7 +670,10 @@ impl Tool {
         if status.success() {
             String::from_utf8(out).map_err(|_| Fail::Unavailable("the forge reply was not UTF-8"))
         } else {
-            Err(classify(&String::from_utf8_lossy(&err)))
+            Err(classify_output(
+                &String::from_utf8_lossy(&err),
+                &String::from_utf8_lossy(&out),
+            ))
         }
     }
 }
@@ -3424,6 +3438,46 @@ fn read_config(path: &Path) -> Result<Config, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failures_classify_whatever_the_line_endings_or_stream() {
+        let gated = "Upgrade to GitHub Pro or make this repository public to enable this feature.";
+        // stderr, LF.
+        assert_eq!(
+            classify_output(&format!("gh: {gated} (HTTP 403)\n"), ""),
+            Fail::PlanGated
+        );
+        // stderr, CRLF, message wrapped across lines.
+        assert_eq!(
+            classify_output(
+                "gh: Upgrade to GitHub Pro or make this\r\nrepository public to enable this feature.\r\n(HTTP 403)\r\n",
+                ""
+            ),
+            Fail::PlanGated
+        );
+        // Only the JSON body on stdout carries the message.
+        assert_eq!(
+            classify_output(
+                "gh: HTTP 403\r\n",
+                &format!("{{\"message\":\"{gated}\",\"status\":\"403\"}}\r\n")
+            ),
+            Fail::PlanGated
+        );
+        // Plain refusals stay token problems.
+        assert_eq!(
+            classify_output("gh: Resource not accessible (HTTP 403)\r\n", "{}"),
+            Fail::Denied
+        );
+        assert_eq!(classify_output("HTTP 401\r\n", ""), Fail::Denied);
+        assert_eq!(
+            classify_output("gh: Not Found (HTTP 404)\r\n", ""),
+            Fail::Missing
+        );
+        assert_eq!(
+            classify_output("boom", ""),
+            Fail::Unavailable("the forge returned an error")
+        );
+    }
 
     #[test]
     fn protected_paths_embed_is_not_empty() {

@@ -85,7 +85,12 @@ if (Test-Path "$d\$key.json") {
   exit 0
 }
 foreach ($f in @("$d\$key.status", "$d\default.status")) {
-  if (Test-Path $f) { [Console]::Error.WriteLine("error (HTTP " + (Get-Content -Raw $f).Trim() + ")"); exit 1 }
+  if (Test-Path $f) {
+    $m = ''
+    if (Test-Path "$d\$key.msg") { $m = (Get-Content -Raw "$d\$key.msg").Trim() }
+    [Console]::Error.WriteLine("error $m (HTTP " + (Get-Content -Raw $f).Trim() + ")")
+    exit 1
+  }
 }
 [Console]::Error.WriteLine("Not Found (HTTP 404)")
 exit 1
