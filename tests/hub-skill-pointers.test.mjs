@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
-import { dirname, join, relative } from 'node:path';
+import { basename, dirname, join, relative } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -42,7 +42,7 @@ async function walk(dir) {
   return out;
 }
 
-const skills = (await walk(skillsRoot)).map((p) => ({ path: p, name: p.split('/').at(-2) }));
+const skills = (await walk(skillsRoot)).map((p) => ({ path: p, name: basename(dirname(p)) }));
 
 test('every skill is covered by a pointer set or the allowlist', () => {
   for (const { name } of skills) {

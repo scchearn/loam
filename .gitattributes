@@ -12,3 +12,18 @@ cli/tests/fixtures/seal-canon/cr.md -text
 skills/loam-using/scripts/*.sh text eol=lf
 skills/loam-using/scripts/*.ps1 text eol=lf
 cli/tests/fixtures/hub_default_lint.jsonl text eol=lf
+# Hub phase 1: tests compare these byte-for-byte or line-anchored (autocrlf on Windows CI broke them).
+# Product parsers (hub_check.rs, gen-hub-codeowners.*) already tolerate CRLF in protected-paths.txt.
+*.sh text eol=lf
+*.awk text eol=lf
+bin/*.ps1 text eol=lf
+bin/hub-evals.sh text eol=lf
+docs/hub/templates/** text eol=lf
+docs/hub-*.md text eol=lf
+skills/loam-using/references/** text eol=lf
+skills/loam-memory/loam-promoting-to-hub/** text eol=lf
+skills/loam-memory/loam-querying-memory/evals/** text eol=lf
+skills/**/SKILL.md text eol=lf
+skills/**/scripts/*.ps1 text eol=lf
+skills/**/scripts/*.sh text eol=lf
+skills/**/scripts/*.toml text eol=lf

@@ -121,7 +121,8 @@ test('the runner never installs a skill evals or tests directory into the worksp
   assert.match(sh, /rm -rf "\$ws\/\.claude\/skills\/\$\(basename "\$d"\)\/evals" "\$ws\/\.claude\/skills\/\$\(basename "\$d"\)\/tests"/u);
 });
 
-test('the injected envelope mirrors the real session-start frame', async () => {
+test('the injected envelope mirrors the real session-start frame',
+  { skip: process.platform === 'win32' ? 'bin/hub-evals.sh is a bash dev runner (Linux/macOS); sed cannot take backslash paths' : false }, async () => {
   const ws = await mkdtemp(join(tmpdir(), 'loam-hubeval-test-'));
   try {
     await mkdir(join(ws, '.claude', 'skills'), { recursive: true });

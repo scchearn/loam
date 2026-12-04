@@ -56,7 +56,7 @@ if [ -f "$d/hang-tree" ]; then sleep 60 & echo $! > "$d/grandchild.pid"; wait; f
   if [ -f "$d/$key.fail" ]; then echo "error (HTTP 502)" >&2; exit 1; fi
   exit 0
 fi
-if [ -f "$d/$key.status" ]; then echo "error (HTTP $(cat "$d/$key.status"))" >&2; exit 1; fi
+if [ -f "$d/$key.status" ]; then echo "error $(cat "$d/$key.msg" 2>/dev/null) (HTTP $(cat "$d/$key.status"))" >&2; exit 1; fi
 if [ -f "$d/default.status" ]; then echo "error (HTTP $(cat "$d/default.status"))" >&2; exit 1; fi
 echo "Not Found (HTTP 404)" >&2
 exit 1
@@ -104,6 +104,16 @@ exit 1
     fn gh_fail_after(&self, path: &str, partial: &str) {
         self.gh(path, partial);
         fs::write(self.data().join(format!("{}.fail", sanitize(path))), "").unwrap();
+    }
+
+    /// The 403 GitHub returns for a feature the organization's plan lacks.
+    fn gh_plan_gated(&self, path: &str) {
+        self.gh_status(path, 403);
+        fs::write(
+            self.data().join(format!("{}.msg", sanitize(path))),
+            "Upgrade to GitHub Pro or make this repository public to enable this feature.",
+        )
+        .unwrap();
     }
 
     fn gh_status(&self, path: &str, code: u16) {
@@ -237,7 +247,7 @@ fn github_org(w: &World) {
     w.gh("user", r#"{"login":"admin1"}"#);
     w.gh(
         "repos/orgx/hub",
-        r#"{"private":true,"allow_forking":false,"delete_branch_on_merge":true,"permissions":{"admin":true}}"#,
+        r#"{"private":true,"default_branch":"main","allow_forking":false,"delete_branch_on_merge":true,"permissions":{"admin":true}}"#,
     );
     w.gh("repos/orgx/hub/branches/main/protection", PROTECTION);
     w.gh(
@@ -407,11 +417,11 @@ fn github_repo_flags_and_protection_404_depend_on_admin_rights() {
     for (name, body) in [
         (
             "forks-disabled",
-            r#"{"private":true,"allow_forking":true,"delete_branch_on_merge":true,"permissions":{"admin":true}}"#,
+            r#"{"private":true,"default_branch":"main","allow_forking":true,"delete_branch_on_merge":true,"permissions":{"admin":true}}"#,
         ),
         (
             "delete-branch-on-merge",
-            r#"{"private":true,"allow_forking":false,"delete_branch_on_merge":false,"permissions":{"admin":true}}"#,
+            r#"{"private":true,"default_branch":"main","allow_forking":false,"delete_branch_on_merge":false,"permissions":{"admin":true}}"#,
         ),
     ] {
         let w = World::new();
@@ -438,7 +448,7 @@ fn github_repo_flags_and_protection_404_depend_on_admin_rights() {
     let w = World::new();
     github_org(&w);
     remove(&w);
-    w.gh("repos/orgx/hub", r#"{"private":true,"allow_forking":false,"delete_branch_on_merge":true,"permissions":{"admin":false}}"#);
+    w.gh("repos/orgx/hub", r#"{"private":true,"default_branch":"main","allow_forking":false,"delete_branch_on_merge":true,"permissions":{"admin":false}}"#);
     let o = w.run(&["check"]);
     assert_eq!(code(&o), 3, "{}", out(&o));
     assert!(out(&o).contains("[unknown] branch-protection"));
@@ -1184,7 +1194,11 @@ fn azure_common(w: &World, config: &str) {
         r#"{"authenticatedUser":{"properties":{"Account":{"$value":"admin@example.invalid"}}}}"#,
     );
     w.az("core", "projects", r#"{"id":"P1","visibility":"private"}"#);
-    w.az("git", "repositories", r#"{"id":"R1"}"#);
+    w.az(
+        "git",
+        "repositories",
+        r#"{"id":"R1","defaultBranch":"refs/heads/main"}"#,
+    );
 }
 
 const SETTINGS_OK: &str = r#"{"enforceJobAuthScope":true,"enforceJobAuthScopeForReleases":true,"enforceReferencedRepoScopedToken":true,"disableClassicBuildPipelineCreation":true,"disableClassicReleasePipelineCreation":true}"#;
@@ -1984,6 +1998,161 @@ fn azure_engagement_is_unknown_unless_it_opts_into_required_prs() {
     assert!(out(&o).contains("[drift] pr-required"));
 }
 
+// ------------------------------------------- plan-gated features, default branch
+
+#[test]
+fn plan_gated_protection_and_rulesets_are_drift_but_other_403s_stay_unknown() {
+    let w = World::new();
+    github_org(&w);
+    w.gh_plan_gated("repos/orgx/hub/branches/main/protection");
+    w.gh_plan_gated("repos/orgx/hub/rules/branches/main");
+    let o = w.run(&["check"]);
+    let stdout = out(&o);
+    assert_eq!(code(&o), 2, "{stdout}");
+    for name in [
+        "enforce-admins",
+        "code-owner-review",
+        "dismiss-stale-approvals",
+        "last-push-approval",
+        "strict-up-to-date",
+        "no-force-push",
+        "no-deletion",
+        "required-approvals",
+        "required-checks",
+        "no-pr-bypass",
+        "ruleset-bypass",
+        "ruleset-target",
+    ] {
+        assert!(
+            stdout.contains(&format!("[drift] {name}")),
+            "{name}: {stdout}"
+        );
+    }
+    assert!(
+        stdout.contains("upgrade to GitHub Team or Enterprise"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("[unknown]"), "{stdout}");
+    // Rulesets alone can be the gated feature.
+    let w = World::new();
+    github_org(&w);
+    w.gh_plan_gated("repos/orgx/hub/rules/branches/main");
+    let o = w.run(&["check"]);
+    assert_eq!(code(&o), 2);
+    assert!(out(&o).contains("[drift] ruleset-bypass"));
+    // A plain 403 is still a token problem, not a plan problem.
+    let w = World::new();
+    github_org(&w);
+    w.gh_status("repos/orgx/hub/branches/main/protection", 403);
+    w.gh_status("repos/orgx/hub/rules/branches/main", 403);
+    let o = w.run(&["check"]);
+    assert_eq!(code(&o), 3, "{}", out(&o));
+    assert!(out(&o).contains("[unknown] enforce-admins"));
+    assert!(!out(&o).contains("[drift]"));
+}
+
+#[test]
+fn the_default_branch_comes_from_the_repo_when_not_configured() {
+    // The repo's default is `trunk`: every branch-scoped read uses it.
+    let w = World::new();
+    github_org(&w);
+    w.gh(
+        "repos/orgx/hub",
+        r#"{"private":true,"default_branch":"trunk","allow_forking":false,"delete_branch_on_merge":true,"permissions":{"admin":true}}"#,
+    );
+    w.gh("repos/orgx/hub/branches/trunk/protection", PROTECTION);
+    w.gh(
+        "repos/orgx/hub/rules/branches/trunk",
+        r#"[{"ruleset_id":7}]"#,
+    );
+    w.gh(
+        "repos/orgx/hub/codeowners/errors?ref=trunk",
+        r#"{"errors":[]}"#,
+    );
+    w.gh(
+        "repos/orgx/hub/contents/.github/CODEOWNERS?ref=trunk",
+        &format!("* @orgx/owners\n{}", codeowners_rules("@orgx/owners")),
+    );
+    let o = w.run(&["check"]);
+    assert_eq!(code(&o), 0, "{}", out(&o));
+    assert!(!w.calls().contains("branches/main"), "{}", w.calls());
+    // An explicit branch wins over the repo's default.
+    w.config(&ORG_CONFIG.replace(r#""admin_account""#, r#""branch":"main","admin_account""#));
+    assert_eq!(code(&w.run(&["check"])), 0);
+    assert!(w.calls().contains("branches/main"));
+
+    // No default_branch in the reply: unknown for every branch-scoped check,
+    // while branch-independent settings are still judged.
+    let w = World::new();
+    github_org(&w);
+    w.gh(
+        "repos/orgx/hub",
+        r#"{"private":true,"allow_forking":true,"delete_branch_on_merge":true,"permissions":{"admin":true}}"#,
+    );
+    let o = w.run(&["check"]);
+    let stdout = out(&o);
+    assert_eq!(code(&o), 2, "{stdout}");
+    assert!(stdout.contains("[drift] forks-disabled"));
+    for name in ["branch-protection", "ruleset-bypass", "codeowners-rules"] {
+        assert!(
+            stdout.contains(&format!("[unknown] {name}")),
+            "{name}: {stdout}"
+        );
+    }
+    assert!(!w.calls().contains("protection"));
+    // The repo read itself failing is unknown too.
+    let w = World::new();
+    github_org(&w);
+    w.gh_status("repos/orgx/hub", 403);
+    let o = w.run(&["check"]);
+    assert_eq!(code(&o), 3, "{}", out(&o));
+    assert!(out(&o).contains("[unknown] branch-protection"));
+}
+
+#[test]
+fn the_azure_default_branch_comes_from_the_repo() {
+    let w = World::new();
+    azure_org(&w);
+    w.az(
+        "git",
+        "repositories",
+        r#"{"id":"R1","defaultBranch":"refs/heads/trunk"}"#,
+    );
+    // Policies scoped to `main` do not apply to the real default branch.
+    let o = w.run(&["check"]);
+    assert_eq!(code(&o), 2, "{}", out(&o));
+    w.az(
+        "policy",
+        "Configurations",
+        &policies(MIN_OK, BUILD_OK, &[REQ_ALL.to_owned()])
+            .replace("refs/heads/main", "refs/heads/trunk"),
+    );
+    // The branch ACL token is the hub branch's, not main's.
+    w.az(
+        "Security",
+        "AccessControlLists",
+        &acls(&[
+            acl("repoV2/P1/R1", None, &[ace(G1, 8, 0)]),
+            acl(
+                "repoV2/P1/R1/refs/heads/7400720075006e006b00",
+                None,
+                &[ace(G1, 0, 8)],
+            ),
+        ]),
+    );
+    assert_eq!(code(&w.run(&["check"])), 0);
+    // No default branch in the reply: unknown, and nothing else guessed.
+    w.az("git", "repositories", r#"{"id":"R1"}"#);
+    let o = w.run(&["check"]);
+    assert_eq!(code(&o), 3, "{}", out(&o));
+    assert!(out(&o).contains("[unknown] default-branch"));
+    // A restricted hub does not need a branch.
+    let w = World::new();
+    azure_restricted(&w);
+    w.az("git", "repositories", r#"{"id":"R1"}"#);
+    assert_eq!(code(&w.run(&["check"])), 0);
+}
+
 // -------------------------------------------------------------- config, CLI
 
 #[test]
@@ -2003,7 +2172,7 @@ fn check_json_round_trips_through_the_real_parser() {
         break_glass: vec!["root".to_owned()],
         admin_account: "admin".to_owned(),
         owners: Some("@o/owners".to_owned()),
-        branch: "release/1".to_owned(),
+        branch: Some("release/1".to_owned()),
         mode: Mode::FullReview,
         high_stakes_paths: Vec::new(),
         engagement_requires_pr: false,
@@ -2018,6 +2187,10 @@ fn check_json_round_trips_through_the_real_parser() {
             hubs: vec![
                 hub("a", Tier::Org, Forge::Github, "o/r"),
                 hub("b", Tier::Restricted, Forge::AzureDevops, "org/proj/repo"),
+                Hub {
+                    branch: None,
+                    ..hub("d", Tier::Org, Forge::Github, "o/r2")
+                },
                 Hub {
                     mode: Mode::StakesLine,
                     high_stakes_paths: vec!["/wiki/policies/".to_owned()],

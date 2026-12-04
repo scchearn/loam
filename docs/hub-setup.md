@@ -142,7 +142,7 @@ No account may bypass the gate on the org hub, including the person who set it u
 
 `tier` is `org`, `engagement` or `restricted`; `forge` is `github` or `azure-devops`. Optional fields:
 
-- `host` and `branch` (default `main`; a branch with `/` is percent-encoded in URLs).
+- `host` and `branch`. Without `branch` the check audits the repository's own default branch (GitHub `default_branch`, Azure DevOps `defaultBranch`), read from the forge; if that cannot be read, every branch-scoped check is `unknown`. A branch with `/` is percent-encoded in URLs.
 - `owners`: on GitHub the owners handle CODEOWNERS must name (`@org/team`; for an engagement hub, the team allowed to bypass the push ruleset); on Azure DevOps the owners group that must be the required reviewer and the only group holding "Edit policies" (a bare name matches the group name; `[project]\\name` must match in full). An org hub without `owners` reports `unknown` for these.
 - `mode` (`full-review`, the default, or `stakes-line`) and `high_stakes_paths` (with `stakes-line`).
 - `engagement_requires_pr` (Azure DevOps engagement hubs).
@@ -151,6 +151,8 @@ No account may bypass the gate on the org hub, including the person who set it u
 For a restricted hub the computed reader set must equal `readers` plus `break_glass`. Reader names are logins (case-insensitive), plus `key:<title>` for a deploy key and `app:<slug>` for an app installation that can read the repo; use those forms in `readers` or `break_glass` if such a principal is intended. On Azure DevOps use the account name (UPN).
 
 ### Results and exit codes
+
+On GitHub, branch protection and rulesets on a private repository need a paid plan (GitHub Team or Enterprise). A 403 whose message says to upgrade is reported as `drift` on every protection and ruleset check, with the fix to upgrade the plan; any other 401 or 403 is `unknown`.
 
 Each check is `ok`, `drift` (with the setting and its fix) or `unknown` (not readable with this token; never treated as ok). Exit codes: `0` all ok, `2` any drift, `3` unknown with no drift, `1` usage or configuration error. `--allow-unknown` downgrades unknown only; drift still fails.
 

@@ -43,6 +43,8 @@ const GATE_CHECK: &str = "loam-hub-gate";
 /// The GitHub Actions app id on github.com; GitHub Enterprise Server needs
 /// `actions_app_id` in `check.json`.
 const DEFAULT_ACTIONS_APP_ID: i64 = 15368;
+/// Fix text for a feature the plan does not offer.
+const PLAN_FIX: &str = "The organization's plan cannot enforce branch protection on private repositories; upgrade to GitHub Team or Enterprise (see docs/hub-setup.md).";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OUTPUT: u64 = 16 * 1024 * 1024;
 
@@ -113,7 +115,9 @@ pub struct Hub {
     /// The owners: a GitHub `@org/team` handle in CODEOWNERS, or the Azure
     /// DevOps group that must be the required reviewer.
     pub owners: Option<String>,
-    pub branch: String,
+    /// The branch to audit; `None` means the repo's own default branch,
+    /// read from the forge at check time.
+    pub branch: Option<String>,
     /// Org-hub review model. `full-review` (default) needs owners on every
     /// path; `stakes-line` needs owners on every protected and high-stakes
     /// path.
@@ -280,8 +284,8 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
         if host.contains('/') || host.contains(' ') || host.starts_with('-') {
             return Err("`host` must be a bare host name".to_owned());
         }
-        let branch = opt_string(hub, "branch")?.unwrap_or_else(|| "main".to_owned());
-        if !valid_branch(&branch) {
+        let branch = opt_string(hub, "branch")?;
+        if branch.as_deref().is_some_and(|b| !valid_branch(b)) {
             return Err("`branch` is not a valid branch name".to_owned());
         }
         let admin_account =
@@ -342,7 +346,6 @@ pub fn render_config(config: &Config) -> String {
             ("forge".to_owned(), string(hub.forge.name())),
             ("host".to_owned(), string(&hub.host)),
             ("repo".to_owned(), string(&hub.repo)),
-            ("branch".to_owned(), string(&hub.branch)),
             ("readers".to_owned(), strings(&hub.readers)),
             ("break_glass".to_owned(), strings(&hub.break_glass)),
             ("mode".to_owned(), string(hub.mode.name())),
@@ -362,6 +365,9 @@ pub fn render_config(config: &Config) -> String {
         ];
         if let Some(owners) = &hub.owners {
             entry.push(("owners".to_owned(), string(owners)));
+        }
+        if let Some(branch) = &hub.branch {
+            entry.push(("branch".to_owned(), string(branch)));
         }
         hubs.push(Value::Object(entry));
     }
@@ -446,7 +452,12 @@ impl Ctx {
     }
 
     fn failed(&mut self, name: &str, setting: &str, fail: &Fail) {
-        self.unknown(name, setting, fail.reason());
+        if *fail == Fail::PlanGated {
+            // The setting cannot be enforced at all on this plan.
+            self.drift(name, setting, PLAN_FIX);
+        } else {
+            self.unknown(name, setting, fail.reason());
+        }
     }
 
     fn names(&mut self, names: Vec<String>) {
@@ -467,6 +478,9 @@ pub enum Fail {
     Missing,
     Denied,
     Timeout,
+    /// The forge refuses the feature on this plan (HTTP 403 with an
+    /// upgrade message), as opposed to refusing this token.
+    PlanGated,
     Unavailable(&'static str),
 }
 
@@ -478,6 +492,7 @@ impl Fail {
             Fail::Missing => "not found (HTTP 404)",
             Fail::Denied => "not readable with this token (HTTP 401 or 403)",
             Fail::Timeout => "the forge call timed out",
+            Fail::PlanGated => "the organization's plan does not offer this feature",
             Fail::Unavailable(why) => why,
         }
     }
@@ -512,7 +527,12 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
 
 fn classify(stderr: &str) -> Fail {
     let lower = stderr.to_ascii_lowercase();
-    if lower.contains("http 404") || lower.contains("(404)") || lower.contains("not found") {
+    if lower.contains("upgrade to github")
+        || lower.contains("to enable this feature")
+        || lower.contains("upgrade your plan")
+    {
+        Fail::PlanGated
+    } else if lower.contains("http 404") || lower.contains("(404)") || lower.contains("not found") {
         Fail::Missing
     } else if lower.contains("http 401")
         || lower.contains("http 403")
@@ -1009,8 +1029,20 @@ fn check_github(hub: &Hub, ctx: &mut Ctx) {
             "without admin, protection, rulesets and secrets are not readable",
         );
     }
+    // The branch to audit: configured, else the repo's own default branch.
+    let branch: Result<String, Fail> = match &hub.branch {
+        Some(b) => Ok(b.clone()),
+        None => repo_doc.clone().and_then(|doc| {
+            text(&doc, "default_branch")
+                .filter(|b| valid_branch(b))
+                .map(str::to_owned)
+                .ok_or(Fail::Unavailable(
+                    "the repository's default branch is not in the reply",
+                ))
+        }),
+    };
     match hub.tier {
-        Tier::Org => github_org_hub(hub, &gh, &repo_doc, admin, ctx),
+        Tier::Org => github_org_hub(hub, &gh, &repo_doc, &branch, admin, ctx),
         Tier::Engagement => github_engagement_hub(hub, &gh, ctx),
         Tier::Restricted => github_restricted_hub(hub, &gh, &repo_doc, org, ctx),
     }
@@ -1050,9 +1082,15 @@ fn github_actions_permissions(gh: &Gh, org: &str, repo: &str, ctx: &mut Ctx) {
     }
 }
 
-fn github_org_hub(hub: &Hub, gh: &Gh, repo_doc: &Result<Value, Fail>, admin: bool, ctx: &mut Ctx) {
+fn github_org_hub(
+    hub: &Hub,
+    gh: &Gh,
+    repo_doc: &Result<Value, Fail>,
+    branch: &Result<String, Fail>,
+    admin: bool,
+    ctx: &mut Ctx,
+) {
     let repo = &hub.repo;
-    let branch = encode_segment(&hub.branch);
     want_bool(
         ctx,
         "forks-disabled",
@@ -1071,7 +1109,26 @@ fn github_org_hub(hub: &Hub, gh: &Gh, repo_doc: &Result<Value, Fail>, admin: boo
         "repository delete_branch_on_merge is true",
         "Enable automatic deletion of head branches.",
     );
-    let protection = gh.get(&format!("repos/{repo}/branches/{branch}/protection"));
+    let branch = match branch {
+        Ok(branch) => branch,
+        Err(fail) => {
+            // Every branch-scoped check depends on knowing the branch.
+            for name in [
+                "branch-protection",
+                "ruleset-bypass",
+                "ruleset-target",
+                "codeowners-valid",
+                "codeowners-rules",
+            ] {
+                ctx.failed(name, "settings of the default branch", fail);
+            }
+            return;
+        }
+    };
+    let protection = gh.get(&format!(
+        "repos/{repo}/branches/{}/protection",
+        encode_segment(branch)
+    ));
     if protection == Err(Fail::Missing) {
         if admin {
             ctx.drift(
@@ -1089,8 +1146,8 @@ fn github_org_hub(hub: &Hub, gh: &Gh, repo_doc: &Result<Value, Fail>, admin: boo
     } else {
         github_protection(hub, &protection, ctx);
     }
-    github_rulesets(hub, gh, ctx);
-    github_codeowners(hub, gh, ctx);
+    github_rulesets(hub, gh, branch, ctx);
+    github_codeowners(hub, gh, branch, ctx);
 }
 
 fn github_protection(hub: &Hub, protection: &Result<Value, Fail>, ctx: &mut Ctx) {
@@ -1237,9 +1294,8 @@ fn github_protection(hub: &Hub, protection: &Result<Value, Fail>, ctx: &mut Ctx)
     }
 }
 
-fn github_rulesets(hub: &Hub, gh: &Gh, ctx: &mut Ctx) {
+fn github_rulesets(hub: &Hub, gh: &Gh, branch: &str, ctx: &mut Ctx) {
     let repo = &hub.repo;
-    let branch = &hub.branch;
     let org = gh_org(repo);
     let setting = "an active ruleset applies to the default branch and has no bypass actors";
     let rules = match gh.list(
@@ -1369,11 +1425,11 @@ fn read_codeowners(gh: &Gh, repo: &str, branch: &str) -> Result<String, Fail> {
     Err(Fail::Missing)
 }
 
-fn github_codeowners(hub: &Hub, gh: &Gh, ctx: &mut Ctx) {
+fn github_codeowners(hub: &Hub, gh: &Gh, branch: &str, ctx: &mut Ctx) {
     let repo = &hub.repo;
     match gh.get(&format!(
         "repos/{repo}/codeowners/errors?ref={}",
-        encode_segment(&hub.branch)
+        encode_segment(branch)
     )) {
         Ok(doc) => {
             if items(&doc, "errors").is_empty() {
@@ -1389,7 +1445,7 @@ fn github_codeowners(hub: &Hub, gh: &Gh, ctx: &mut Ctx) {
         }
         Err(fail) => ctx.failed("codeowners-valid", "codeowners/errors is empty", &fail),
     }
-    let content = match read_codeowners(gh, repo, &hub.branch) {
+    let content = match read_codeowners(gh, repo, branch) {
         Ok(content) => content,
         Err(Fail::Missing) => {
             ctx.drift(
@@ -2271,8 +2327,34 @@ fn check_azure(hub: &Hub, ctx: &mut Ctx) {
             ("recurse", "True"),
         ],
     );
+    // The branch to audit: configured, else the repo's own default branch.
+    let branch: Result<String, Fail> = match &hub.branch {
+        Some(b) => Ok(b.clone()),
+        None => repo_doc.clone().and_then(|doc| {
+            text(&doc, "defaultBranch")
+                .and_then(|b| b.strip_prefix("refs/heads/"))
+                .filter(|b| valid_branch(b))
+                .map(str::to_owned)
+                .ok_or(Fail::Unavailable(
+                    "the repository's default branch is not in the reply",
+                ))
+        }),
+    };
+    // Branch-scoped hubs cannot be judged without the branch; a restricted
+    // hub's Read check is repo-level and does not need one.
+    let branch = match (&branch, hub.tier) {
+        (Ok(b), _) => b.clone(),
+        (Err(_), Tier::Restricted) => String::new(),
+        (Err(fail), _) => {
+            ctx.failed("default-branch", "the branch to audit is known", fail);
+            if hub.tier == Tier::Org {
+                azure_ci_settings(&az, project, ctx);
+            }
+            return;
+        }
+    };
     let scope = AzScope {
-        branch: &hub.branch,
+        branch: &branch,
         organization,
         project,
         project_id: &project_id,
@@ -2413,7 +2495,7 @@ fn reviewers_are_owners(az: &Az, policies: &[&Value], owners: &str) -> Result<bo
 }
 
 fn azure_org_hub(hub: &Hub, az: &Az, scope: &AzScope, acls: &Result<Value, Fail>, ctx: &mut Ctx) {
-    let policies = azure_policies(az, scope, &hub.branch);
+    let policies = azure_policies(az, scope, scope.branch);
     match &policies {
         Err(fail) => {
             for name in [
@@ -2847,7 +2929,7 @@ fn azure_engagement_hub(hub: &Hub, az: &Az, scope: &AzScope, ctx: &mut Ctx) {
         );
         return;
     }
-    match azure_policies(az, scope, &hub.branch) {
+    match azure_policies(az, scope, scope.branch) {
         Ok(list) => {
             let setting = "a pull-request-required policy applies to the default branch";
             match policies_of(&list, POLICY_MIN_REVIEWERS)

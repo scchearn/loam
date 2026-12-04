@@ -77,12 +77,19 @@ fn loam(hub: &Path, args: &[&str]) -> Output {
 
 /// Bytes and, for files, modification times (as nanoseconds): a rewritten-but-identical
 /// `.git/index` would change its mtime even when its bytes survive.
+///
+/// Git's own transient lock files (`index.lock`, `objects/maintenance.lock`, ...) come and go
+/// when git runs auto-maintenance, even for read-only commands, so they are not state: skipped,
+/// and a file that vanishes mid-walk is skipped too. Everything else stays strict.
 type Snapshot = BTreeMap<String, (Vec<u8>, Option<u128>)>;
 
 fn snapshot(root: &Path) -> Snapshot {
     fn walk(root: &Path, dir: &Path, out: &mut Snapshot) {
         for entry in fs::read_dir(dir).expect("read_dir") {
             let path = entry.expect("entry").path();
+            if path.extension().is_some_and(|ext| ext == "lock") {
+                continue;
+            }
             let rel = path
                 .strip_prefix(root)
                 .expect("prefix")
@@ -92,12 +99,15 @@ fn snapshot(root: &Path) -> Snapshot {
                 out.insert(format!("{rel}/"), (Vec::new(), None));
                 walk(root, &path, out);
             } else {
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
                 let mtime = fs::metadata(&path)
                     .and_then(|meta| meta.modified())
                     .ok()
                     .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
                     .map(|duration| duration.as_nanos());
-                out.insert(rel, (fs::read(&path).expect("read"), mtime));
+                out.insert(rel, (bytes, mtime));
             }
         }
     }

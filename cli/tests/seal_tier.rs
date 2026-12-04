@@ -353,6 +353,12 @@ fn a_seal_checked_under_another_trust_store_is_asserted() {
     assert_eq!(span_field(&value, "verdict").as_deref(), Some("untrusted"));
 }
 
+// Windows resolves a last-rung Git for Windows ssh-keygen by absolute path (by design, see
+// `keygen_candidates_for`), so no environment can make every candidate incapable there.
+#[cfg_attr(
+    windows,
+    ignore = "Git for Windows ssh-keygen is a hardcoded fallback rung"
+)]
 #[test]
 fn without_a_capable_ssh_keygen_a_seal_is_never_verified() {
     let Some(ws) = Workspace::signing("no-keygen") else {
