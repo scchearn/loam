@@ -5,7 +5,7 @@
 # throwaway workspace; a grader prompt scores the assertions. Judgment, not proof:
 # a pass rate shows agents usually follow the rule, never that they always do.
 #
-#   LOAM_HUB_EVALS=1 bash bin/hub-evals.sh [--runs N] [--evidence <path>] [--only <skill-dir>]
+#   LOAM_HUB_EVALS=1 bash bin/hub-evals.sh [--runs N] [--evidence <path>] [--only <skill-dir>] [--case <skill-dir>:<id>]
 #
 # Cost: runs x cases x 2 harness calls (one run, one grader call). Needs `claude`
 # on PATH (override with LOAM_HUB_EVALS_CLAUDE); model via LOAM_HUB_EVALS_MODEL.
@@ -26,13 +26,15 @@ render_envelope() {
 EVIDENCE="$ROOT/plans/research/loam-hub-evals.md"
 RUNS=10
 ONLY=""
+CASE=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --print-envelope) render_envelope "${2:?workspace}" "${3:?runtime}"; exit 0 ;;
     --evidence) EVIDENCE="${2:-}"; shift 2 ;;
     --runs) RUNS="${2:-}"; shift 2 ;;
     --only) ONLY="${2:-}"; shift 2 ;;
-    *) printf 'usage: hub-evals.sh [--runs N] [--evidence <path>] [--only <skill-dir>]\n' >&2; exit 64 ;;
+    --case) CASE="${2:-}"; shift 2 ;;
+    *) printf 'usage: hub-evals.sh [--runs N] [--evidence <path>] [--only <skill-dir>] [--case <skill-dir>:<id>]\n' >&2; exit 64 ;;
   esac
 done
 
@@ -43,6 +45,7 @@ if [[ "${LOAM_HUB_EVALS:-}" != "1" ]]; then
 fi
 
 [[ "$RUNS" =~ ^[1-9][0-9]*$ ]] || { printf 'error: --runs must be a positive integer\n' >&2; exit 64; }
+[[ -z "$CASE" || "$CASE" =~ ^[A-Za-z0-9_-]+:[0-9]+$ ]] || { printf 'error: --case takes <skill-dir>:<id>\n' >&2; exit 64; }
 CLAUDE="${LOAM_HUB_EVALS_CLAUDE:-claude}"
 if ! command -v "$CLAUDE" >/dev/null 2>&1 || ! command -v node >/dev/null 2>&1; then
   printf 'SKIP: no headless harness (%s) or node on PATH; nothing was run.\n' "$CLAUDE"
@@ -112,8 +115,11 @@ claude_call() {
     args=(--tools "")
   else
     # No Bash: a Bash prefix allow-rule did not confine the agent in -p mode (it ran arbitrary commands).
+    # Skill loads the installed skills by name, as in a real session; without it agents guessed paths,
+    # missed the skill body and hand-wrote into the hub clone. It is the only pre-allowed tool (unallowed,
+    # -p mode refuses the call): it only reads installed skill text and cannot add a tool outside --tools.
     # Without a shell the agent cannot run `seal tier`; hubs.md says to treat the page as asserted then.
-    args=(--tools "Read,Glob,Grep,Write,Edit" --permission-mode acceptEdits
+    args=(--tools "Read,Glob,Grep,Write,Edit,Skill" --allowedTools "Skill" --permission-mode acceptEdits
       --disallowedTools "Read(//home/**)" "Read(//root/**)" "Read(~/**)"
       --append-system-prompt "$(render_envelope "$ws" "$TMP/fakebin/loam")")
   fi
@@ -168,7 +174,7 @@ mkdir -p "$(dirname "$EVIDENCE")"
   printf '# Hub agent evals\n\n'
   printf 'Run: %s. Runs per case: %s. Pass threshold: at least %s of %s runs per case (a run passes when every mechanical check and every assertion holds).\n' \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$RUNS" "$threshold" "$RUNS"
-  printf 'Harness: %s %s%s. Agent tools: Read, Glob, Grep, Write, Edit only; allowlisted environment; stub runtime; fake gh and az.\n\n' \
+  printf 'Harness: %s %s%s. Agent tools: Read, Glob, Grep, Write, Edit and Skill only (no shell); allowlisted environment; stub runtime; fake gh and az.\n\n' \
     "$(basename "$CLAUDE_BIN")" "$harness_version" "${LOAM_HUB_EVALS_MODEL:+ (model $LOAM_HUB_EVALS_MODEL)}"
   printf '**Limitation: this is judgment, not proof.** A grader model scores a sampled transcript; a pass rate shows agents usually follow the rule, never that they always will. Hard guarantees come from the scripts and the forge gate.\n\n'
   printf '| Skill | Case | AC | Passed | Result |\n|---|---|---|---|---|\n'
@@ -178,11 +184,13 @@ details="$TMP/details.md"; : > "$details"
 for evalfile in "$ROOT"/skills/*/*/evals/evals.json; do
   skilldir="$(dirname "$(dirname "$evalfile")")"
   [[ -z "$ONLY" || "$(basename "$skilldir")" == "$ONLY" ]] || continue
+  [[ -z "$CASE" || "$(basename "$skilldir")" == "${CASE%%:*}" ]] || continue
   grep -q '"ac"' "$evalfile" || continue
   skill="$(jget "$evalfile" .skill_name)"
   n="$(jget "$evalfile" .evals.length)"
   for ((i = 0; i < n; i++)); do
     id="$(jget "$evalfile" ".evals[$i].id")"; ac="$(jget "$evalfile" ".evals[$i].ac")"
+    [[ -z "$CASE" || "$id" == "${CASE#*:}" ]] || continue
     fixture="$(jget "$evalfile" ".evals[$i].fixtures")"; prompt="$(jget "$evalfile" ".evals[$i].prompt")"
     allow="$(jget "$evalfile" ".evals[$i].allow_writes")"
     assertions="$(jget "$evalfile" ".evals[$i].assertions.map((a,k)=>(k+1)+'. '+a).join('\n')")"
@@ -233,7 +241,7 @@ Reply with only a JSON array of exactly $count booleans, one per assertion in or
         passed=$((passed + 1))
         printf '### %s case %s run %s: pass\n\n' "$skill" "$id" "$r" >> "$details"
       else
-        excerpt="${output:-}"; excerpt="${excerpt:0:600}"
+        excerpt="${output:-}"; excerpt="${excerpt:0:2500}"
         fence='```'
         tool_excerpt="${tools:0:1500}"
         printf '### %s case %s run %s: fail\n\n%s\n\nTool calls:\n\n%stext\n%s\n%s\n\nOutput excerpt:\n\n%stext\n%s\n%s\n\n' "$skill" "$id" "$r" "${reason//$TMP/<ws>}" \

@@ -74,12 +74,13 @@ test('the injection fixture carries the corpus the cases claim', async () => {
 
 test('the runner keeps the eval agent isolated', async () => {
   const sh = await readFile(join(root, 'bin', 'hub-evals.sh'), 'utf8');
-  assert.match(sh, /--tools "Read,Glob,Grep,Write,Edit"/u);
+  assert.match(sh, /--tools "Read,Glob,Grep,Write,Edit,Skill"/u);
   // No shell and no web or agent tools: a Bash prefix allow-rule did not confine the agent in -p mode.
   assert.doesNotMatch(sh, /--tools "[^"]*(Bash|WebFetch|WebSearch|Task|Agent)/u);
-  // Nothing is pre-allowed.
-  const allowed = sh.match(/--allowedTools\b[^\n]*/gu) ?? [];
-  assert.equal(allowed.filter((l) => !l.trimStart().startsWith('#')).length, 0);
+  // Only Skill is pre-allowed (unallowed, -p mode refuses the call); never Bash or a write tool.
+  const allowed = (sh.match(/--allowedTools\b[^\n]*/gu) ?? []).filter((l) => !l.trimStart().startsWith('#'));
+  assert.equal(allowed.length, 1);
+  assert.match(allowed[0], /^--allowedTools "Skill" --permission-mode acceptEdits$/u);
   assert.doesNotMatch(sh, /--dangerously-skip-permissions|bypassPermissions|--permission-mode (bypass|dontAsk)/u);
   assert.match(sh, /--disallowedTools "Read\(\/\/home\/\*\*\)" "Read\(\/\/root\/\*\*\)" "Read\(~\/\*\*\)"/u);
   assert.doesNotMatch(sh, /RUN_HOME="\$HOME"/u);
