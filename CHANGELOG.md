@@ -6,6 +6,37 @@ All notable changes to loam are documented here. This file follows
 
 ## [Unreleased]
 
+## [1.2.0]
+
+Plugin 1.2.0 and runtime 1.2.0 ship together. This release adds the org hub:
+a shared loam that teams promote reviewed pages into.
+
+### Added
+
+- **Hub promotion.** New skill `loam::promoting-to-hub` promotes or graduates
+  wiki pages into a hub through an owner-reviewed pull request. It runs
+  pre-push scans, stamps provenance (opaque origin for non-org sources) and
+  refuses content that looks restricted. The hub rules live once, in
+  `loam-using/references/hubs.md`.
+- **`hub` lint domain** (`lint --only hub`): dedup, provenance, checkpoint,
+  seal-record and erasure checks for hub repositories, with `--changed-from`
+  for pull-request gates. Ordinary loams see no new findings.
+- **`seal tier`** reports the effective trust tier of sealed spans.
+- **`hub check`** verifies a hub's forge configuration on GitHub and Azure
+  DevOps (branch protection or rulesets, reviewers, CI permissions, readers)
+  and reports drift or `unknown` instead of guessing.
+- **Hub gate templates** for GitHub Actions and Azure Pipelines
+  (`docs/hub/templates/`), with a pinned runtime checksum, and a setup guide in
+  `docs/hub-setup.md`.
+- **Hub-aware writers:** checkpointing, ingestion and guidance skills follow the
+  hub flow rules; `codegraph diff` refuses to resolve a wiki inside a hub on
+  its own.
+
+### Fixed
+
+- Code-graph and seal snapshots ignore git lock files, files that vanish
+  mid-walk and directory mtimes, which made Windows runs flaky.
+
 ## [1.1.1]
 
 Plugin 1.1.1 ships alone; the runtime stays at 1.1.0.
