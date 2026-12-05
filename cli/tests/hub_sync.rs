@@ -1997,7 +1997,7 @@ fn engagement_new_link_is_pending_until_accepted_then_clones_under_an_ignored_co
     let second = e.code(&mut m, &inputs, &accept);
     assert_eq!(status_of(&second), ["cloned"]);
     assert!(m.entry("1").pending_links.is_empty());
-    let client = hub_dir.join("code/app");
+    let client = hub_dir.join("code").join("app");
     assert!(client.join("README.md").is_file());
     assert_eq!(git_in(&client, &["status", "--porcelain"]), "");
     assert!(!client.join(".loam-hub.json").exists());
@@ -2046,7 +2046,7 @@ fn engagement_tracked_code_dir_in_the_hub_refuses_the_clone() {
     let accept = accept_hub(&m);
     let report = e.code(&mut m, &inputs, &accept);
     assert_eq!(status_of(&report), ["code_dir_refused"]);
-    assert!(!m.clone_dir("1").join("code/app").exists());
+    assert!(!m.clone_dir("1").join("code").join("app").exists());
 }
 
 #[test]
@@ -2177,7 +2177,7 @@ fn engagement_user_insteadof_to_ssh_is_a_refusal_never_an_ssh_clone() {
     let report = e.code(&mut m, &inputs, &accept);
     assert_eq!(status_of(&report), ["clone_failed"]);
     assert!(!seen.exists(), "ssh must never be spawned");
-    assert!(!m.clone_dir("1").join("code/app").exists());
+    assert!(!m.clone_dir("1").join("code").join("app").exists());
     assert!(!m.clone_dir("1").join("code/.tmp-app").exists());
     assert_eq!(m.entry("1").pending_links, [CLIENT_URL]);
 }
@@ -2282,7 +2282,7 @@ fn engagement_hub_push_under_code_is_held_and_never_reaches_a_client_clone() {
     let accept = accept_hub(&m);
     assert_eq!(status_of(&e.code(&mut m, &inputs, &accept)), ["cloned"]);
     let hub_dir = m.clone_dir("1");
-    let client = hub_dir.join("code/app");
+    let client = hub_dir.join("code").join("app");
     let before = fs::read_to_string(client.join("README.md")).unwrap();
     // A case variant is the same directory on a case-insensitive filesystem.
     e.hub.commit(&[
@@ -2455,9 +2455,12 @@ fn engagement_accept_cannot_take_a_code_dir_change() {
     );
     assert_eq!(m.entry("1").state, State::Held);
     assert!(!hub_dir.join("code/app/new.txt").exists());
-    assert!(!hub_dir.join("code/app").join("new.txt").exists());
+    assert!(!hub_dir.join("code").join("app").join("new.txt").exists());
     assert_eq!(
-        git_in(&hub_dir.join("code/app"), &["status", "--porcelain"]),
+        git_in(
+            &hub_dir.join("code").join("app"),
+            &["status", "--porcelain"]
+        ),
         ""
     );
     // Still refused on the next accept.
@@ -3749,7 +3752,7 @@ fn cloned_client(w: &World) -> (Engagement, Machine, Vec<SourceListing>, PathBuf
     let accept = accept_hub(&m);
     let second = e.code(&mut m, &inputs, &accept);
     assert_eq!(status_of(&second), ["cloned"]);
-    let client = m.clone_dir("1").join("code/app");
+    let client = m.clone_dir("1").join("code").join("app");
     (e, m, inputs, client)
 }
 
@@ -5105,7 +5108,7 @@ fn cli_hold_accepts_and_link_accepts_never_cross_on_a_held_hub_with_pending_link
     assert_eq!(first.code, 3, "{}{}", first.out, first.err);
     let reg_path = w.root.join("config/hubs/registry.json");
     let hub_dir = PathBuf::from(&Registry::load(&reg_path).unwrap().entries[0].path);
-    let code_app = hub_dir.join("code/app");
+    let code_app = hub_dir.join("code").join("app");
     assert!(!code_app.exists(), "a new link waits");
     let col = collection_of(&w, 1);
     // The hub is now held as well as having a pending link.
