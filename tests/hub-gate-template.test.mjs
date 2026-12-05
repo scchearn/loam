@@ -114,11 +114,10 @@ test('templates: lint runs one domain per run with --changed-from', () => {
 
 test('templates: runtime SHA-256 pinned (hex or marked placeholder) and checked against the manifest', () => {
   for (const body of [ghBody, adoBody]) {
-    assert.match(body, /LOAM_RUNTIME_SHA256: (?:[0-9a-f]{64}|PLACEHOLDER)\n/);
+    assert.match(body, /LOAM_RUNTIME_SHA256: [0-9a-f]{64}\n/);
     assert.match(body, /\[ "\$expected" = "\$LOAM_RUNTIME_SHA256" \]/);
     assert.match(body, /\[\[ "\$LOAM_RUNTIME_SHA256" =~ \^\[0-9a-f\]\{64\}\$ \]\]/);
   }
-  assert.match(gh, /PLACEHOLDER until the/);
 });
 
 test('templates: bare clone HEAD is asserted, lint stderr is filtered, full scan scope is documented', () => {
