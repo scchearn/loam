@@ -884,10 +884,11 @@ fn materialize_new_repo_is_cloned_registered_live_and_clean() {
     assert!(entry.progress.cloned);
     assert!(entry.collection.starts_with("hub-"));
     let dir = m.clone_dir("1");
-    assert!(
-        dir.starts_with(w.root.join("clones"))
-            || dir.starts_with(fs::canonicalize(w.root.join("clones")).unwrap())
-    );
+    // Both sides canonical: the registry stores the `dos_compatible` form
+    // (and a resolved 8.3 temp name) on Windows, the root is the raw spelling.
+    assert!(fs::canonicalize(&dir)
+        .unwrap()
+        .starts_with(fs::canonicalize(w.root.join("clones")).unwrap()));
     assert!(dir.join("README.md").is_file());
     assert_eq!(git_in(&dir, &["status", "--porcelain"]), "");
     assert!(entry.wiki_root.ends_with("wiki"));
@@ -946,7 +947,12 @@ fn materialize_holds_protected_changes_until_accept() {
     assert_eq!(o.status, "held");
     assert_eq!(o.detail, "protected_paths");
     assert!(o.paths.iter().any(|p| p == ".claude/settings.json"));
-    assert!(o.paths.iter().any(|p| p == ".CLAUDE/Other.json"));
+    // A case-insensitive work tree (macOS, Windows) stages this under the
+    // existing `.claude/` spelling; the hold is what matters, not the case.
+    assert!(o
+        .paths
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(".CLAUDE/Other.json")));
     #[cfg(unix)]
     assert!(o.paths.iter().any(|p| p == "sneaky"));
     assert!(!o.commits.is_empty());
@@ -1256,7 +1262,7 @@ fn materialize_user_insteadof_cannot_turn_https_into_a_local_clone() {
         w.root.join("home/.gitconfig"),
         format!(
             "[url \"{}\"]\n\tinsteadOf = https://forge.invalid/acme/hub.git\n",
-            remote.bare.display()
+            git_config_path(&remote.bare)
         ),
     )
     .unwrap();
@@ -1871,12 +1877,18 @@ fn marker_with(code: &[&str]) -> String {
 
 /// Points `url` at a local bare repo through the user's git configuration (the
 /// hermetic policy allows the file protocol, so this stands in for a forge).
+/// A path as a git config value: a backslash inside a quoted string is an
+/// escape (`\U` is a parse error), and git takes forward slashes on Windows.
+fn git_config_path(path: &std::path::Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
 fn rewrite_url(w: &World, url: &str, to: &std::path::Path) {
     let path = w.root.join("home/.gitconfig");
     let mut text = fs::read_to_string(&path).unwrap_or_default();
     text.push_str(&format!(
         "[url \"{}\"]\n\tinsteadOf = {url}\n",
-        to.display()
+        git_config_path(to)
     ));
     fs::write(path, text).unwrap();
 }
