@@ -111,9 +111,12 @@ fn run_hook_full(
         // Hermetic by default: a hook run must never register the repo checkout
         // into the real machine store. Callers override via `extra_env`.
         .env("LOAM_WORKSPACES", "off");
-    if let Some(config_dir) = config_dir {
-        command.env("LOAM_CONFIG_DIR", config_dir);
-    }
+    // Hermetic by default: never read the developer's real config dir (the hub
+    // registry lives there). A caller's own config dir wins.
+    command.env(
+        "LOAM_CONFIG_DIR",
+        config_dir.map_or_else(|| global_root.join(".loam-config"), Path::to_path_buf),
+    );
     for (key, value) in extra_env {
         command.env(key, value);
     }
@@ -385,6 +388,63 @@ fn a_non_git_workspace_degrades_without_failing_the_session() {
     );
     assert!(body.contains("SKILL-BODY-MARKER"), "{body}");
     assert!(body.contains("federation: unenrolled"), "{body}");
+}
+
+fn hub_clone_session(label: &str, registry: Option<&str>) -> String {
+    use loam::hub_check::Tier;
+    use loam::hub_sync::registry::{Entry, Registry, State};
+    let (global_root, skills_root) = installation(label);
+    let config = temp_root(&format!("{label}-config"));
+    let clone = temp_root(&format!("{label}-clone"));
+    std::fs::create_dir_all(clone.join("wiki")).unwrap();
+    std::fs::write(clone.join("wiki/index.md"), "# Index\n").unwrap();
+    std::fs::create_dir_all(config.join("hubs")).unwrap();
+    let text = match registry {
+        Some(text) => text.to_owned(),
+        None => {
+            let mut entry = Entry::new(
+                "acme-gh",
+                "github:github.com:r_kgdoabc123",
+                "",
+                Tier::Restricted,
+                &clone,
+            )
+            .unwrap();
+            entry.state = State::Live;
+            let mut registry = Registry::default();
+            registry.upsert(entry).unwrap();
+            registry.render()
+        }
+    };
+    std::fs::write(config.join("hubs/registry.json"), text).unwrap();
+    let stdin = format!(r#"{{"cwd":"{}"}}"#, json_path(&clone));
+    let run = run_hook_env(
+        "cursor",
+        stdin.as_bytes(),
+        &global_root,
+        &skills_root,
+        Some(&config),
+    );
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    body_of(
+        &loam::json::parse(r#"{"id":"cursor","key":"additional_context"}"#).unwrap(),
+        &run.stdout,
+    )
+}
+
+#[test]
+fn a_session_in_a_registered_hub_states_its_tier_and_flow_rule_once() {
+    let body = hub_clone_session("hub-tier", None);
+    assert_eq!(body.matches("Hub tier: restricted — ").count(), 1, "{body}");
+    assert!(body.contains("SKILL-BODY-MARKER"), "{body}");
+}
+
+#[test]
+fn a_corrupt_registry_does_not_break_session_start() {
+    let body = hub_clone_session("hub-corrupt", Some("{not json"));
+    assert!(body.contains("SKILL-BODY-MARKER"), "{body}");
+    assert!(!body.contains("Hub tier:"), "{body}");
+    assert!(body.contains("hub sync registry is unreadable"), "{body}");
 }
 
 /// Query the run ledger the way an operator diagnosing a lane would: shell

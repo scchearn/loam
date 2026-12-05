@@ -993,6 +993,9 @@ fn workspace_state_section(workspace: &Path) -> String {
             ));
         }
         lines.push(wiki.join(" · "));
+        if let Some(line) = hub_tier_line(state.get("hub_tier").and_then(Value::as_str)) {
+            lines.push(line);
+        }
     } else {
         lines.push("Wiki: none".to_owned());
     }
@@ -1049,6 +1052,18 @@ fn workspace_state_section(workspace: &Path) -> String {
     }
 
     format!("## Workspace state\n\n{}", lines.join("\n"))
+}
+
+/// `Hub tier: <tier> — <flow rule>`; None for a workspace no registry hub
+/// binds. The tier is matched against a closed set, never echoed.
+fn hub_tier_line(tier: Option<&str>) -> Option<String> {
+    let rule = match tier? {
+        "org" => "content moves to another hub only if that hub's readers are all org readers; otherwise generalize before promoting.",
+        "engagement" => "do not move content to another engagement hub; promote to org only after generalizing and stripping client-identifying detail.",
+        "restricted" => "never copy a restricted value, a figure it can be derived from, or a restricted title or link into a less restricted hub or local; links run only from restricted to less restricted pages.",
+        _ => return None,
+    };
+    Some(format!("Hub tier: {} — {rule}", tier?))
 }
 
 /// `Seals: 14 citable · 2 drifted`, non-zero buckets in a fixed order. None
@@ -1602,6 +1617,24 @@ fn usage() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hub_tier_lines_pin_the_flow_rule_text() {
+        assert_eq!(
+            super::hub_tier_line(Some("org")).unwrap(),
+            "Hub tier: org — content moves to another hub only if that hub's readers are all org readers; otherwise generalize before promoting."
+        );
+        assert_eq!(
+            super::hub_tier_line(Some("engagement")).unwrap(),
+            "Hub tier: engagement — do not move content to another engagement hub; promote to org only after generalizing and stripping client-identifying detail."
+        );
+        assert_eq!(
+            super::hub_tier_line(Some("restricted")).unwrap(),
+            "Hub tier: restricted — never copy a restricted value, a figure it can be derived from, or a restricted title or link into a less restricted hub or local; links run only from restricted to less restricted pages."
+        );
+        assert_eq!(super::hub_tier_line(Some("other")), None);
+        assert_eq!(super::hub_tier_line(None), None);
+    }
+
     use super::*;
 
     fn paths() -> HookPaths {

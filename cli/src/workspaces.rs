@@ -291,7 +291,7 @@ fn register_recorded(
 
 /// A name unique across threads and processes without the process id: time,
 /// a per-process counter, and per-process random hasher keys.
-fn unique_suffix() -> String {
+pub(crate) fn unique_suffix() -> String {
     use std::collections::hash_map::RandomState;
     use std::hash::BuildHasher;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -303,7 +303,7 @@ fn unique_suffix() -> String {
 
 /// Temp file in the same directory, then `rename`. Directory 0700 and file
 /// 0600 on Unix. Readers ignore `*.tmp-*`.
-fn write_atomic(dir: &Path, path: &Path, content: &str) -> std::io::Result<()> {
+pub(crate) fn write_atomic(dir: &Path, path: &Path, content: &str) -> std::io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]

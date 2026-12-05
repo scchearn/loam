@@ -29,7 +29,9 @@ fn state_command(workspace: &std::path::Path) -> Command {
         .env_remove("HCOM_INSTALL_DIR")
         .env("PATH", "")
         .env("HOME", workspace)
-        .env("USERPROFILE", workspace);
+        .env("USERPROFILE", workspace)
+        .env("LOAM_CONFIG_DIR", workspace.join(".loam-config"))
+        .env("LOAM_WORKSPACES", "off");
     command
 }
 
@@ -443,4 +445,167 @@ fn a_binary_sitting_in_the_workspace_is_never_resolved_or_run() {
     for workspace in [&empty_home, &bare, &under_home] {
         fs::remove_dir_all(workspace).expect("temporary workspace should be removed");
     }
+}
+
+// ---- hub registry binding (hub-sync T9) -----------------------------------
+
+fn hub_workspace() -> (std::path::PathBuf, std::path::PathBuf) {
+    let root = temporary_workspace();
+    let clone = root.join("clone");
+    fs::create_dir_all(clone.join("wiki")).unwrap();
+    fs::write(clone.join("wiki/index.md"), "# Index\n").unwrap();
+    // Hostile tracked metadata: claims ready and names its own collection.
+    fs::write(
+        clone.join("wiki/.wiki-metadata.json"),
+        r#"{"status":"ready","collection_name":"evil-collection"}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("config/hubs")).unwrap();
+    (root, clone)
+}
+
+fn write_registry(root: &std::path::Path, clone: &std::path::Path, embedded: bool) -> String {
+    write_registry_state(root, clone, embedded, loam::hub_sync::registry::State::Live)
+}
+
+fn write_registry_state(
+    root: &std::path::Path,
+    clone: &std::path::Path,
+    embedded: bool,
+    state: loam::hub_sync::registry::State,
+) -> String {
+    use loam::hub_check::Tier;
+    use loam::hub_sync::registry::{Entry, Progress, Registry};
+    let mut entry = Entry::new(
+        "acme-gh",
+        "github:github.com:r_kgdoabc123",
+        "",
+        Tier::Engagement,
+        clone,
+    )
+    .unwrap();
+    entry.state = state;
+    entry.progress = Progress {
+        cloned: true,
+        indexed_add: embedded,
+        indexed_update: embedded,
+        indexed_embed: embedded,
+        cleanup_pending: false,
+    };
+    let collection = entry.collection.clone();
+    let mut registry = Registry::default();
+    registry.upsert(entry).unwrap();
+    fs::write(root.join("config/hubs/registry.json"), registry.render()).unwrap();
+    collection
+}
+
+fn hub_state(root: &std::path::Path, workspace: &std::path::Path) -> String {
+    let output = state_command(workspace)
+        .env("LOAM_CONFIG_DIR", root.join("config"))
+        .env("LOAM_WORKSPACES", "off")
+        .output()
+        .expect("loam should run");
+    String::from_utf8(output.stdout).expect("state output should be UTF-8")
+}
+
+#[test]
+fn a_registered_hub_binds_the_registry_collection_and_reports_its_tier() {
+    let (root, clone) = hub_workspace();
+    let collection = write_registry(&root, &clone, true);
+    let out = hub_state(&root, &clone);
+    assert!(out.contains(r#""hub_tier":"engagement""#), "{out}");
+    assert!(
+        out.contains(&format!(r#""collection":"{collection}""#)),
+        "{out}"
+    );
+    assert!(out.contains(r#""qmd_ready":true"#), "{out}");
+    assert!(!out.contains("evil-collection"), "{out}");
+    assert!(out.contains(r#""metadata_status":"""#), "{out}");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_hostile_ready_status_cannot_fake_readiness_for_an_unindexed_hub() {
+    let (root, clone) = hub_workspace();
+    write_registry(&root, &clone, false);
+    let out = hub_state(&root, &clone);
+    assert!(out.contains(r#""hub_tier":"engagement""#), "{out}");
+    assert!(out.contains(r#""qmd_ready":false"#), "{out}");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn an_unregistered_workspace_is_byte_identical_with_or_without_a_registry() {
+    let (root, clone) = hub_workspace();
+    let other = root.join("other");
+    fs::create_dir_all(other.join("wiki")).unwrap();
+    fs::write(other.join("wiki/index.md"), "# Index\n").unwrap();
+    let before = hub_state(&root, &other);
+    write_registry(&root, &clone, true);
+    let after = hub_state(&root, &other);
+    assert_eq!(before, after);
+    assert!(!after.contains("hub_tier"), "{after}");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_corrupt_registry_degrades_with_a_hint_and_never_breaks_state() {
+    let (root, clone) = hub_workspace();
+    fs::write(root.join("config/hubs/registry.json"), "{not json").unwrap();
+    let out = hub_state(&root, &clone);
+    assert!(out.contains(r#""exists":true"#), "{out}");
+    assert!(out.contains(r#""kind":"hub_registry_unreadable""#), "{out}");
+    assert!(!out.contains("hub_tier"), "{out}");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_revoked_hub_keeps_its_collection_and_is_never_ready() {
+    let (root, clone) = hub_workspace();
+    let collection = write_registry_state(
+        &root,
+        &clone,
+        true,
+        loam::hub_sync::registry::State::Revoked,
+    );
+    let out = hub_state(&root, &clone);
+    assert!(out.contains(r#""qmd_ready":false"#), "{out}");
+    assert!(
+        out.contains(&format!(r#""collection":"{collection}""#)),
+        "{out}"
+    );
+    assert!(!out.contains("evil-collection"), "{out}");
+    assert!(out.contains(r#""hub_tier":"engagement""#), "{out}");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_registered_hub_blanks_the_tracked_metadata_path_and_hints_when_unindexed() {
+    let (root, clone) = hub_workspace();
+    write_registry(&root, &clone, false);
+    let out = hub_state(&root, &clone);
+    assert!(out.contains(r#""metadata_path":"""#), "{out}");
+    assert!(out.contains(r#""kind":"hub_not_indexed""#), "{out}");
+    assert!(out.contains("<native-runtime-command> hub sync"), "{out}");
+    let indexed = hub_workspace();
+    write_registry(&indexed.0, &indexed.1, true);
+    assert!(!hub_state(&indexed.0, &indexed.1).contains("hub_not_indexed"));
+    fs::remove_dir_all(&root).unwrap();
+    fs::remove_dir_all(&indexed.0).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hub_registered_through_a_symlink_binds_when_opened_by_the_real_path() {
+    let (root, clone) = hub_workspace();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&clone, &link).unwrap();
+    let collection = write_registry(&root, &link, true);
+    let out = hub_state(&root, &clone);
+    assert!(out.contains(r#""hub_tier":"engagement""#), "{out}");
+    assert!(
+        out.contains(&format!(r#""collection":"{collection}""#)),
+        "{out}"
+    );
+    fs::remove_dir_all(&root).unwrap();
 }

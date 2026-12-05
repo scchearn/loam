@@ -2628,6 +2628,8 @@ mod tests {
             "hub_check.rs",
             // Hub lint: `git diff --name-only <ref>...HEAD` for `--changed-from`.
             "hub_lint.rs",
+            // Hub sync: the hardened `git` clone/fetch/merge for sync-managed hubs.
+            "hub_sync/engine.rs",
             "main.rs",
             "provisioning.rs",
             // Seals: `sshsig.rs` and `trust.rs` run the reader's `ssh-keygen`;
@@ -2664,6 +2666,21 @@ mod tests {
             "hub_check.rs",
             // Read-only pass over the wiki tree and seal store for the hub gate.
             "hub_lint.rs",
+            // Hub sync: reads `config.json`, canonicalizes clone-root paths;
+            // never touches a clone's working tree.
+            "hub_sync/config.rs",
+            // Hub sync: client code clones under an engagement hub's ignored
+            // `code/` (and its `.git/info/exclude`); never inside a client clone.
+            "hub_sync/engagement.rs",
+            // Hub sync: clones into the clone root; the only writer of a
+            // clone's working tree (a fast-forward merge), guarded by
+            // `path_is_under`.
+            "hub_sync/engine.rs",
+            // Hub sync: the registry and sync lock under `<configRoot>/hubs/`.
+            "hub_sync/registry.rs",
+            // Hub sync: the only code that deletes clones (`--prune`, clean
+            // client code), guarded by `path_is_under` and a canonical re-check.
+            "hub_sync/revoke.rs",
             "hooks.rs",
             "ipc/unix.rs",
             // Machine-local workspaces store under the config dir; never reads

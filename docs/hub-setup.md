@@ -181,6 +181,26 @@ Restricted and engagement hubs, and every principal name, print as `<restricted:
 
 Run `loam hub check` on a schedule (for example daily) from a machine or pipeline with an admin token in its environment, and alert on non-zero exit. Use `--json` for scheduled jobs. It is read-only and never prints restricted names unless `--verbose`. Exit status distinguishes clean, drift and unknown; `--allow-unknown` downgrades only unknown. Treat unknown as work to do, not as a pass.
 
+## Sync
+
+`loam hub sync` gives a person exactly the hubs their forge accounts can read: it lists each configured source (`hub.sources` in `config.json`), clones or fast-forwards the hubs, registers and indexes them under opaque names, and revokes honestly when access ends. It never runs at session start and never writes into a clone's working tree.
+
+```
+<native-runtime-command> hub sync [--dry-run] [--accept <collection-or-repo-id>@<full-oid> | <hub> | <hub>:<url>]... [--accept-revocations <source>]... [--prune] [--verbose] [--json]
+```
+
+- `--dry-run` lists what would happen and touches nothing: no lock, no clone or fetch, no qmd call, no registry or last-run write. It still reads the forges' listings.
+- `--accept <collection-or-repo-id>@<full-oid>` confirms a held update, and only that way: a hold is taken by naming its full `held_oid`. Every hold prints its `held_oid` and the exact flag (`<collection>` is the opaque `hub-xxxxxxxx` name shown beside every hub). A prefix of the oid, or a bare `--accept <collection>` naming a held hub, takes no hold: the run prints `accept_needs_oid` with the held oid. A hold with a partial path list (`diff_too_large`) says so. A `code_dir_change` hold cannot be accepted: fix it upstream. The two kinds of accept never cross: `--accept <collection>@<oid>` takes only that hold and never the hub's pending client links, while a bare `--accept <hub>` (id or collection) takes only the hub's pending client code links and lists them, even when the hub is held (the hold stays, with the `accept_needs_oid` note). `--accept <hub>:<url>` takes one link. The "accepting" line for a hold prints only when that exact commit landed. A hold's protected paths for a non-org hub print only under `--verbose`.
+- `--accept-revocations <source>` lets a run revoke past the blast-radius cap (more than 3 repos, or 20% of a source) for that source.
+- `--prune` deletes revoked hub clones, listing each deletion. A clone with uncommitted or unpushed work is `prune_refused` with its reasons and path, and is reported on every run until you remove it by hand.
+- `--json` prints the same summary machine-readably. Every non-dry run also writes it, redacted, to `<config dir>/hubs/last-run.json`, so a failed timer run is visible later.
+
+Run order under one lock (`<config dir>/hubs/sync.lock`): list sources, sync hubs, engagement code clones, revocation, qmd indexing (`update`, then `cleanup` once when a fetch deleted files, then `embed` per hub; `cleanup` is reported as its own step and a failure exits `4`). A missing qmd leaves hubs synced but unindexed and still exits `0`, with a notice. When anything was revoked the output states that already-cloned content and backups cannot be clawed back.
+
+Exit codes. When several reasons apply the exit is the first of `2`, `5`, `3`, `4` in that order (`--json` `exit_reasons` lists every reason that applied): `0` ok; `1` usage, config or registry error; `2` a source or hub was unreachable (listing, clone or fetch); `3` something awaits you (held, pending, diverged, or a refused accept); `4` index partial (a qmd step failed); `5` revocation cap tripped; `6` another sync holds the lock.
+
+Redaction: hubs that are not org-tier, client code links, client repo names in kept-clone paths, restricted source ids, and every account and host print as `<restricted:N>` unless `--verbose`; `--json` and `last-run.json` carry the same redaction. Tokens never appear. A kept-clone path keeps the clone root (it is your own path) and hides only the client repo's directory name. A failure after the lock is taken writes a minimal `last-run.json` (exit `1` and an error code).
+
 ## Rollback
 
 A bad promotion is undone by a pull request, never a force push: `git revert <merge-commit>`, open the pull request, review, merge. Reverting leaves the content in history; for a leak, follow the Erasure steps in `skills/loam-using/references/hubs.md` and treat history, clones and forge caches as exposed.

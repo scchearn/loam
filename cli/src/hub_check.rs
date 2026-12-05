@@ -60,7 +60,7 @@ pub enum Tier {
 }
 
 impl Tier {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Tier::Org => "org",
             Tier::Engagement => "engagement",
@@ -485,7 +485,7 @@ pub enum Fail {
 }
 
 impl Fail {
-    fn reason(&self) -> &'static str {
+    pub(crate) fn reason(&self) -> &'static str {
         match self {
             Fail::NoTool(_) => "the forge command-line tool is not installed",
             Fail::NoToken(_) => "no token in the environment",
@@ -498,6 +498,8 @@ impl Fail {
     }
 }
 
+/// The per-call time limit: it bounds each single forge call, not a whole
+/// listing or check, so a many-page listing can take pages x this long.
 fn timeout() -> Duration {
     std::env::var("LOAM_HUB_CHECK_TIMEOUT_MS")
         .ok()
@@ -567,7 +569,7 @@ extern "C" {
 
 /// Kills the child and everything it started: a hung `gh` or `az` may have
 /// children of its own that would otherwise outlive the check.
-fn kill_tree(child: &mut Child) {
+pub(crate) fn kill_tree(child: &mut Child) {
     #[cfg(unix)]
     {
         let pid = child.id() as i32;
@@ -597,9 +599,51 @@ pub struct Tool {
     program: PathBuf,
     env: Vec<(String, String)>,
     limit: Duration,
+    cwd: Option<PathBuf>,
 }
 
+/// Credential variables the tools read. Removed from every child's inherited
+/// environment, so only the token a caller passes explicitly is ever in play
+/// (an ambient `GH_TOKEN` must never answer for a different account).
+const AMBIENT_TOKENS: [&str; 5] = [
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "AZURE_DEVOPS_EXT_PAT",
+];
+
 impl Tool {
+    /// A tool with an explicit, possibly empty, environment. Shared with the
+    /// hub-sync forge runner so both use one bounded, scrubbed spawn path.
+    pub(crate) fn with_env(program: &str, env: Vec<(String, String)>) -> Result<Tool, Fail> {
+        let path = find_on_path(program).ok_or(Fail::NoTool("tool"))?;
+        Ok(Tool {
+            program: path,
+            env,
+            limit: timeout(),
+            cwd: None,
+        })
+    }
+
+    /// Like [`Tool::with_env`] with an explicit time bound, for tools whose
+    /// work legitimately outlasts a forge call (`qmd embed`).
+    pub(crate) fn with_env_limit(
+        program: &str,
+        env: Vec<(String, String)>,
+        limit: Duration,
+    ) -> Result<Tool, Fail> {
+        let mut tool = Tool::with_env(program, env)?;
+        tool.limit = limit;
+        Ok(tool)
+    }
+
+    /// Runs the child from `dir` instead of the caller's working directory.
+    pub(crate) fn in_dir(mut self, dir: &Path) -> Tool {
+        self.cwd = Some(dir.to_owned());
+        self
+    }
+
     fn new(program: &str, token_var: &str) -> Result<Tool, Fail> {
         let token = std::env::var(token_var)
             .ok()
@@ -612,16 +656,43 @@ impl Tool {
             program: path,
             env: vec![(token_var.to_owned(), token)],
             limit: timeout(),
+            cwd: None,
         })
     }
 
     /// Runs the tool; returns stdout. Stderr is classified, never returned.
-    fn exec(&self, args: &[String]) -> Result<String, Fail> {
+    pub(crate) fn exec(&self, args: &[String]) -> Result<String, Fail> {
+        String::from_utf8(self.exec_bytes(args)?)
+            .map_err(|_| Fail::Unavailable("the forge reply was not UTF-8"))
+    }
+
+    /// Like [`Tool::exec`] but returns raw stdout, for callers that only need
+    /// to know the call succeeded (a file body need not be UTF-8).
+    pub(crate) fn exec_bytes(&self, args: &[String]) -> Result<Vec<u8>, Fail> {
+        let (out, truncated) = self.run_capture(args)?;
+        if truncated {
+            // An oversized reply is never a usable one.
+            return Err(Fail::Unavailable("the reply was too large"));
+        }
+        Ok(out)
+    }
+
+    /// Success is all that matters: stdout is drained but its size is
+    /// irrelevant (`qmd embed` progress output).
+    pub(crate) fn exec_status(&self, args: &[String]) -> Result<(), Fail> {
+        self.run_capture(args).map(|_| ())
+    }
+
+    fn run_capture(&self, args: &[String]) -> Result<(Vec<u8>, bool), Fail> {
         let mut cmd = Command::new(&self.program);
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(dir) = &self.cwd {
+            let _ = std::fs::create_dir_all(dir);
+            cmd.current_dir(dir);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -629,7 +700,10 @@ impl Tool {
         }
         for (key, _) in std::env::vars_os() {
             let upper = key.to_string_lossy().to_ascii_uppercase();
-            if upper.starts_with("GIT_") || upper == "GH_HOST" {
+            if upper.starts_with("GIT_")
+                || upper == "GH_HOST"
+                || AMBIENT_TOKENS.contains(&upper.as_str())
+            {
                 cmd.env_remove(&key);
             }
         }
@@ -665,10 +739,10 @@ impl Tool {
                 }
             }
         };
-        let out = out_reader.join().unwrap_or_default();
-        let err = err_reader.join().unwrap_or_default();
+        let (out, truncated) = out_reader.join().unwrap_or_default();
+        let (err, _) = err_reader.join().unwrap_or_default();
         if status.success() {
-            String::from_utf8(out).map_err(|_| Fail::Unavailable("the forge reply was not UTF-8"))
+            Ok((out, truncated))
         } else {
             Err(classify_output(
                 &String::from_utf8_lossy(&err),
@@ -678,12 +752,16 @@ impl Tool {
     }
 }
 
-fn read_bounded<R: Read>(stream: Option<R>) -> Vec<u8> {
+/// Reads up to `MAX_OUTPUT` bytes; the flag says whether more followed (the
+/// excess is drained and dropped so the child never blocks on a full pipe).
+fn read_bounded<R: Read>(stream: Option<R>) -> (Vec<u8>, bool) {
     let mut buffer = Vec::new();
-    if let Some(stream) = stream {
-        let _ = stream.take(MAX_OUTPUT).read_to_end(&mut buffer);
+    let mut truncated = false;
+    if let Some(mut stream) = stream {
+        let _ = (&mut stream).take(MAX_OUTPUT).read_to_end(&mut buffer);
+        truncated = std::io::copy(&mut stream, &mut std::io::sink()).is_ok_and(|n| n > 0);
     }
-    buffer
+    (buffer, truncated)
 }
 
 /// Flattens paginated output: arrays extend, objects contribute `key`'s array
@@ -705,6 +783,15 @@ fn flatten_pages(text: &str, key: Option<&str>) -> Result<Vec<Value>, Fail> {
     Ok(items)
 }
 
+/// The environment variable `gh` reads a token from for `host`.
+pub(crate) fn gh_token_var(host: &str) -> &'static str {
+    if host == "github.com" || host.ends_with(".ghe.com") {
+        "GH_TOKEN"
+    } else {
+        "GH_ENTERPRISE_TOKEN"
+    }
+}
+
 /// GitHub through `gh api`, read-only.
 pub struct Gh {
     tool: Tool,
@@ -713,13 +800,8 @@ pub struct Gh {
 
 impl Gh {
     pub fn new(host: &str) -> Result<Gh, Fail> {
-        let var = if host == "github.com" || host.ends_with(".ghe.com") {
-            "GH_TOKEN"
-        } else {
-            "GH_ENTERPRISE_TOKEN"
-        };
         Ok(Gh {
-            tool: Tool::new("gh", var)?,
+            tool: Tool::new("gh", gh_token_var(host))?,
             host: host.to_owned(),
         })
     }
@@ -889,7 +971,7 @@ fn want_bool(
 // Protected paths and CODEOWNERS
 // ---------------------------------------------------------------------------
 
-fn protected_paths() -> Vec<&'static str> {
+pub(crate) fn protected_paths() -> Vec<&'static str> {
     PROTECTED_PATHS
         .lines()
         .map(|l| l.trim_end_matches('\r').trim())
@@ -941,7 +1023,7 @@ fn glob(pattern: &[u8], text: &[u8]) -> bool {
 /// Whether a CODEOWNERS pattern covers `path` (gitignore-style: a trailing
 /// `/` is a directory, a leading or inner `/` anchors at the root, anything
 /// else matches at any depth, and a matched directory covers its contents).
-fn rule_matches(pattern: &str, path: &str) -> bool {
+pub(crate) fn rule_matches(pattern: &str, path: &str) -> bool {
     let dir_only = pattern.ends_with('/');
     let trimmed = pattern.trim_end_matches('/');
     let anchored = trimmed.starts_with('/') || trimmed.trim_start_matches('/').contains('/');
@@ -3437,6 +3519,23 @@ fn read_config(path: &Path) -> Result<Config, String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn an_oversized_reply_fails_exec_bytes_but_not_exec_status() {
+        use super::*;
+        // `head` is on PATH everywhere these tests run; 17 MiB > MAX_OUTPUT.
+        let tool = Tool::with_env("head", Vec::new()).unwrap();
+        let args = [
+            "-c".to_owned(),
+            "17000000".to_owned(),
+            "/dev/zero".to_owned(),
+        ];
+        assert!(tool.exec_bytes(&args).is_err());
+        assert!(tool.exec_status(&args).is_ok());
+        let small = ["-c".to_owned(), "10".to_owned(), "/dev/zero".to_owned()];
+        assert_eq!(tool.exec_bytes(&small).unwrap().len(), 10);
+    }
+
     use super::*;
 
     #[test]

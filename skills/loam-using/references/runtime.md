@@ -118,7 +118,45 @@ Skill-relevant subcommands (all run through `<native-runtime-command>`):
   a token for the admin account in `GH_TOKEN` or `AZURE_DEVOPS_EXT_PAT`.
   Exits 0 ok, 2 drift, 3 unknown (`--allow-unknown` downgrades unknown only),
   1 usage. Restricted names print as `<restricted:N>` unless `--verbose`; never
-  paste verbose output into public text. `hub sync` is not yet available.
+  paste verbose output into public text.
+
+- `hub sync [--dry-run] [--accept <collection-or-repo-id>@<full-oid> | <hub> | <hub>:<url>]... [--accept-revocations <source>]... [--prune] [--verbose] [--json]`
+  — gives this machine the hubs its forge accounts can read: lists each
+  `hub.sources` entry, clones or fast-forwards, indexes in qmd under opaque
+  `hub-xxxxxxxx` names, and revokes when access ends. Never runs at session
+  start; `state` reports `hub_tier` (and a `hub_not_indexed` hint) for a
+  workspace inside a synced hub. `--dry-run` only reads listings. Accepts:
+  `<collection-or-repo-id>@<full-oid>` takes one held update (a prefix or a
+  bare collection takes no hold), a bare `<hub>` takes only its pending client
+  links, `<hub>:<url>` one link. Exit codes, first match of 2>5>3>4: 0 ok (a
+  missing qmd also exits 0), 1 usage/config, 2 unreachable, 5 revocation cap
+  (`--accept-revocations`), 3 awaiting you (held, pending, diverged, refused
+  accept), 4 qmd step failed, 6 another sync running. Non-org hubs, client
+  links, accounts and hosts print as `<restricted:N>` unless `--verbose`, as
+  does `--json`; `<config dir>/hubs/last-run.json` is always redacted. Never
+  paste verbose output into public text. Revocation marks the registry entry
+  revoked and drops the qmd index. Clean client code clones are deleted at
+  revocation; hub clones stay until `--prune`, which deletes only hubs an
+  earlier run revoked. A dirty client clone (uncommitted or unpushed work) is
+  never deleted, not even by `--prune`: it is refused and reported, and the
+  user removes it by hand. Revoked content already cloned cannot be clawed
+  back.
+
+  Unattended runs: schedule `<native-runtime-command> hub sync --json`. The
+  runtime is never on PATH, and its path is version-specific
+  (`<configRoot>/runtime/<version>/<target>/loam`): use the absolute path, and
+  after `setup` or an update re-point the unit, plist or task at the new one.
+  Sync reads tokens through `gh auth token --user` and `az` and strips env
+  tokens from the processes it spawns, so a timer that runs while the user is
+  logged out cannot reach `gh`'s or `az`'s credential store: run the timer only
+  while logged in (no linger) or accept exit 2. Never put tokens in unit
+  files, plists or an EnvironmentFile. Linux: a systemd user timer
+  (`Type=oneshot` service, `OnCalendar`, `Persistent=true`); its minimal PATH
+  needs `git`, `gh`, `az`, `qmd` and `node`. macOS: a launchd agent with
+  `StartInterval`; launchd's PATH is short, so set `EnvironmentVariables`
+  `PATH` for the same tools. Windows: Task Scheduler as the user, "run only
+  when user is logged on". Check `last-run.json` and the exit code for
+  failures.
 
 `hooks`, `hook`, and `check versions` are adapter, setup, and release
 surfaces — not skill-callable state sources.

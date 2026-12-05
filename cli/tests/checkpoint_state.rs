@@ -34,6 +34,7 @@ fn state(workspace: &Path, extra: &[&str]) -> (i32, String, String) {
     let output = Command::new(binary)
         .args(&arguments)
         .env("PATH", "")
+        .env("LOAM_CONFIG_DIR", workspace.join(".loam-config"))
         .output()
         .expect("loam should run");
     (
@@ -180,6 +181,7 @@ fn the_workspace_can_come_from_the_environment() {
     let output = Command::new(binary)
         .args(["checkpoint", "state"])
         .env("PATH", "")
+        .env("LOAM_CONFIG_DIR", workspace.join(".loam-config"))
         .env("WORKSPACE", &workspace)
         .output()
         .expect("loam should run");
