@@ -925,6 +925,20 @@ mod tests {
     use super::*;
     use chrono::{DateTime, FixedOffset};
 
+    /// Re-acquire after a drop. On macOS a child forked by a parallel test can
+    /// briefly inherit the flock'd handle until it execs, so retry a moment.
+    fn reacquire(dir: &Path) -> SyncLock {
+        for _ in 0..100 {
+            match SyncLock::acquire(dir, now()) {
+                Err(LockError::Held { .. }) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                other => return other.unwrap(),
+            }
+        }
+        panic!("lock never came free");
+    }
+
     struct Scratch(PathBuf);
     impl Scratch {
         fn new(tag: &str) -> Self {
@@ -1310,7 +1324,7 @@ mod tests {
         assert!(matches!(busy, LockError::Held { .. }));
         assert_eq!(busy.exit_code(), EXIT_LOCK_BUSY);
         drop(first);
-        let again = SyncLock::acquire(&s.0, now()).unwrap();
+        let again = reacquire(&s.0);
         assert!(
             again.reclaimed.is_none(),
             "a clean release leaves nothing stale"
@@ -1335,7 +1349,7 @@ mod tests {
         // Garbage left behind is still reclaimed, with nothing to report.
         drop(lock);
         fs::write(s.0.join("sync.lock"), "???").unwrap();
-        let junk = SyncLock::acquire(&s.0, now()).unwrap();
+        let junk = reacquire(&s.0);
         assert_eq!(
             junk.reclaimed,
             Some(StaleLock {
