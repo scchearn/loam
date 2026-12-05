@@ -314,7 +314,7 @@ the skill runs. The table below shows how much space each skill uses against the
 | loam::auditing-guidance | 410 | 85 | 306 | 3,338 |
 | loam::ingesting-codebase | 329 | 76 | 309 | 4,529 |
 | loam::learning-from-session | 487 | 101 | 370 | 4,345 |
-| loam::linting-memory | 471 | 102 | 309 | 5,134 |
+| loam::linting-memory | 471 | 102 | 263 | 4,323 |
 | loam::normalizing-memory | 457 | 101 | 266 | 2,808 |
 | loam::promoting-to-hub | 732 | 158 | 67 | 2,316 |
 | loam::querying-memory | 530 | 105 | 210 | 2,189 |
@@ -328,7 +328,7 @@ the skill runs. The table below shows how much space each skill uses against the
 | loam::planning | 327 | 62 | 329 | 4,443 |
 | loam::resuming | 376 | 77 | 146 | 1,944 |
 | loam::setting-goals | 473 | 101 | 188 | 1,976 |
-| loam::starting | 166 | 34 | 358 | 5,030 |
+| loam::starting | 166 | 34 | 343 | 4,929 |
 | loam::writing-spec | 332 | 66 | 265 | 3,419 |
 <!-- END skill-metrics -->
 
