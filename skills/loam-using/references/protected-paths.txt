@@ -1,0 +1,32 @@
+# Canonical protected paths: agent-config and automation files a hub change
+# must not alter without forge review. One glob per line; '#' starts a comment.
+# Matching: an entry ending in '/' is a directory anchored at the repo root.
+# A bare file name (no '/') matches at any depth, so nested AGENTS.md and
+# CLAUDE.md count. An entry containing '/' but not ending in '/' is anchored
+# at the root. '*' does not match '/'.
+# .github/copilot-instructions.md is kept deliberately though .github/ covers it.
+.claude/
+.mcp.json
+.codex/
+.cursor/
+.opencode/
+.agents/
+.vscode/
+.github/
+azure-pipelines*.yml
+CODEOWNERS
+.gitattributes
+.gitignore
+.gitmodules
+.lfsconfig
+.envrc
+.gitleaks.toml
+.gitleaksignore
+.loam-hub.json
+.loam-hub-dedup-allow
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+.github/copilot-instructions.md
+.windsurfrules
+.cursorrules

@@ -13,9 +13,10 @@ import {
   spawnDetached, startTracked, terminateChild,
 } from './ingest-process.mjs';
 import { FingerprintError, fingerprintActionable } from './ingest-fingerprint.mjs';
+import { HUB_SKIP_REASON, isHubWorkspace } from './hub.mjs';
 import { commitMemoryWrites, readMemoryCommitConfig, snapshotMemory } from './memory-commit.mjs';
 
-export const PROMPT = 'Run the existing loam::ingesting-codebase skill for the provided workspace. Do not modify source files, commit, or push. Do not spawn other agents or subagents.';
+export const PROMPT = 'Run the existing loam::ingesting-codebase skill for the provided workspace. Do not modify source files, commit, or push. Do not spawn other agents or subagents. Apply the hub flow rule in `loam-using/references/hubs.md` `## Flow rule` to everything you write. When no one can be asked, treat an unknown tier as restricted.';
 const DEFAULTS = Object.freeze({ enabled: true, min_interval_seconds: 300, timeout_seconds: 900, lease_ttl_seconds: 1800, visibility: 'native', require_visible_worker: false });
 const CODEX_NATIVE_REASON = 'Call spawn_agent exactly once using the loam_ingestor agent profile, fork_turns set to "none", and task_name set to "loam_ingest_stop_<N>" where <N> is the numeric component of this hook_prompt\'s hook_run_id. Run the pending Loam code-memory ingestion, then finish this continuation immediately without doing any other work or spawning any additional agents.';
 const NATIVE_AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -159,7 +160,7 @@ function publicReason(reason) {
   if (reason === 'disabled' || reason === 'recursion') return 'disabled';
   if (['lease_held', 'orphan_live', 'orphan_unknown', 'duplicate_intent'].includes(reason)) return 'busy';
   if (reason === 'debounced' || reason === 'backoff') return 'too_soon';
-  if (['wiki_missing', 'codegraph_missing', 'no_pending', 'no_actionable_work'].includes(reason)) return 'nothing_to_do';
+  if (['wiki_missing', 'codegraph_missing', 'no_pending', 'no_actionable_work', 'hub_workspace'].includes(reason)) return 'nothing_to_do';
   return reason === 'ok' ? 'ok' : 'unavailable';
 }
 
@@ -180,6 +181,7 @@ export async function gate({ harness, payload = {}, globalRoot, env = process.en
   // Mark the recursion refusal distinctly from a config-disabled skip so the
   // hook-finish producer can emit claude_recursion_guard only for the former.
   if (recursion(payload, env)) return { action: 'skip', reason: 'disabled', recursion: true };
+  if (await isHubWorkspace(workspace)) return { action: 'skip', reason: publicReason(HUB_SKIP_REASON), detail: HUB_SKIP_REASON, workspace };
   const root = runRoot(globalRoot, workspace);
   await ensureRoot(root);
   const last = await json(join(root, 'last-run.json'), null);

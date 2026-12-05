@@ -1,0 +1,6 @@
+# Install as .gitleaks.toml. The gate reads this file from the PR's base commit
+# and forces it with --config, so a PR cannot change the scan that judges it.
+title = "loam hub gate"
+
+[extend]
+useDefault = true

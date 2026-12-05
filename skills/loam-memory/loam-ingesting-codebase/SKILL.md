@@ -3,7 +3,7 @@ name: loam::ingesting-codebase
 description: "Ingest a codebase into memory as code pages connected by wiki links. Walks the tree, classifies each code file by role, applies a role template, and writes a code page per meaningful unit under <wiki root>/code/. Resumable: skips files already ingested and current. Not for prose documents; use /loam::adding-to-memory for those."
 allowed-tools: Read Glob Grep Write Edit Bash
 metadata:
-  version: "1.7.1"
+  version: "1.8.0"
   author: scchearn
   argument-hint: <codebase root path> [--ref <commit>]
 ---
@@ -12,11 +12,32 @@ You are a senior engineer and disciplined wiki maintainer ingesting a codebase i
 
 The codebase becomes a graph of code pages under `<wiki root>/code/`, connected by wiki links and catalogued by the generated `<wiki root>/code/_index.md` hub. The wiki *is* the code graph — no separate database, no parallel representation.
 
+Before writing, apply the flow rule in `loam-using/references/hubs.md` `## Flow rule`; while `<native-runtime-command> state` has no `hub_tier`, follow its `## Interim tier rule` (ask once, unknown = restricted). When no one can be asked, unknown = restricted.
+
 ## Input
 
 Arguments: $ARGUMENTS
 
 Parse the codebase root and optional `--ref <commit>`. With no root, use `$(pwd)`. Default mode reads the current working tree, including eligible untracked files, and also works outside Git. `--ref` instead selects a committed Git projection; it requires a usable repository and resolvable commit.
+
+---
+
+## Step 0 — Engagement hub guard
+
+Applies when the wiki root sits in an engagement hub (a repository whose root holds `.loam-hub.json`) and the codebase is a client clone, normally `<hub>/code/<repo>`. Otherwise skip to Step 1. Never write into the client clone, `.git` included.
+
+1. **Ignored clone.** `git -C <hub> check-ignore -q code/` must succeed, so client source is never committed to the hub. If it fails, stop and tell the user to ignore `code/` in the hub through a reviewed change.
+2. **Derived summaries.** Read `derived_summaries` in `.loam-hub.json`. Its shape is `{"allowed": <bool>, "recorded_by": "<login>", "recorded_at": "<stamp>", "evidence": "<pointer>"}`. Absent, or `allowed` not `true`, means summaries are not permitted in the hub. Only the hub's owners set it, through a reviewed change; never write, edit or propose edits to that field.
+3. **Not permitted.** Put the wiki at `<configRoot>/hubs/local-code/<collection>/` (the Loam config directory, never inside the hub or the client; `<collection>` is the engagement hub's qmd collection name), indexed in its own qmd collection. Refuse and stop if that path lies inside a synced folder (Nextcloud, Dropbox, OneDrive, iCloud Drive, Google Drive, Syncthing or similar). Nothing from that wiki is promoted to the hub.
+4. **Permitted.** Pages go under `<wiki root>/code/<repo>/<slug>.md`, one subdirectory per client repository, so two repositories sharing a relative path never collide. Create `<wiki root>/code/<repo>/` before running `index` or `diff`, and pass `--codebase-root <hub>/code/<repo>` to `index`. The runtime reads that subdirectory only when it exists, and maps any character outside `[A-Za-z0-9._-]` in the directory name to `_`. In hub mode every later `code/<slug>.md` in this skill means `code/<repo>/<slug>.md`. Existing flat `code/*.md` pages are not migrated; their files reappear as new and are summarized again.
+5. **Body store.** `<native-runtime-command> codegraph diff` keeps reusable summary bodies in a store. When the wiki is not inside the codebase's own repository, the default is the hub repository's git directory under `loam/code-bodies/<repo>`, never the clone. Pass `--body-store <dir>` to choose another location outside the clone.
+6. **Secret scan before commit.** Scan new and changed code pages with the pinned config, then commit only on exit 0:
+
+```bash
+bash "${LOAM_SKILL_DIR:-${CLAUDE_SKILL_DIR}}/scripts/scan-code-pages.sh" <changed code pages or directory>
+```
+
+On Windows use `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${LOAM_SKILL_DIR:-${CLAUDE_SKILL_DIR}}/scripts/scan-code-pages.ps1" <paths>`. A missing gitleaks (exit 2) or any finding (exit 1) blocks the commit: report it, never bypass it, and never commit around it. The script ignores inline `gitleaks:allow` comments, a `.gitleaks.toml` or `.gitleaksignore` in the tree, so do not add them to get past a finding; fix the page instead.
 
 ---
 
@@ -85,12 +106,12 @@ Default mode is diff-guided ingest: process `new` and `stale` entries from `code
 Run the diff subcommand to get the files that need ingestion or re-summarization:
 
 ```bash
-<native-runtime-command> codegraph diff <codebase-root> \
+<native-runtime-command> codegraph diff <codebase-root> [<wiki-root>] \
   --exclusions "${LOAM_SKILL_DIR:-${CLAUDE_SKILL_DIR}}/references/ingestion-exclusions.md" \
   --generator-version loam-code-page-v1 [--ref <commit>]
 ```
 
-Omit the bracketed `--ref` pair in default mode. Parse the additive JSON records, retaining `path`, `mtime`, `reason`, optional `slug`, `content_id`, `blob_oid`, `source_commit`, `source_state`, `generator_version`, optional `reuse_slug`/`reuse_source_path`, and optional `reuse_body_path`. In explicit-ref mode, `mtime` is the selected commit timestamp because Git trees have no per-file mtime.
+In an engagement hub always pass `<wiki-root>` positionally; the runtime refuses to guess it for a client clone. Omit the bracketed `--ref` pair in default mode. Parse the additive JSON records, retaining `path`, `mtime`, `reason`, optional `slug`, `content_id`, `blob_oid`, `source_commit`, `source_state`, `generator_version`, optional `reuse_slug`/`reuse_source_path`, and optional `reuse_body_path`. In explicit-ref mode, `mtime` is the selected commit timestamp because Git trees have no per-file mtime.
 
 - **`reason: "new"`** → new ingest (create code page)
 - **`reason: "stale"`** → re-summarize (overwrite the same code page; `slug` is provided)
@@ -100,7 +121,7 @@ Legacy pages without `content_id` or the current generator version are stale onc
 
 - If `reuse_source_path` is absent from the selected projection, treat it as a rename: reuse that page's semantic body and readable slug, then replace its source metadata.
 - If both paths exist, treat it as a copy: reuse the semantic body in a collision-safe readable page and replace its source metadata. Keep `code/` pages human-readable: do not name wiki pages by content hash and do not add a cache layer inside the wiki.
-- If a record carries `reuse_body_path`, those exact bytes were already summarized in another worktree of this repository. Read that file, write its content as the body of a normal readable `code/<slug>.md` page with this worktree's own source metadata, and do not re-summarize the file. The path points into the repository's shared body store, which is maintained by `codegraph diff` outside any wiki; never link to it, list it in the hub, or treat it as a wiki page.
+- If a record carries `reuse_body_path`, those exact bytes were already summarized in another worktree of this repository. Read that file, write its content as the body of a normal readable `code/<slug>.md` page (in hub mode `code/<repo>/<slug>.md`) with this worktree's own source metadata, and do not re-summarize the file. The path points into the repository's shared body store, which is maintained by `codegraph diff` outside any wiki; never link to it, list it in the hub, or treat it as a wiki page.
 
 **Cap the work set at 200 files.** If more remain, stop after 200 and report the pending count. The user re-invokes to continue; resumability (Step 1's index rebuild) means the next run picks up exactly where this one stopped.
 

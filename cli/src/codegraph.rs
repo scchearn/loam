@@ -203,6 +203,13 @@ fn run_diff(mut args: impl Iterator<Item = String>) -> i32 {
         match arg.as_str() {
             "--no-gitignore" => options.no_gitignore = true,
             "--strict" => {}
+            "--body-store" => {
+                let Some(path) = args.next() else {
+                    eprintln!("Error: --body-store requires a directory");
+                    return 1;
+                };
+                options.body_store = Some(PathBuf::from(path));
+            }
             "--ref" => {
                 let Some(value) = args.next() else {
                     eprintln!("Error: --ref requires a commit");
@@ -250,6 +257,13 @@ fn run_diff(mut args: impl Iterator<Item = String>) -> i32 {
             }
             path
         }
+        None if under_hub(&codebase_root) => {
+            eprintln!(
+                "Error: {} sits inside an engagement hub; the wiki cannot be auto-resolved from a client clone. Pass the wiki root explicitly: loam codegraph diff <codebase-root> <wiki-root>",
+                codebase_root.display()
+            );
+            return 2;
+        }
         None => match crate::state::resolve_wiki_root(&codebase_root) {
             Some(path) => path,
             None => {
@@ -283,9 +297,9 @@ fn run_diff(mut args: impl Iterator<Item = String>) -> i32 {
     // The store is repo-scoped and shared by every worktree. Publishing local bodies here
     // keeps it current without adding a step for the agent, and back-fills an existing
     // corpus the first time a repository sees this version. Absent outside Git.
-    let store_root = GitRepo::discover(&codebase_root).and_then(|git| git.store_root());
+    let store_root = resolve_store_root(&codebase_root, &wiki_root, options.body_store.as_deref());
     if let Some(store_root) = store_root.as_deref() {
-        store_sync(store_root, &wiki_root, &index);
+        store_sync(store_root, &index);
     }
 
     let mut entries = Vec::new();
@@ -323,6 +337,79 @@ fn run_diff(mut args: impl Iterator<Item = String>) -> i32 {
     }
     println!("[{}]", entries.join(","));
     0
+}
+
+/// Where `diff` publishes summary bodies. An explicit `--body-store` wins. Otherwise the
+/// store sits beside the codebase's own Git metadata, except when the wiki belongs to a
+/// different Git repository (an engagement hub holding pages for a client clone): then it
+/// goes under the hub's `.git/loam/code-bodies/<repo>`, so nothing is ever written into the
+/// client clone, `.git` included.
+fn resolve_store_root(
+    codebase_root: &Path,
+    wiki_root: &Path,
+    explicit: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(path) = explicit {
+        return Some(path.to_path_buf());
+    }
+    let client = GitRepo::discover(codebase_root);
+    // The wiki lives inside the codebase's own work tree: the ordinary single-repo case.
+    let wiki_inside_client = client
+        .as_ref()
+        .is_some_and(|git| is_inside(wiki_root, &git.root));
+    if wiki_inside_client {
+        return client.and_then(|git| git.store_root());
+    }
+    // The wiki belongs elsewhere (an engagement hub). Never touch the client clone: use the
+    // hub repository's store when it has one, otherwise publish nothing.
+    let hub = GitRepo::discover(wiki_root).and_then(|git| git.common_dir)?;
+    Some(
+        hub.join("loam")
+            .join("code-bodies")
+            .join(repo_store_name(codebase_root)),
+    )
+}
+
+/// True when a directory above `codebase_root` holds `.loam-hub.json`, i.e. the codebase is
+/// a client clone inside an engagement hub.
+fn under_hub(codebase_root: &Path) -> bool {
+    let root = fs::canonicalize(codebase_root).unwrap_or_else(|_| codebase_root.to_path_buf());
+    root.ancestors()
+        .skip(1)
+        .any(|dir| dir.join(".loam-hub.json").is_file())
+}
+
+fn is_inside(path: &Path, root: &Path) -> bool {
+    match (fs::canonicalize(path), fs::canonicalize(root)) {
+        (Ok(path), Ok(root)) => path.starts_with(root),
+        _ => path.starts_with(root),
+    }
+}
+
+/// The repository directory name, restricted to characters safe in a path component.
+fn repo_store_name(codebase_root: &Path) -> String {
+    let name = fs::canonicalize(codebase_root)
+        .ok()
+        .and_then(|path| {
+            path.file_name()
+                .and_then(|value| value.to_str().map(str::to_owned))
+        })
+        .unwrap_or_default();
+    let safe: String = name
+        .chars()
+        .map(|value| {
+            if value.is_ascii_alphanumeric() || matches!(value, '-' | '_' | '.') {
+                value
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.is_empty() || safe.chars().all(|value| value == '.') {
+        "repo".to_owned()
+    } else {
+        safe
+    }
 }
 
 fn diff_record_json(
@@ -404,6 +491,7 @@ fn validate_wiki_root(wiki_root: &Path) -> Result<(), i32> {
 struct IndexEntry {
     source_path: String,
     slug: String,
+    page: PathBuf,
     ingested_at: String,
     source_size: Option<String>,
     content_hash: String,
@@ -418,7 +506,7 @@ struct IndexEntry {
 fn index_records(wiki_root: &Path, codebase_root: Option<&Path>) -> Vec<IndexEntry> {
     let mut seen = HashSet::new();
     let mut entries = Vec::new();
-    for directory in [wiki_root.join("code"), wiki_root.join("entities")] {
+    for directory in page_directories(wiki_root, codebase_root) {
         let Ok(read_dir) = fs::read_dir(&directory) else {
             continue;
         };
@@ -448,6 +536,7 @@ fn index_records(wiki_root: &Path, codebase_root: Option<&Path>) -> Vec<IndexEnt
             });
             entries.push(IndexEntry {
                 source_path,
+                page: page.clone(),
                 slug: page
                     .file_stem()
                     .and_then(|value| value.to_str())
@@ -466,6 +555,17 @@ fn index_records(wiki_root: &Path, codebase_root: Option<&Path>) -> Vec<IndexEnt
         }
     }
     entries
+}
+
+/// Directories holding code pages for `codebase_root`. A hub keeps one subdirectory per
+/// client repository (`code/<repo>/`); when it exists for this codebase it is read instead
+/// of the flat `code/`, so two repositories sharing a relative path stay separate.
+fn page_directories(wiki_root: &Path, codebase_root: Option<&Path>) -> Vec<PathBuf> {
+    let flat = wiki_root.join("code");
+    let per_repo = codebase_root
+        .map(|root| flat.join(repo_store_name(root)))
+        .filter(|path| path.is_dir());
+    vec![per_repo.unwrap_or(flat), wiki_root.join("entities")]
 }
 
 fn resolve_source(source_path: &str, codebase_root: Option<&Path>) -> PathBuf {
@@ -611,7 +711,7 @@ fn usage() {
         "  loam codegraph walk  <codebase-root> [--exclusions <file>] [--summary] [--no-gitignore] [--ref <commit>] [--generator-version <opaque>]"
     );
     eprintln!(
-        "  loam codegraph diff  <codebase-root> [<wiki-root>] [--exclusions <file>] [--no-gitignore] [--strict] [--ref <commit>] [--generator-version <opaque>]"
+        "  loam codegraph diff  <codebase-root> [<wiki-root>] [--exclusions <file>] [--no-gitignore] [--strict] [--ref <commit>] [--generator-version <opaque>] [--body-store <dir>]"
     );
 }
 
@@ -622,6 +722,7 @@ struct Options {
     exclusions: Option<PathBuf>,
     source_ref: Option<String>,
     generator_version: String,
+    body_store: Option<PathBuf>,
 }
 
 struct Exclusions {
@@ -1490,7 +1591,7 @@ fn store_lookup(store_root: &Path, content_id: &str) -> Option<PathBuf> {
 
 /// Copy every local page body into the store so a sibling worktree can reuse it later,
 /// including after this worktree is removed. Back-fills an existing corpus on first run.
-fn store_sync(store_root: &Path, wiki_root: &Path, index: &[IndexEntry]) {
+fn store_sync(store_root: &Path, index: &[IndexEntry]) {
     for entry in index {
         if entry.content_id.is_empty() {
             continue;
@@ -1501,12 +1602,8 @@ fn store_sync(store_root: &Path, wiki_root: &Path, index: &[IndexEntry]) {
         if store_root.join(key).exists() {
             continue;
         }
-        for directory in ["code", "entities"] {
-            let page = wiki_root.join(directory).join(format!("{}.md", entry.slug));
-            if let Some(body) = page_body(&page) {
-                store_publish(store_root, &entry.content_id, &body);
-                break;
-            }
+        if let Some(body) = page_body(&entry.page) {
+            store_publish(store_root, &entry.content_id, &body);
         }
     }
 }

@@ -112,8 +112,32 @@ Skill-relevant subcommands (all run through `<native-runtime-command>`):
   and only the user decides to prune. The output lists local client paths:
   never paste it into public text. Available from runtime 1.0.4.
 
+- `hub check [--hub <id>] [--json] [--verbose] [--allow-unknown] [--config <file>]` — admin-run,
+  read-only audit of each hub's forge configuration (gate settings, and the
+  reader set of restricted hubs) against `<config dir>/hubs/check.json`. Needs
+  a token for the admin account in `GH_TOKEN` or `AZURE_DEVOPS_EXT_PAT`.
+  Exits 0 ok, 2 drift, 3 unknown (`--allow-unknown` downgrades unknown only),
+  1 usage. Restricted names print as `<restricted:N>` unless `--verbose`; never
+  paste verbose output into public text. `hub sync` is not yet available.
+
 `hooks`, `hook`, and `check versions` are adapter, setup, and release
 surfaces — not skill-callable state sources.
+
+## Page trust tier
+
+`<native-runtime-command> seal tier <page> [--json]` reports a page's trust
+tier for this reader: `asserted`, `derived` or `verified`. Default output is
+one line starting with the tier; `--json` adds `unsealed_text` and per-span
+detail (`anchor`, `tier`, `seal`, `verdict`, `effective_level`, `lifecycle`,
+`signer`). Superseded seals are `asserted`; disputed seals keep their tier and
+are flagged. Body text outside seal spans makes the page `asserted`; headings,
+thematic breaks, blank lines, front matter and loam marker lines are not body
+text, while any other content (including other HTML comments) is. It exits 0
+whenever it can answer and 2 on usage errors, a missing page, or an unreadable
+trust store or seal record. Skills that promote or read pages call it rather
+than guessing the tier; if the command is refused as unknown, stop with
+`npx @scchearn/loam setup`. Mapping and edge rules: `references/seals.md`
+(Page tier).
 
 ## Federation
 
@@ -204,3 +228,39 @@ Rules:
 This makes the integration state a closed loop: native state signals, the skill
 acts, and the next-most-pressing signal surfaces to the user instead of dying
 in JSON.
+
+## Hub lint domain (HUB001-HUB008)
+
+`<native-runtime-command> lint --only hub [--changed-from <ref>] "$WORKSPACE_ROOT"` is the promotion gate for a shared hub wiki. It runs only when asked for: a bare `lint` never emits `HUB*` findings. Findings report domain `hub`. Every rule is an error except HUB005(c), which is a warning; a warning still exits 2, so it blocks CI like an error does.
+
+`--changed-from <ref>` keeps findings on files changed since `<ref>` (`git diff --name-only <ref>...HEAD`), so a page that was already red does not block an unrelated change. A finding is also kept when the file its consequence rests on changed: a HUB005/HUB006 finding survives if the record's page, the record or its capture changed (deleting or editing a sealed page is caught), and HUB008 survives if `index.md` changed. HUB004 still compares a changed page against the whole hub. The command needs git history down to the merge base; in CI use a full checkout (`fetch-depth: 0`) or the gate exits 1 with the git error.
+
+| Rule | Fires when |
+|---|---|
+| HUB001 | A page under `wiki/{topics,entities,concepts,analyses}/` has no `provenance:` stamp. `index.md`, `log.md`, `SCHEMA.md`, `_index.md`, `wiki/code/**` and `wiki/.seals/**` are exempt. |
+| HUB002 | A stamp entry is malformed (grammar below), or a page is unreadable or not valid UTF-8. |
+| HUB003 | Any file exists under `wiki/checkpoints/`. |
+| HUB004 | Two pages share a normalized slug or `title`. Stop words come from `.loam-hub.json` (`{"stop_words": [...]}`; an invalid file is itself an error); reviewed pairs go in `.loam-hub-dedup-allow` (one normalized slug or wiki-relative page path per line). |
+| HUB005 | (a) a non-superseded seal record whose page is gone; (b) a capture referenced only by records whose page is gone (shared captures are counted by reference), or any file under `evidence/sha256` that no record references (an erasure leftover that still holds the sealed text); (c) a live record citing an (a) record (warning). A record or store that cannot be read is also reported here, fail closed. |
+| HUB006 | A seal or update record, or a capture, still carries text its page no longer holds: the sealed text or the locator prefix/suffix is missing from the page, superseded chain members included. A record whose page is gone and that HUB005(a) did not report (retracted or superseded) is reported here, so retracting never hides a deleted page's text. |
+| HUB007 | Bidirectional controls, zero-width space or non-joiner, an HTML comment that is not a valid loam marker or the exact memory-map pair (outside code), `data:<mime>;base64,` URIs, base64 runs of 128+ characters, or any symlink under the wiki. U+200D and U+200E/U+200F are not flagged. |
+| HUB008 | A wiki page is missing from `index.md` (hidden directories such as `.obsidian` are skipped). |
+
+Stamp grammar: front matter `provenance:` is a list of flat entries with exactly `origin`, `revision`, `actor`, `promoted_at`, `trust_tier_at_promotion`; one entry is appended per promotion or amend. A trailing ` # comment` is allowed; quotes must pair.
+
+- `origin`: `<host>[:port]/<group>[/<subgroup>...]/<repo>` (org-tier), `<tier>:<12 hex>` for `engagement`, `restricted` or `client-shared`, `legacy` (adopted pages), or `hub` (written in the hub). `..` segments are rejected.
+- `revision`: 40 or 64 lowercase hex, or `uncommitted:<sha256>`.
+- `actor`: forge login or instance id, never an email.
+- `promoted_at`: `YYYY-MM-DD HH:MM ±HH:MM`; `±HHMM` is accepted and normalized.
+- `trust_tier_at_promotion`: `asserted`, `verified` or `derived`.
+
+### HUB005/HUB006 versus SEL002/SEL004
+
+The families look at the same store from two sides. SEL002, SEL004 and SEL007 are warnings in the `seals` domain and ask "is this seal still sound for the page it is on?" HUB005 and HUB006 are gate errors in the `hub` domain and ask "does the store still carry something the page no longer does?" Seal records copy the sealed text and captures can be shared, so a store that outlives its page keeps content the page dropped.
+
+Which fires first depends on the domain you run: under `--only seals` a deleted page shows as SEL002 and an edited-out span as SEL004; under `--only hub` the same states show as HUB005(a) and HUB006. A clean `seals` run does not imply a clean hub.
+
+Which to fix depends on where you are:
+
+- **In a hub**, the fix for HUB005 and HUB006 is to remove the record file and any capture that only it kept going forward (erasure). Re-sealing, retracting or superseding does not clear them: a retracted or superseded record still carries its text, and HUB006 covers superseded chain members. Clear HUB005(c) by removing the citing record or re-pointing it; it is a warning but still exits 2.
+- **In a local wiki** (not a hub), use the seal workflow: SEL004 is cleared by a re-seal that supersedes the old record; SEL002 by re-homing the span or retracting the record. Never edit or delete a record by hand there.

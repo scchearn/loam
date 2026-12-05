@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# Graduation guard: proves nothing commercial crossed into a fresh engagement hub. Fail closed.
+# Usage: graduation-guard.sh --engagement <repo> --commercial <repo> --deny-file <file> [--text <file>]...
+#   --engagement  the engagement hub working tree (a git repo; may be empty, may hold uncommitted files)
+#   --commercial  the commercial hub clone (read only)
+#   --deny-file   required. One entry per line: a restricted name (every entry is matched, however
+#                 short), or `figure:<number>` (separators, spaces between 3-digit groups, currency
+#                 symbols, decimal comma and k/m suffixes are ignored when matching). At least one
+#                 `figure:` entry is required; `figure:none` states there is none.
+#   --text        drafted commit message or other text to check (also scanned for secrets)
+# Checks, in order: no commit shared with the commercial hub; no LFS filter; gitleaks over the
+# tree, a dump of every git object (commits, tags, blobs, trees, staged and unreachable ones) and
+# the texts; then over the tree, every path and symlink target, the object dump and the texts:
+# every commercial page title, file slug and folder name, the commercial hub's own name, and the
+# deny file (lower-cased, punctuation collapsed; multi-word names also match with spaces removed).
+# A hit is reported by place, never by value.
+# Exit: 0 clean, 1 refused or finding, 2 tool missing, unreadable input or bad usage.
+set -u -o pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+config="$here/gitleaks-pinned.toml"
+block() { echo "BLOCKED: $1" >&2; exit 2; }
+
+# No inherited git environment, and replace refs never hide objects.
+while IFS= read -r v; do unset "$v"; done < <(compgen -e | grep '^GIT_' || true)
+gitenv() { git --no-replace-objects "$@"; }
+
+eng=""; com=""; deny=""; texts=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --engagement) eng="${2:-}"; shift 2 ;;
+    --commercial) com="${2:-}"; shift 2 ;;
+    --deny-file) deny="${2:-}"; shift 2 ;;
+    --text) texts+=("${2:-}"); shift 2 ;;
+    *) block "unknown argument: $1" ;;
+  esac
+done
+[ -n "$eng" ] && [ -n "$com" ] && [ -n "$deny" ] || block "usage: graduation-guard.sh --engagement <repo> --commercial <repo> --deny-file <file> [--text <file>]..."
+while [ "${#eng}" -gt 1 ] && [ "${eng%/}" != "$eng" ]; do eng="${eng%/}"; done
+while [ "${#com}" -gt 1 ] && [ "${com%/}" != "$com" ]; do com="${com%/}"; done
+command -v gitleaks >/dev/null 2>&1 || block "gitleaks is not installed; nothing can graduate unscanned."
+[ -f "$config" ] || block "pinned gitleaks config missing: $config"
+[ -f "$deny" ] || block "no such deny file: $deny"
+for t in "${texts[@]+"${texts[@]}"}"; do [ -f "$t" ] || block "no such text file: $t"; done
+gitenv -C "$eng" rev-parse --git-dir >/dev/null 2>&1 || block "not a git repo: $eng"
+gitenv -C "$com" rev-parse --git-dir >/dev/null 2>&1 || block "not a git repo: $com"
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/loam-grad-XXXXXX")" || block "mktemp failed"
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/empty" "$work/tree" "$work/stage" "$work/dumpdir"
+: > "$work/none"
+status=0
+
+# 1. Shared history: any commit object present in both repositories, reachable or not.
+commits() { gitenv -C "$1" cat-file --batch-all-objects --batch-check='%(objecttype) %(objectname)' | awk '$1 == "commit" { print $2 }' | sort -u; }
+commits "$eng" > "$work/eng-oids" || block "listing the engagement objects failed"
+commits "$com" > "$work/com-oids" || block "listing the commercial objects failed"
+comm -12 "$work/eng-oids" "$work/com-oids" > "$work/shared" || block "comparing histories failed"
+if [ -s "$work/shared" ]; then
+  echo "REFUSED: the engagement repo shares history with the commercial hub; create it empty." >&2
+  exit 1
+fi
+
+# Materialize what will be scanned. An unreadable file stops the run.
+tar -C "$eng" --exclude=.git -cf - . | tar -C "$work/tree" -xf - || block "copy of the engagement tree failed (unreadable file?)"
+gitenv -C "$eng" cat-file --batch-all-objects --batch > "$work/dump.raw" || block "object dump failed"
+# Header lines are dropped (they are hex ids); NUL becomes a newline so tree entry names are text.
+LC_ALL=C grep -a -v -E '^[0-9a-f]{40,64} (commit|tree|blob|tag) [0-9]+$' "$work/dump.raw" | LC_ALL=C tr '\000' '\n' > "$work/dumpdir/objects.txt"
+ps=("${PIPESTATUS[@]}")
+{ [ "${ps[0]}" -le 1 ] && [ "${ps[1]}" -eq 0 ]; } || block "object dump failed"
+rm -f "$work/dump.raw"
+
+# Figure view: no git-internal numbers (modes, timestamps, zones, ids). Blob contents, commit and
+# tag messages, identities without time, and tree entry names only.
+gitenv -C "$eng" cat-file --batch-all-objects --batch-check='%(objecttype) %(objectname)' > "$work/types" || block "listing objects failed"
+awk '$1 == "blob" { print $2 }' "$work/types" > "$work/blob-ids" || block "listing blobs failed"
+awk '$1 == "commit" || $1 == "tag" { print $2 }' "$work/types" > "$work/msg-ids" || block "listing commits failed"
+gitenv -C "$eng" cat-file --batch < "$work/blob-ids" > "$work/blobs.raw" || block "blob dump failed"
+gitenv -C "$eng" cat-file --batch < "$work/msg-ids" > "$work/msgs.raw" || block "commit dump failed"
+(
+  LC_ALL=C grep -a -v -E '^[0-9a-f]{40,64} blob [0-9]+$' "$work/blobs.raw" | LC_ALL=C tr '\000' '\n'
+  ps=("${PIPESTATUS[@]}"); { [ "${ps[0]}" -le 1 ] && [ "${ps[1]}" -eq 0 ]; } || exit 9
+  LC_ALL=C grep -a -v -E -e '^[0-9a-f]{40,64} (commit|tag) [0-9]+$' -e '^(tree|parent|object|type) [0-9a-f]+$' "$work/msgs.raw" \
+    | LC_ALL=C sed -E '/^(author|committer|tagger) /s/ [0-9]+ [+-][0-9]{4}$//'
+  ps=("${PIPESTATUS[@]}"); { [ "${ps[0]}" -le 1 ] && [ "${ps[1]}" -eq 0 ]; } || exit 9
+  gitenv -C "$eng" rev-list --objects --all | sed 's/^[0-9a-f]* *//' || exit 9
+  gitenv -C "$eng" ls-files -z | tr '\000' '\n' || exit 9
+) > "$work/figview.txt" 2>/dev/null || block "building the figure view failed"
+rm -f "$work/blobs.raw" "$work/msgs.raw"
+{ (cd "$work/tree" && find . -mindepth 1 -print) || exit 1
+  (cd "$work/tree" && find . -type l -exec readlink {} \;) || exit 1
+  gitenv -C "$eng" ls-files --stage || exit 1
+} > "$work/paths.txt" 2>/dev/null || block "listing paths failed"
+{ (cd "$work/tree" && find . -mindepth 1 -print) || exit 1
+  (cd "$work/tree" && find . -type l -exec readlink {} \;) || exit 1
+  gitenv -C "$eng" ls-files -z | tr '\000' '\n' || exit 1
+} > "$work/pathsfig.txt" 2>/dev/null || block "listing paths failed"
+
+# LFS pointers hide content from every scan: refuse.
+find "$work/tree" -name .gitattributes -type f -exec grep -l 'filter=lfs' {} + > "$work/lfs" 2>/dev/null
+if [ -s "$work/lfs" ]; then
+  echo "REFUSED: .gitattributes uses filter=lfs; pointers hide content from the scan." >&2; exit 1
+fi
+rc=0; LC_ALL=C grep -a -q 'filter=lfs' "$work/dumpdir/objects.txt" || rc=$?
+case "$rc" in 0) echo "REFUSED: history references filter=lfs; pointers hide content from the scan." >&2; exit 1 ;; 1) ;; *) block "scan of the object dump failed" ;; esac
+
+n=0
+for t in "${texts[@]+"${texts[@]}"}"; do n=$((n + 1)); cp "$t" "$work/stage/text-$n.txt" || block "copy failed"; done
+
+# 2. Secrets: tree, object dump, texts.
+leaks() { # <dir> <place>
+  (cd "$work/empty" && gitleaks dir "$1" --config "$config" --ignore-gitleaks-allow \
+    --gitleaks-ignore-path "$work/none" --no-banner --redact --exit-code 1 >&2)
+  case "$?" in 0) ;; 1) echo "FINDING: gitleaks reported a secret in the $2" >&2; status=1 ;; *) block "gitleaks failed on the $2" ;; esac
+}
+leaks "$work/tree" "tree"
+leaks "$work/dumpdir" "git objects"
+[ "$n" -eq 0 ] || leaks "$work/stage" "texts"
+
+# 3. Terms. Commercial names need 4+ characters and are not structural words; deny-file entries
+#    are always taken whole.
+norm() { LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -cs 'a-z0-9\200-\377' ' '; }
+: > "$work/terms"; : > "$work/sterms"; : > "$work/figures"
+skipped=0
+add_term() { # <value> <strict: 1 for commercial names>
+  local t sq
+  t="$(printf '%s' "$1" | norm | sed 's/^ *//;s/ *$//')" || block "normalization failed"
+  if [ -z "$t" ]; then
+    [ "$2" = 1 ] && return 0
+    block "a deny-file entry has no letters or digits"
+  fi
+  if [ "$2" = 1 ]; then
+    case "$t" in index|log|readme|wiki|clients|client|pages|docs|notes|overview|proposal|scope) skipped=$((skipped + 1)); return 0 ;; esac
+    if [ "${#t}" -lt 4 ]; then skipped=$((skipped + 1)); return 0; fi
+  fi
+  printf ' %s \n' "$t" >> "$work/terms"
+  case "$t" in *' '*) sq="${t// /}"; [ "${#sq}" -lt 6 ] || printf '%s\n' "$sq" >> "$work/sterms" ;; esac
+}
+# shellcheck disable=SC2016 # awk program, not shell expansion
+title_awk='NR == 1 && $0 == "---" { fm = 1; next }
+fm && $0 == "---" { fm = 0; next }
+fm && /^title:/ { sub(/^title:[ \t]*/, ""); q = sprintf("%c", 39); gsub("^[\"" q "]|[\"" q "]$", ""); print; next }
+!fm && /^# / { sub(/^# /, ""); print; exit }'
+find "$com" -name .git -prune -o -type f -name '*.md' -print0 > "$work/com-pages" || block "listing commercial pages failed"
+[ -s "$work/com-pages" ] || block "no commercial pages found in $com; check --commercial"
+while IFS= read -r -d '' f; do
+  rel="${f#"$com"/}"
+  add_term "$(basename "$rel" .md)" 1
+  d="$(dirname "$rel")"
+  while [ "$d" != "." ] && [ "$d" != "/" ]; do add_term "$(basename "$d")" 1; d="$(dirname "$d")"; done
+  awk "$title_awk" "$f" > "$work/titles" || block "reading a commercial page failed"
+  while IFS= read -r line; do add_term "$line" 1; done < "$work/titles"
+done < "$work/com-pages"
+add_term "$(basename "$com")" 1
+cr="$(gitenv -C "$com" remote get-url origin 2>/dev/null || true)"
+[ -z "$cr" ] || { cr="${cr%.git}"; add_term "$(basename "$cr")" 1; add_term "${cr#*://}" 1; }
+have_fig=0
+while IFS= read -r line || [ -n "$line" ]; do
+  line="${line%$'\r'}"
+  case "$line" in
+    ''|'#'*) ;;
+    figure:*) v="$(printf '%s' "${line#figure:}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+              have_fig=1
+              case "$(printf '%s' "$v" | tr '[:upper:]' '[:lower:]')" in none) ;; *) printf '%s\n' "$v" >> "$work/figures" ;; esac ;;
+    *) add_term "$line" 0 ;;
+  esac
+done < "$deny"
+[ "$have_fig" -eq 1 ] || block "the deny file needs at least one figure: entry (or figure:none)"
+[ -s "$work/terms" ] || block "no terms to check; refusing to report clean"
+[ "$skipped" -eq 0 ] || echo "NOTE: $skipped short or structural commercial names were not checked." >&2
+
+check() { # <label> <file> [<figure view file>]
+  local rc hit figfile
+  figfile="${3:-$2}"
+  norm < "$2" > "$work/n1" || block "normalizing $1 failed"
+  { printf ' '; cat "$work/n1"; printf ' '; } > "$work/n2" || block "normalizing $1 failed"
+  rc=0; grep -a -q -F -f "$work/terms" "$work/n2" || rc=$?
+  case "$rc" in 0) echo "FINDING: commercial title, slug or restricted name present in $1" >&2; status=1 ;; 1) ;; *) block "term scan failed on $1" ;; esac
+  if [ -s "$work/sterms" ]; then
+    LC_ALL=C tr -d ' ' < "$work/n1" > "$work/n3" || block "normalizing $1 failed"
+    rc=0; grep -a -q -F -f "$work/sterms" "$work/n3" || rc=$?
+    case "$rc" in 0) echo "FINDING: commercial title, slug or restricted name present in $1 (spaces removed)" >&2; status=1 ;; 1) ;; *) block "term scan failed on $1" ;; esac
+  fi
+  if [ -s "$work/figures" ]; then
+    hit="$(LC_ALL=C awk -f "$here/figure-match.awk" "$work/figures" "$figfile")" || block "figure scan failed on $1"
+    [ -z "$hit" ] || { echo "FINDING: restricted figure present in $1" >&2; status=1; }
+  fi
+}
+find "$work/tree" -type f -print0 > "$work/tree-files" || block "listing the tree failed"
+while IFS= read -r -d '' f; do check "${f#"$work"/tree/}" "$f"; done < "$work/tree-files"
+check "paths and symlink targets" "$work/paths.txt" "$work/pathsfig.txt"
+check "git objects" "$work/dumpdir/objects.txt" "$work/figview.txt"
+for f in "$work"/stage/text-*.txt; do [ -f "$f" ] && check "$(basename "$f")" "$f"; done
+
+[ "$status" -eq 0 ] && echo "GRADUATION CLEAN"
+exit "$status"

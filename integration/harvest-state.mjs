@@ -110,7 +110,7 @@ export function harvestPublicReason(reason) {
   if (reason === 'disabled' || reason === 'recursion') return 'disabled';
   if (['lease_held', 'orphan_live', 'orphan_unknown'].includes(reason)) return 'busy';
   if (reason === 'debounced' || reason === 'backoff') return 'too_soon';
-  if (['wiki_missing', 'below_threshold', 'nothing_durable', 'foreign_workspace'].includes(reason)) return 'nothing_to_do';
+  if (['wiki_missing', 'below_threshold', 'nothing_durable', 'foreign_workspace', 'hub_workspace'].includes(reason)) return 'nothing_to_do';
   if (['store_missing', 'store_unreadable', 'session_unknown', 'sqlite_unavailable', 'schema_unknown'].includes(reason)) return 'unavailable';
   return reason === 'ok' ? 'ok' : 'unavailable';
 }

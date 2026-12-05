@@ -3,7 +3,7 @@ name: loam::syncing-code-graph
 description: "Reconcile the code graph in memory (wiki substrate) against the actual codebase. In --touched mode, re-summarizes only files a completed plan touched (cheap, post-plan gate). In --sweep mode, walks the whole repo and patches drift from out-of-band edits. Drift is accepted between gates; this skill is the only place the code graph is reconciled to the repo tree."
 allowed-tools: Read Glob Grep Write Edit Bash
 metadata:
-  version: "1.7.1"
+  version: "1.8.0"
   author: scchearn
   argument-hint: <codebase root> [--touched <plan-path> | --sweep] [--ref <commit>]
 ---
@@ -13,6 +13,8 @@ You are a senior engineer reconciling the code graph in memory against the actua
 Drift detection compares `content_id` plus the fixed opaque generator key `loam-code-page-v1`. Mtime, size, and raw SHA-256 remain provenance only. Legacy pages missing stable identity are stale once and migrate incrementally.
 
 Drift between the wiki and the codebase is inevitable and accepted. This skill is invoked at natural gates (plan completion, on-demand sweep) and touches only what changed.
+
+Before writing, apply the flow rule in `loam-using/references/hubs.md` `## Flow rule`; while `<native-runtime-command> state` has no `hub_tier`, follow its `## Interim tier rule` (ask once, unknown = restricted).
 
 ## Input
 
@@ -27,6 +29,17 @@ Parse the first token as the **codebase root** (absolute path). Then parse flags
 If neither flag is given, default to `--sweep`.
 
 If both flags are given, error and stop.
+
+---
+
+## Step 0 — Engagement hub guard
+
+When the wiki root sits in an engagement hub (its repository root holds `.loam-hub.json`) and the codebase is a client clone, apply `/loam::ingesting-codebase` Step 0 before anything else, in both modes:
+
+- `git -C <hub> check-ignore -q code/` must succeed before any sync.
+- Read `derived_summaries` in `.loam-hub.json`; absent or not `allowed: true` means output goes to the local-only wiki under `<configRoot>/hubs/local-code/<collection>/`, never a synced folder. Never write that field.
+- Pages live under `<wiki root>/code/<repo>/` (create it first; later `code/<slug>.md` means `code/<repo>/<slug>.md`; see ingestion Step 0 for name mapping and unmigrated flat pages); `<native-runtime-command> codegraph diff` keeps bodies out of the clone (`--body-store <dir>` overrides the location).
+- Before committing, run `bash "${LOAM_SKILL_DIR:-${CLAUDE_SKILL_DIR}}/../loam-ingesting-codebase/scripts/scan-code-pages.sh"` (Windows: the `.ps1` twin through `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File`) over new and changed code pages. A missing gitleaks or any finding blocks the commit.
 
 ---
 
@@ -92,7 +105,7 @@ For each touched path:
 
 1. **File no longer exists in the selected projection** → its code page is now orphaned. Find the code page whose `source_path:` matches (from the index). Remove the page. Find all pages that link to it (`[[slug]]`) and remove those links. Record the removal.
 
-2. **File exists** → use `codegraph diff` with `--generator-version loam-code-page-v1`, the standard exclusions, and optional `--ref`, then filter to touched paths.
+2. **File exists** → use `codegraph diff <codebase-root> <wiki-root>` (wiki root always explicit in hub mode) with `--generator-version loam-code-page-v1`, the standard exclusions, and optional `--ref`, then filter to touched paths.
    - **Diff reports stale** → re-summarize. In default mode read `<codebase-root>/<path>`; with `--ref`, read `git -C <codebase-root> show <source_commit>:./<path>`. Classify the role, apply the ingestion template, and replace the complete identity/provenance front matter from the native record while deriving compatibility size/hash from the same bytes.
    - **Diff does not report stale** → skip. Stable identity already proves the selected bytes are current.
 
@@ -131,12 +144,12 @@ Omit the bracketed `--ref` pair in default mode. Parse the additive records, ret
 You may also run the diff subcommand to get `new` and `stale` sets directly:
 
 ```bash
-<native-runtime-command> codegraph diff <codebase-root> \
+<native-runtime-command> codegraph diff <codebase-root> [<wiki-root>] \
   --exclusions "${LOAM_SKILL_DIR:-${CLAUDE_SKILL_DIR}}/../loam-ingesting-codebase/references/ingestion-exclusions.md" \
   --generator-version loam-code-page-v1 [--ref <commit>]
 ```
 
-Default mode preserves eligible tracked, modified, staged-new, and untracked working-tree files and supports non-Git roots with namespaced SHA-256. Explicit-ref mode requires Git, ignores working-tree overlays, and reads only the resolved commit. `source_state: provisional` is local working-tree provenance, not authoritative published/federated source truth.
+In an engagement hub always pass `<wiki-root>` positionally; the runtime refuses to guess it for a client clone. Default mode preserves eligible tracked, modified, staged-new, and untracked working-tree files and supports non-Git roots with namespaced SHA-256. Explicit-ref mode requires Git, ignores working-tree overlays, and reads only the resolved commit. `source_state: provisional` is local working-tree provenance, not authoritative published/federated source truth.
 
 Still use the walk output plus index to find orphaned nodes; `diff` intentionally returns only `new` and `stale` files.
 

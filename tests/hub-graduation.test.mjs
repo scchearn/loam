@@ -1,0 +1,315 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const GUARD = join(root, 'skills', 'loam-memory', 'loam-promoting-to-hub', 'scripts', 'graduation-guard.sh');
+const have = (cmd) => spawnSync(cmd, ['--version'], { stdio: 'ignore' }).status === 0;
+const skip = process.platform === 'win32' ? 'POSIX script fixtures do not run on Windows'
+  : !have('gitleaks') ? 'gitleaks is not installed; the guard fails closed' : false;
+
+const dirs = [];
+let emptyConfig;
+function cleanEnv(extra = {}) {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) if (key.startsWith('GIT_')) delete env[key];
+  return { ...env, GIT_CONFIG_GLOBAL: emptyConfig, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', LOAM_WORKSPACES: 'off', ...extra };
+}
+const GIT_C = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', '-c', 'core.hooksPath='];
+function git(cwd, args, env = {}) {
+  const r = spawnSync('git', [...GIT_C, ...args], { cwd, env: cleanEnv(env), encoding: 'utf8' });
+  assert.equal(r.status, 0, `git ${args.join(' ')} failed: ${r.stderr}`);
+  return r.stdout.trim();
+}
+const guard = (args) => spawnSync('bash', [GUARD, ...args], { env: cleanEnv(), encoding: 'utf8' });
+
+test.before(async () => {
+  const d = await realpath(await mkdtemp(join(tmpdir(), 'loam-grad-cfg-')));
+  dirs.push(d);
+  emptyConfig = join(d, 'gitconfig');
+  await writeFile(emptyConfig, '');
+});
+test.after(async () => { for (const d of dirs) await rm(d, { recursive: true, force: true, maxRetries: 5 }); });
+
+async function fixture() {
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'loam-grad-')));
+  dirs.push(base);
+  const com = join(base, 'commercial');
+  const eng = join(base, 'engagement');
+  await mkdir(join(com, 'clients', 'zebra-holdings'), { recursive: true });
+  await writeFile(join(com, 'clients', 'zebra-holdings', 'proposal-quokka.md'),
+    '---\ntitle: Quokka Platform Proposal\n---\n\n# Quokka Platform Proposal\n\nRate is 150000 per month.\n');
+  git(base, ['init', '-q', com]);
+  git(com, ['add', '-A']);
+  git(com, ['commit', '-q', '-m', 'commercial history']);
+  git(base, ['init', '-q', eng]);
+  await writeFile(join(eng, 'scope.md'), '# Delivery Scope\n\nBuild the ingestion service.\n\n## Out of scope\n\nMobile apps.\n');
+  await writeFile(join(eng, '.loam-hub.json'), '{"tier":"engagement","derived_summaries":false}\n');
+  const deny = join(base, 'deny.txt');
+  await writeFile(deny, 'figure:150000\n');
+  return { base, com, eng, deny };
+}
+const args = (f, extra = []) => ['--engagement', f.eng, '--commercial', f.com, '--deny-file', f.deny, ...extra];
+
+test('clean graduation passes', { skip }, async () => {
+  const f = await fixture();
+  const r = guard(args(f));
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /GRADUATION CLEAN/);
+});
+
+const denyWith = async (f, text) => { await writeFile(f.deny, text); };
+for (const [label, text, fig] of [
+  ['separators', '150,000', '150000'],
+  ['currency symbol and space', 'R150 000.00', '150000'],
+  ['plain space groups', 'R150 000', '150000'],
+  ['no-break space', 'R150\u00a0000', '150000'],
+  ['narrow no-break space', '150\u202f000', '150000'],
+  ['decimal comma', '150.000,00', '150000'],
+  ['decimal comma, small', '1.500,00', '1500'],
+  ['k suffix', 'about $150k', '150000'],
+  ['m suffix', '0.15m', '150000'],
+  ['suffix glued to a unit', '150000MB', '150000'],
+]) {
+  test(`reformatted figure is caught: ${label}`, { skip }, async () => {
+    const f = await fixture();
+    await denyWith(f, `figure:${fig}\n`);
+    await writeFile(join(f.eng, 'budget.md'), `Cost: ${text} a month\n`);
+    const r = guard(args(f));
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.match(r.stderr, /restricted figure/);
+    assert.ok(!r.stderr.includes(fig), 'the figure itself is never echoed');
+  });
+}
+
+test('commercial title is caught in a page, normalized', { skip }, async () => {
+  const f = await fixture();
+  await writeFile(join(f.eng, 'notes.md'), 'See the QUOKKA-platform   proposal for more.\n');
+  const r = guard(args(f));
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /commercial title, slug/);
+  assert.ok(!r.stderr.toLowerCase().includes('quokka'), 'the term is never echoed');
+});
+
+test('commercial client folder slug is caught', { skip }, async () => {
+  const f = await fixture();
+  await writeFile(join(f.eng, 'notes.md'), 'Client: Zebra Holdings\n');
+  const r = guard(args(f));
+  assert.equal(r.status, 1, r.stderr);
+});
+
+test('commercial slug is caught in .loam-hub.json', { skip }, async () => {
+  const f = await fixture();
+  await writeFile(join(f.eng, '.loam-hub.json'), '{"tier":"engagement","source":"proposal-quokka"}\n');
+  const r = guard(args(f));
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /\.loam-hub\.json/);
+});
+
+test('commercial title is caught in the commit message', { skip }, async () => {
+  const f = await fixture();
+  git(f.eng, ['add', '-A']);
+  git(f.eng, ['commit', '-q', '-m', 'graduate Quokka Platform Proposal scope']);
+  const r = guard(args(f));
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /git objects/);
+});
+
+test('a drafted commit message is checked before the commit', { skip }, async () => {
+  const f = await fixture();
+  const msg = join(f.base, 'msg.txt');
+  await writeFile(msg, 'graduate zebra-holdings scope\n');
+  const r = guard(args(f, ['--text', msg]));
+  assert.equal(r.status, 1, r.stderr);
+});
+
+test('a leak committed then removed is still caught in history', { skip }, async () => {
+  const f = await fixture();
+  await writeFile(join(f.eng, 'budget.md'), 'Cost: 150000\n');
+  git(f.eng, ['add', '-A']);
+  git(f.eng, ['commit', '-q', '-m', 'add scope']);
+  git(f.eng, ['rm', '-q', 'budget.md']);
+  git(f.eng, ['commit', '-q', '-m', 'remove']);
+  const r = guard(args(f));
+  assert.equal(r.status, 1, r.stderr);
+});
+
+test('a planted secret is caught', { skip }, async () => {
+  const f = await fixture();
+  await writeFile(join(f.eng, 'creds.md'), 'token: ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8\n');
+  const r = guard(args(f));
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /gitleaks/);
+});
+
+test('an engagement repo sharing history with the commercial hub is refused', { skip }, async () => {
+  const f = await fixture();
+  await rm(f.eng, { recursive: true, force: true });
+  git(f.base, ['clone', '-q', f.com, f.eng]);
+  const r = guard(args(f));
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /shares history/);
+});
+
+test('bad usage and non-repos fail closed', { skip }, async () => {
+  const f = await fixture();
+  assert.equal(guard([]).status, 2);
+  assert.equal(guard(['--engagement', join(f.base, 'nope'), '--commercial', f.com]).status, 2);
+  assert.equal(guard(['--engagement', f.eng, '--commercial', f.com, '--deny-file', join(f.base, 'missing')]).status, 2);
+});
+
+test('annotated tag message is caught', { skip }, async () => {
+  const f = await fixture();
+  git(f.eng, ['add', '-A']);
+  git(f.eng, ['commit', '-q', '-m', 'add scope']);
+  git(f.eng, ['tag', '-a', 'v1', '-m', 'for Zebra Holdings']);
+  const r = guard(args(f));
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /git objects/);
+});
+
+test('author email is caught', { skip }, async () => {
+  const f = await fixture();
+  git(f.eng, ['add', '-A']);
+  git(f.eng, ['commit', '-q', '-m', 'add scope'], { GIT_AUTHOR_EMAIL: 'zebra-holdings@example.invalid' });
+  const r = guard(args(f));
+  assert.equal(r.status, 1, r.stderr);
+});
+
+test('a leak under "* -diff" removed in history is still caught', { skip }, async () => {
+  const f = await fixture();
+  await writeFile(join(f.eng, '.gitattributes'), '* -diff\n');
+  await writeFile(join(f.eng, 'budget.md'), 'Cost: 150000\n');
+  git(f.eng, ['add', '-A']);
+  git(f.eng, ['commit', '-q', '-m', 'add scope']);
+  git(f.eng, ['rm', '-q', 'budget.md']);
+  git(f.eng, ['commit', '-q', '-m', 'remove']);
+  const r = guard(args(f));
+  assert.equal(r.status, 1, r.stderr);
+});
+
+test('a staged leak with a clean working tree is caught', { skip }, async () => {
+  const f = await fixture();
+  await writeFile(join(f.eng, 'budget.md'), 'Cost: 150000\n');
+  git(f.eng, ['add', 'budget.md']);
+  await rm(join(f.eng, 'budget.md'));
+  const r = guard(args(f));
+  assert.equal(r.status, 1, r.stderr);
+});
+
+test('an uncommitted file named after a commercial slug is caught', { skip }, async () => {
+  const f = await fixture();
+  await writeFile(join(f.eng, 'proposal-quokka-notes.md'), 'ok\n');
+  const r = guard(args(f));
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /paths/);
+});
+
+test('a symlink target is caught', { skip }, async () => {
+  const f = await fixture();
+  await symlink('../clients/zebra-holdings/x', join(f.eng, 'link'));
+  const r = guard(args(f));
+  assert.equal(r.status, 1, r.stderr);
+});
+
+test('an unreadable file fails closed', { skip: skip || (process.getuid && process.getuid() === 0 && 'root can read it') }, async () => {
+  const f = await fixture();
+  await writeFile(join(f.eng, 'secret.md'), 'x\n');
+  await chmod(join(f.eng, 'secret.md'), 0o000);
+  const r = guard(args(f));
+  assert.equal(r.status, 2, r.stdout + r.stderr);
+});
+
+test('short deny entries are matched whole', { skip }, async () => {
+  const f = await fixture();
+  await denyWith(f, 'figure:none\nIBM\nxyz\n');
+  await writeFile(join(f.eng, 'a.md'), 'Built for IBM.\n');
+  assert.equal(guard(args(f)).status, 1);
+  await writeFile(join(f.eng, 'a.md'), 'fine\n');
+  await writeFile(join(f.eng, 'b.md'), 'the XYZ team\n');
+  assert.equal(guard(args(f)).status, 1);
+});
+
+test('a non-Latin deny name is matched', { skip }, async () => {
+  const f = await fixture();
+  await denyWith(f, 'figure:none\n\u0396\u03ad\u03b2\u03c1\u03b1\n');
+  await writeFile(join(f.eng, 'a.md'), 'Client \u0396\u03ad\u03b2\u03c1\u03b1\n');
+  const r = guard(args(f));
+  assert.equal(r.status, 1, r.stderr);
+});
+
+test('a deny entry with no letters or digits is refused', { skip }, async () => {
+  const f = await fixture();
+  await denyWith(f, 'figure:none\n---\n');
+  assert.equal(guard(args(f)).status, 2);
+});
+
+test('multi-word names match with spaces removed', { skip }, async () => {
+  const f = await fixture();
+  await writeFile(join(f.eng, 'a.md'), 'ZebraHoldings is a client\n');
+  const r = guard(args(f));
+  assert.equal(r.status, 1, r.stderr);
+});
+
+test('the deny file is required and needs a figure entry or figure:none', { skip }, async () => {
+  const f = await fixture();
+  assert.equal(guard(['--engagement', f.eng, '--commercial', f.com]).status, 2);
+  assert.equal(guard(['--engagement', f.eng, '--commercial', f.com, '--deny-file', join(f.base, 'missing')]).status, 2);
+  await denyWith(f, 'SomeName\n');
+  assert.equal(guard(args(f)).status, 2);
+  await denyWith(f, 'figure:none\n');
+  assert.equal(guard(args(f)).status, 0);
+});
+
+test('no commercial pages blocks, a trailing slash is accepted', { skip }, async () => {
+  const f = await fixture();
+  const emptyCom = join(f.base, 'emptycom');
+  git(f.base, ['init', '-q', emptyCom]);
+  assert.equal(guard(['--engagement', f.eng, '--commercial', emptyCom, '--deny-file', f.deny]).status, 2);
+  assert.equal(guard(['--engagement', `${f.eng}/`, '--commercial', `${f.com}/`, '--deny-file', f.deny]).status, 0);
+});
+
+test('an LFS filter is refused', { skip }, async () => {
+  const f = await fixture();
+  await writeFile(join(f.eng, '.gitattributes'), '*.bin filter=lfs diff=lfs merge=lfs -text\n');
+  const r = guard(args(f));
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /lfs/);
+});
+
+test('inherited GIT_* variables do not redirect the guard', { skip }, async () => {
+  const f = await fixture();
+  const r = spawnSync('bash', [GUARD, ...args(f)], { env: { ...cleanEnv(), GIT_DIR: '/nonexistent', GIT_INDEX_FILE: '/nonexistent' }, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test('git-internal numbers do not trip the figure check on a clean repo', { skip }, async () => {
+  const f = await fixture();
+  await denyWith(f, 'figure:40000\nfigure:200\nfigure:100644\nfigure:100755\nfigure:120000\nfigure:1700000000\n');
+  await mkdir(join(f.eng, 'docs', 'deep'), { recursive: true });
+  await writeFile(join(f.eng, 'docs', 'deep', 'design.md'), '# Design\n\nIngest service.\n');
+  await writeFile(join(f.eng, 'run.sh'), '#!/bin/sh\necho ok\n');
+  await chmod(join(f.eng, 'run.sh'), 0o755);
+  git(f.eng, ['add', '-A']);
+  git(f.eng, ['commit', '-q', '-m', 'first'], { GIT_AUTHOR_DATE: '2023-11-14T22:13:20+0200', GIT_COMMITTER_DATE: '2023-11-14T22:13:20+0200' });
+  await writeFile(join(f.eng, 'docs', 'more.md'), 'More.\n');
+  git(f.eng, ['add', '-A']);
+  git(f.eng, ['commit', '-q', '-m', 'second']);
+  await symlink('docs', join(f.eng, 'ln'));
+  git(f.eng, ['add', '-A']);
+  git(f.eng, ['commit', '-q', '-m', 'third']);
+  const r = guard(args(f));
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+});
+
+test('a commit id containing the figure digits does not match; USD150000 still does', { skip }, async () => {
+  const f = await fixture();
+  await writeFile(join(f.eng, 'refs.md'), 'Fixed in abc150000def3456789abcdef0123456789abcdef and 0x150000ff.\n');
+  assert.equal(guard(args(f)).status, 0);
+  await writeFile(join(f.eng, 'refs.md'), 'Budget USD150000 total.\n');
+  assert.equal(guard(args(f)).status, 1);
+});

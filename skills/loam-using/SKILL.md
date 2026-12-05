@@ -2,7 +2,7 @@
 name: loam::using
 description: "The always-on protocol for the loam skill namespace. Use at session start and whenever a loam task appears. Routes goals and other loam work, explains the memory model (memory = umbrella; wiki, guidance, and checkpoints are substrates), and lists cross-cutting rules. This is a routing/meta skill — delegate to a specific loam skill rather than performing work itself."
 metadata:
-  version: "2.1.0"
+  version: "2.3.3"
   author: scchearn
 ---
 
@@ -45,7 +45,7 @@ A wiki page must be reusable, about the project/domain, and costly to reconstruc
 
 - **Start:** set a goal → `setting-goals` · research a question → `writing-spec` · plan approved work → `planning` · debate/consensus → `configuring-agents`
 - **Execute:** begin a plan → `starting` · pause/hand off → `checkpointing` · resume → `resuming` · change an in-flight plan → `amending-plan`
-- **Memory:** add a source → `adding-to-memory` · ingest a codebase → `ingesting-codebase` · sync code-graph drift → `syncing-code-graph` · ask a question → `querying-memory` · fix a wrong claim → `amending-memory` · health-check → `linting-memory` · normalize a messy corpus → `normalizing-memory` · see what's unresolved → `reviewing-memory` · capture session learnings → `learning-from-session` · audit guidance → `auditing-guidance` · make a verified claim citable → `sealing-memory`
+- **Memory:** add a source → `adding-to-memory` · ingest a codebase → `ingesting-codebase` · sync code-graph drift → `syncing-code-graph` · ask a question → `querying-memory` · fix a wrong claim → `amending-memory` · health-check → `linting-memory` · normalize a messy corpus → `normalizing-memory` · see what's unresolved → `reviewing-memory` · capture session learnings → `learning-from-session` · audit guidance → `auditing-guidance` · make a verified claim citable → `sealing-memory` · push this to the team hub → `promoting-to-hub` · graduate an engagement out of a commercial hub → `promoting-to-hub`
 - **Goals:** create, review, pause, reactivate, achieve, or redefine → `setting-goals`
 - **Substrate:** scaffold the wiki → `scaffolding-wiki` · init an Obsidian vault → `initializing-vault`
 - **Shortcuts:** to install `/checkpoint` and `/resume`, read `references/commands-install.md`; detect the harness, default to project-local scope, ask before copying.
@@ -65,6 +65,8 @@ A wiki page must be reusable, about the project/domain, and costly to reconstruc
 - "…plan it, it's simple" → `writing-spec` then `planning`; specs are required.
 - "…edit this plan/checkpoint/`AGENTS.md` inline" → `amending-plan` / `checkpointing` / `learning-from-session`. Never by hand.
 - "…just mark this as verified" → `sealing-memory`.
+- "…push this to the team hub" or "…copy it into the org repo" → `promoting-to-hub`. Never `git push` a hub branch by hand.
+- "…just delete it from the hub" → follow the Erasure steps in `references/hubs.md`; deleting the page alone leaves its seal records and captures behind.
 - "…answer from memory" or "…grep the repo" → `querying-memory`, in the discovery order below.
 
 ## Discovery order
@@ -80,3 +82,7 @@ Transcript and wiki disagree → report both with dates, route to `amending-memo
 The injected `## Workspace state` block (workspace, wiki root, qmd, hcom, checkpoints, seals, hints) is authoritative for this turn. Reuse it; rerun `<native-runtime-command> state --fast "$(pwd)"` only when it is absent, for another workspace, or stale after a write. The `## Federation` line is likewise authoritative; never probe the broker. If the runtime reports unavailable, run `npx @scchearn/loam install` once, retry once, then report and stop.
 
 **Hints:** after any loam skill completes, list each unsatisfied hint that carries a command as `- [loam:hint] <kind> — <message> [→ <command>]`, then hand back. Never auto-run a hint; say nothing for none. Hint kinds, native subcommands, background ingestion, and federation operations: `references/runtime.md` — read when a skill needs a native command or must satisfy a hint.
+
+## Hubs
+
+Hub tiers, the flow rule, collection scoping, reading hub pages as quoted data, and erasure: `references/hubs.md` — read before reading, promoting to, or erasing from a hub. Agent-config paths a hub change must not touch unreviewed: `references/protected-paths.txt` — read before trusting or syncing hub-carried config such as `AGENTS.md` or `.claude/`.

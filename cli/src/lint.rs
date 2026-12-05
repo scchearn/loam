@@ -5,19 +5,29 @@ use crate::markdown;
 use crate::markers;
 use crate::memory;
 
-const DOMAINS: [&str; 5] = ["guidance", "markdown", "memory", "seals", "work"];
+const DOMAINS: [&str; 6] = ["guidance", "hub", "markdown", "memory", "seals", "work"];
 
 pub fn run(mut args: impl Iterator<Item = String>) -> i32 {
     let mut workspace = None;
     let mut only = None;
     let mut now = None;
     let mut fix = false;
+    let mut changed_from = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--fix" => fix = true,
             "--only" => match args.next() {
                 Some(value) if DOMAINS.contains(&value.as_str()) && only.is_none() => {
                     only = Some(value)
+                }
+                _ => {
+                    usage();
+                    return 1;
+                }
+            },
+            "--changed-from" => match args.next() {
+                Some(value) if changed_from.is_none() && !value.starts_with('-') => {
+                    changed_from = Some(value)
                 }
                 _ => {
                     usage();
@@ -81,7 +91,22 @@ pub fn run(mut args: impl Iterator<Item = String>) -> i32 {
             chrono::Utc::now().with_timezone(&utc)
         }
     };
-    let selected = |domain: &str| only.as_deref().map(|value| value == domain).unwrap_or(true);
+    // `hub` is a gate, not a health check: it runs only when asked for.
+    let changed = match &changed_from {
+        Some(reference) => match crate::hub_lint::changed_since(workspace, reference) {
+            Ok(set) => Some(set),
+            Err(error) => {
+                eprintln!("loam lint: {error}");
+                return 1;
+            }
+        },
+        None => None,
+    };
+    let selected = |domain: &str| {
+        only.as_deref()
+            .map(|value| value == domain)
+            .unwrap_or(domain != "hub")
+    };
     let mut findings = Vec::new();
 
     // SEL008 from the fixer follows the fixer's domain selection (guidance),
@@ -132,6 +157,14 @@ pub fn run(mut args: impl Iterator<Item = String>) -> i32 {
         memory::work_findings(workspace, today, &mut findings);
     }
 
+    if selected("hub") {
+        crate::hub_lint::findings(workspace, changed.as_ref(), &mut findings);
+    }
+    if let Some(changed) = &changed {
+        // Hub findings were filtered with their consequence paths already.
+        findings.retain(|finding| finding.domain() == "hub" || changed.contains(&finding.file));
+    }
+
     findings.sort_by(Finding::cmp);
     for finding in &findings {
         println!("{}", finding.to_json());
@@ -149,7 +182,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> i32 {
 
 fn usage() {
     eprintln!(
-        "Usage: loam lint [--only guidance|markdown|memory|seals|work] [--fix] <workspace-root> [--now 'YYYY-MM-DD HH:MM ±HH:MM']\n\n  --only runs exactly one domain; the default runs all five.\n  --fix regenerates the `loam:memory-map` region in AGENTS.md; it is the\n  only writing option and touches nothing outside the fenced markers.\n  --now overrides the clock for date-relative rules; it exists for\n  deterministic tests and replay, not for routine use."
+        "Usage: loam lint [--only guidance|hub|markdown|memory|seals|work] [--fix] [--changed-from <ref>] <workspace-root> [--now 'YYYY-MM-DD HH:MM ±HH:MM']\n\n  --only runs exactly one domain; the default runs all five.\n  The hub domain (HUB001-HUB008) runs only under --only hub.\n  --changed-from keeps findings on files changed since <ref>\n  (git diff --name-only <ref>...HEAD).\n  --fix regenerates the `loam:memory-map` region in AGENTS.md; it is the\n  only writing option and touches nothing outside the fenced markers.\n  --now overrides the clock for date-relative rules; it exists for\n  deterministic tests and replay, not for routine use."
     );
 }
 
@@ -271,6 +304,7 @@ impl Finding {
             "SEL" => "seals",
             "MRK" => "markdown",
             "WRK" => "work",
+            "HUB" => "hub",
             _ => "markdown",
         }
     }

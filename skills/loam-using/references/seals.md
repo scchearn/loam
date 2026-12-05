@@ -188,11 +188,34 @@ key fingerprint to confirm first.
 
 All run through `<native-runtime-command>`: `seal hash <file> <anchor>`,
 `seal verify [<page>[#^anchor]] [--json] [--now <stamp>]`, `seal status`,
+`seal tier <page> [--json]`,
 `seal attest <page>#^<anchor> --level <l> --claim <text> --evidence <kind:ref>...
 [--review-by <stamp>] [--parent <id>]`, `seal carry <id>`,
 `seal mark <id> dispute|demote|supersede|retract --reason <text> [--to <evidence|audited>]`,
 `seal trust init|add|show`. Verify exits 0 when citable, 1 when any seal is not,
 2 on usage errors. Lint: `lint --only seals`.
+
+### Page tier (`seal tier`)
+
+`seal tier <page> [--json]` maps verdicts to the hub trust tier for this
+reader, reusing `seal verify` unchanged. Per seal span: `verified` = citable,
+signature verified against this reader's trust store, effective level
+`audited` or above; `derived` = the same, where the seal's evidence cites
+other seals and every cited seal is itself `verified` or `derived` (the level
+is already capped at the lowest cited level); `asserted` = everything else
+(unsealed, `evidence`-level, untrusted, drifted, stale, forged, superseded, or
+citing an `asserted` seal). A disputed seal keeps its tier; the span reports
+`lifecycle` (`active`, `disputed` or `superseded`) and the one-line output
+appends `, disputed`. A page is the minimum over its spans. Any body text
+outside a seal span makes the page `asserted`. Not body text: front matter,
+blank lines, loam marker lines (seal, class and question openers and
+closers), ATX and setext headings, and thematic breaks. Paragraphs, list
+items, tables, blockquotes, code and any other HTML comment count as unsealed
+text. The result is per reader: the same page can be `verified` for one trust
+store and `asserted` for another, and without a capable `ssh-keygen` nothing
+is `verified`. Exit 0 on success; exit 2 on usage errors, a page that does not
+exist, or an unreadable trust store or seal record.
+Run it; never infer a tier from markers.
 
 ## Gotchas
 

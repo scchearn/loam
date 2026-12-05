@@ -12,6 +12,7 @@ pub mod policy;
 pub mod record;
 pub mod sshsig;
 pub mod status;
+pub mod tier;
 pub mod trust;
 pub mod verdict;
 pub mod verify;
@@ -53,13 +54,14 @@ pub fn run(mut args: impl Iterator<Item = String>) -> i32 {
         Some("carry") => carry::run(args),
         Some("verify") => verify_command(args),
         Some("status") => status_command(args),
+        Some("tier") => tier::run(args),
         _ => usage(),
     }
 }
 
 fn usage() -> i32 {
     eprintln!(
-        "Usage:\n  loam seal hash <file> <anchor>\n  loam seal attest <page>#^<anchor> --level <l> --claim <text> --evidence <kind:ref>... (see `loam seal attest` for the optional flags)\n  loam seal mark <id> dispute|demote|supersede|retract --reason <text> [--to <level>]\n  loam seal carry <id>\n  loam seal verify [<page>[#^anchor]] [--json] [--now <stamp>]\n  loam seal status [--json] [--now <stamp>]\n  loam seal trust init|add <principal> <pubkey>|show"
+        "Usage:\n  loam seal hash <file> <anchor>\n  loam seal attest <page>#^<anchor> --level <l> --claim <text> --evidence <kind:ref>... (see `loam seal attest` for the optional flags)\n  loam seal mark <id> dispute|demote|supersede|retract --reason <text> [--to <level>]\n  loam seal carry <id>\n  loam seal verify [<page>[#^anchor]] [--json] [--now <stamp>]\n  loam seal status [--json] [--now <stamp>]\n  loam seal tier <page> [--json]\n  loam seal trust init|add <principal> <pubkey>|show"
     );
     EXIT_USAGE
 }
@@ -922,7 +924,11 @@ mod tests {
         format!("{principal} namespaces=\"loam-seal\",valid-after=\"20200101\"{window} {public}")
     }
 
-    /// Stat snapshot of every file under `dirs`: path, length and mtime.
+    /// Stat snapshot under `dirs`: every entry's path, plus length and mtime
+    /// for files. Directory mtimes are omitted: NTFS updates them lazily, so
+    /// a late bump from the fixture's own last write can land after the
+    /// snapshot. A created-then-deleted temp file still shows, because the
+    /// entry set (and so each parent's listing) is compared.
     fn snapshot(dirs: &[&Path]) -> Vec<(PathBuf, u64, Option<std::time::SystemTime>)> {
         fn walk(dir: &Path, out: &mut Vec<(PathBuf, u64, Option<std::time::SystemTime>)>) {
             let Ok(entries) = fs::read_dir(dir) else {
@@ -930,7 +936,11 @@ mod tests {
             };
             for entry in entries.flatten() {
                 let meta = entry.metadata().unwrap();
-                out.push((entry.path(), meta.len(), meta.modified().ok()));
+                if meta.is_dir() {
+                    out.push((entry.path(), 0, None));
+                } else {
+                    out.push((entry.path(), meta.len(), meta.modified().ok()));
+                }
                 if meta.is_dir() {
                     walk(&entry.path(), out);
                 }
