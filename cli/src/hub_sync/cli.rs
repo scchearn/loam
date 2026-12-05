@@ -28,7 +28,6 @@
 //! (always the non-verbose form).
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::path::PathBuf;
 
 use super::config::{self, Role, Source};
 use super::engagement::{self, CodeReport};
@@ -351,14 +350,14 @@ fn redact_revoke_detail(red: &mut Redactor, repo: &str, detail: &str) -> String 
                 };
             }
             if let Some(at) = part.rfind(" at ") {
-                let path = PathBuf::from(&part[at + 4..]);
-                let leaf = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                if let Some(parent) = path.parent() {
-                    let tag = red.hide(&format!("key:{leaf}"), &leaf);
-                    return format!("{} at {}", &part[..at], parent.join(tag).display());
+                // Split on the last separator of either kind and keep the
+                // text as written, so the output does not depend on the
+                // platform's separator.
+                let path = &part[at + 4..];
+                if let Some(cut) = path.rfind(['/', '\\']) {
+                    let (dir, leaf) = (&path[..=cut], &path[cut + 1..]);
+                    let tag = red.hide(&format!("key:{leaf}"), leaf);
+                    return format!("{} at {dir}{tag}", &part[..at]);
                 }
             }
             if is_known_segment(part) {

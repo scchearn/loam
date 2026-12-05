@@ -1095,8 +1095,11 @@ mod tests {
             Registry::load(&s.0.join("nope.json")).unwrap(),
             Registry::default()
         );
-        let good = registry_of(sample(&s.0)).render();
-        let path = Path::new(&s.0).to_string_lossy().replace('\\', "\\\\");
+        let entry = sample(&s.0);
+        let good = registry_of(entry.clone()).render();
+        // The entry's own (canonical) path: `/var` is `/private/var` on
+        // macOS and Windows may add a verbatim prefix.
+        let path = entry.path.replace('\\', "\\\\");
         let wiki = format!("{path}/wiki");
         let cases = [
             "{".to_owned(),
@@ -1263,10 +1266,14 @@ mod tests {
         fs::create_dir_all(&real).unwrap();
         let e = Entry::new("s", &rid("x"), "", Tier::Org, &real).unwrap();
         assert!(e.path_is_under(&s.0.join("hubs")));
-        assert!(
-            !e.path_is_under(&s.0.join("Hubs")),
-            "mixed-case root is another root"
-        );
+        // Only meaningful on a case-sensitive temp FS (APFS defaults to
+        // case-insensitive, where `Hubs` really is the same directory).
+        if !s.0.join("Hubs").exists() {
+            assert!(
+                !e.path_is_under(&s.0.join("Hubs")),
+                "mixed-case root is another root"
+            );
+        }
         // A clone dir replaced by a symlink after registration.
         let outside = s.0.join("outside");
         fs::create_dir_all(&outside).unwrap();

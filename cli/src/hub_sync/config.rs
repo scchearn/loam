@@ -1307,7 +1307,8 @@ mod tests {
         for root in [
             home.clone(),
             s.0.clone(),
-            PathBuf::from("/"),
+            // The filesystem root: `/` is not absolute on Windows.
+            s.0.ancestors().last().unwrap().to_path_buf(),
             home.join(".config"),
             agents.clone(),
             agents.join("skills").join("hubs"),
