@@ -3,7 +3,7 @@ name: loam::starting
 description: "Use when beginning or resuming a plan file, including mixed local and hcom-delegated execution, while keeping verification, plan state, and handoff metadata accurate."
 allowed-tools: Read Write Edit Glob Grep Bash WebFetch
 metadata:
-  version: "2.6.2"
+  version: "2.6.3"
   author: scchearn
   argument-hint: plans/<slug>.md [T3 | T3,T5,T7 | T3-T7]
 ---
@@ -160,22 +160,7 @@ If a task filter was provided, verify that every task in the target set either:
 - Has all dependencies already `[x]`, OR
 - Has dependencies that are also in the target set and will be run first this session
 
-If a targeted task has an unmet dependency **outside the target set**, STOP and tell the user:
-
-```text
-Dependency warning for targeted run:
-
-  Tx — <title> cannot run yet.
-    Unmet dependency: Ty — <title> [status: current status]
-    Ty is not in your target set (T?, T?, ...).
-
-Options:
-  a) Add Ty to the target set and run it first
-  b) Run Tx anyway (skip the dependency check — use only if you know Ty's output is already correct)
-  c) Cancel and run /loam::starting plans/<slug>.md without a filter to run tasks in order
-```
-
-Wait for the user's choice before proceeding.
+If a targeted task has an unmet dependency **outside the target set**, STOP: read `references/dependency-warning.md`, show the user that warning with options a/b/c, and wait for the user's choice before proceeding.
 
 ---
 
