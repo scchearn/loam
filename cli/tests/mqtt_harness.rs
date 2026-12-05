@@ -1312,7 +1312,6 @@ fn run_hook(id: &str, stdin: &[u8], root: &Path, skills: &Path, workspace: &Path
         .env("LOAM_HOME", root)
         .env("LOAM_SKILLS_ROOT", skills)
         .env("LOAM_WORKSPACES", "off")
-        .env("LOAM_CONFIG_DIR", root.join(".loam-config"))
         .current_dir(workspace)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
