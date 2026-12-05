@@ -27,3 +27,5 @@ skills/**/SKILL.md text eol=lf
 skills/**/scripts/*.ps1 text eol=lf
 skills/**/scripts/*.sh text eol=lf
 skills/**/scripts/*.toml text eol=lf
+cli/tests/fixtures/hub_sync/** text eol=lf
+cli/tests/fixtures/hub_sync/*.cmd text eol=crlf

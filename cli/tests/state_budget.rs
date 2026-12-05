@@ -444,6 +444,37 @@ fn budget_run(force_unsigned: bool) {
         command
     };
 
+    // A realistic registry (a few hundred hubs, the session workspace among
+    // them) so the one-read binding lookup is inside the measured budget.
+    {
+        use loam::hub_check::Tier;
+        use loam::hub_sync::registry::{Entry, Registry};
+        let mut registry = Registry::default();
+        for index in 0..300 {
+            let clone = config.join(format!("clones/{index}"));
+            let entry = Entry::new(
+                "acme-gh",
+                &format!("github:github.com:r_{index}"),
+                "",
+                Tier::Engagement,
+                &clone,
+            )
+            .expect("filler entry");
+            registry.upsert(entry).expect("filler upsert");
+        }
+        let ours = Entry::new(
+            "acme-gh",
+            "github:github.com:r_ours",
+            "",
+            Tier::Restricted,
+            &root,
+        )
+        .expect("fixture entry");
+        registry.upsert(ours).expect("fixture upsert");
+        fs::create_dir_all(config.join("hubs")).expect("hubs dir");
+        fs::write(config.join("hubs/registry.json"), registry.render()).expect("registry");
+    }
+
     // Cold run: no page digest is cached, so the 512 KB hash cap must engage.
     let cold = state(&binary).output().expect("cold run should run");
     assert!(
@@ -520,6 +551,7 @@ fn budget_run(force_unsigned: bool) {
     let warm_seals = warm_json.get("seals").expect("seals");
     assert_eq!(counter(warm_seals, "unchecked"), 0, "{stdout}");
     assert_eq!(counter(warm_seals, "citable"), SEALS as u64, "{stdout}");
+    assert!(stdout.contains("\"hub_tier\":\"restricted\""), "{stdout}");
     assert!(!stdout.contains("date_drift_pending"), "{stdout}");
     assert!(!stdout.contains("code_ingest_pending"), "{stdout}");
     // The measured run really did walk the whole hcom ladder, spawn included —

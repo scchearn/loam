@@ -813,18 +813,23 @@ fn remote_url(workspace: &Path, name: &str) -> Result<String, EnrollmentError> {
     Ok(url)
 }
 
+/// True when an `scheme://` URL carries `userinfo@` in its authority (up to
+/// the first `/`). `scp`-style `user@host:path` remotes have no `://` and are
+/// not credential-bearing. Shared with hub sync's code-link validation.
+pub(crate) fn url_has_userinfo(url: &str) -> bool {
+    url.split_once("://")
+        .is_some_and(|(_scheme, after)| after.split('/').next().unwrap_or(after).contains('@'))
+}
+
 /// Reject a URL that embeds credentials (`userinfo@` in the authority of an
 /// `scheme://` URL), then return the SHA-256 hex of the URL. `scp`-style
 /// `user@host:path` remotes are permitted (the `user` is an SSH login, not an
 /// embedded password) and are not treated as credential-bearing.
 fn digest_remote_url(url: &str, name: &str) -> Result<String, EnrollmentError> {
-    if let Some((_scheme, after)) = url.split_once("://") {
-        let authority = after.split('/').next().unwrap_or(after);
-        if authority.contains('@') {
-            return Err(EnrollmentError::CredentialBearingRemote {
-                remote: name.to_owned(),
-            });
-        }
+    if url_has_userinfo(url) {
+        return Err(EnrollmentError::CredentialBearingRemote {
+            remote: name.to_owned(),
+        });
     }
     let mut hasher = Sha256::default();
     hasher.update(url.as_bytes());

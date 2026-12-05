@@ -2247,7 +2247,7 @@ fn dispatcher_and_usage_errors() {
     let w = World::new();
     let o = w.run(&["sync"]);
     assert_eq!(code(&o), 1);
-    assert!(String::from_utf8_lossy(&o.stderr).contains("not yet available"));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no hub sources are configured"));
     assert_eq!(code(&w.run(&["bogus"])), 1);
     assert_eq!(code(&w.run(&["check", "--nope"])), 1);
     assert_eq!(code(&w.run(&["check"])), 1);

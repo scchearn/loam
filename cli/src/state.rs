@@ -56,13 +56,24 @@ pub(crate) fn aggregate(workspace: &Path, fast: bool) -> String {
     let has_index = wiki_root.join("index.md").is_file();
     let has_log = wiki_root.join("log.md").is_file();
     let has_overview = wiki_root.join("overview.md").is_file();
-    let metadata = read_metadata(&wiki_root);
-    let (qmd_ready, collection) = qmd_readiness(&wiki_root, &metadata.collection);
+    let mut metadata = read_metadata(&wiki_root);
+    let mut hints = Vec::new();
+    let hub = hub_binding(&wiki_root, &mut hints);
+    let (qmd_ready, collection) = match &hub {
+        // A sync-managed hub takes its collection and readiness from the
+        // machine-local registry; the tracked metadata is hostile input.
+        Some(hub) => {
+            metadata.collection.clear();
+            metadata.status.clear();
+            metadata.path = None;
+            (hub.qmd_ready, hub.collection.clone())
+        }
+        None => qmd_readiness(&wiki_root, &metadata.collection),
+    };
     let checkpoints = read_checkpoints(&wiki_root);
     let git_status = git_status(workspace);
     let drift_count = (!fast).then(|| datecheck::drift_count(&wiki_root));
     let seals = crate::seal_cache::seal_counts(&wiki_root, fast);
-    let mut hints = Vec::new();
 
     add_hints(
         HintContext {
@@ -87,6 +98,10 @@ pub(crate) fn aggregate(workspace: &Path, fast: bool) -> String {
         .map(|checkpoint| checkpoint_json(checkpoint, false))
         .collect::<Vec<_>>();
     let hints_json = format!("[{}]", hints.join(","));
+    let hub_tier_json = hub
+        .as_ref()
+        .map(|hub| format!(",\"hub_tier\":\"{}\"", hub.tier))
+        .unwrap_or_default();
     let latest_json = latest_checkpoint.unwrap_or_else(|| "null".to_owned());
     let recent_json = format!("[{}]", recent_checkpoints.join(","));
     let git_json = git_status
@@ -103,7 +118,7 @@ pub(crate) fn aggregate(workspace: &Path, fast: bool) -> String {
         .unwrap_or_default();
 
     format!(
-        "{{\"version\":\"{}\",\"wiki_root\":\"{}\",\"exists\":true,\"has_schema\":{},\"has_index\":{},\"has_log\":{},\"has_overview\":{},\"qmd_ready\":{},\"hcom_ready\":{},\"collection\":\"{}\",\"metadata_status\":\"{}\",\"metadata_path\":\"{}\",\"latest_checkpoint\":{},\"recent_checkpoints\":{},\"checkpoint_count\":{},\"git_status\":{},\"drift_count\":{},\"seals\":{},\"hints\":{}}}",
+        "{{\"version\":\"{}\",\"wiki_root\":\"{}\",\"exists\":true,\"has_schema\":{},\"has_index\":{},\"has_log\":{},\"has_overview\":{},\"qmd_ready\":{},\"hcom_ready\":{},\"collection\":\"{}\"{},\"metadata_status\":\"{}\",\"metadata_path\":\"{}\",\"latest_checkpoint\":{},\"recent_checkpoints\":{},\"checkpoint_count\":{},\"git_status\":{},\"drift_count\":{},\"seals\":{},\"hints\":{}}}",
         runtime_version(),
         json_escape(&wiki_root.display().to_string()),
         has_schema,
@@ -113,6 +128,7 @@ pub(crate) fn aggregate(workspace: &Path, fast: bool) -> String {
         qmd_ready,
         hcom_ready,
         json_escape(&collection),
+        hub_tier_json,
         json_escape(&metadata.status),
         metadata_path,
         latest_json,
@@ -123,6 +139,54 @@ pub(crate) fn aggregate(workspace: &Path, fast: bool) -> String {
         seals.to_json(),
         hints_json,
     )
+}
+
+/// What the sync registry says about the session's wiki root.
+struct HubBinding {
+    collection: String,
+    tier: &'static str,
+    qmd_ready: bool,
+}
+
+/// One registry file read, no subprocess. An absent registry or no matching
+/// entry is `None`; an unreadable or corrupt registry degrades to `None` plus a
+/// hint and never fails session start.
+fn hub_binding(wiki_root: &Path, hints: &mut Vec<String>) -> Option<HubBinding> {
+    use crate::hub_sync::registry::{Registry, State};
+    let path = Registry::default_path().ok()?;
+    let registry = match Registry::load(&path) {
+        Ok(registry) => registry,
+        Err(error) => {
+            add_hint(
+                hints,
+                "hub_registry_unreadable",
+                "maintenance",
+                "info",
+                "The hub sync registry is unreadable; hub binding is skipped.",
+                None,
+                format!("{{\"code\":\"{}\"}}", error.code()),
+            );
+            return None;
+        }
+    };
+    let entry = registry.find_by_wiki_root(wiki_root)?;
+    if !entry.progress.indexed_embed && entry.state != State::Revoked {
+        add_hint(
+            hints,
+            "hub_not_indexed",
+            "maintenance",
+            "info",
+            "This hub is registered but not indexed yet; run `<native-runtime-command> hub sync` to index it.",
+            Some("<native-runtime-command> hub sync"),
+            "{}".to_owned(),
+        );
+    }
+    Some(HubBinding {
+        collection: entry.collection.clone(),
+        tier: entry.tier.name(),
+        // Revoked keeps its entry (and collection) but is never ready.
+        qmd_ready: entry.progress.indexed_embed && entry.state != State::Revoked,
+    })
 }
 
 /// The runtime's own compiled version, from the crate's `CARGO_PKG_VERSION`.
@@ -850,7 +914,7 @@ fn add_seals_hint(seals: &crate::seal_cache::SealCounts, hints: &mut Vec<String>
         "maintenance",
         "info",
         "Some seals are not citable; review them before relying on sealed claims.",
-        Some("loam lint --only seals"),
+        Some("<native-runtime-command> lint --only seals"),
         format!("{{{}}}", evidence.join(",")),
     );
 }
@@ -1177,7 +1241,7 @@ mod tests {
         let hint = &found[0];
         assert_eq!(
             hint.get("command").and_then(json::Value::as_str),
-            Some("loam lint --only seals")
+            Some("<native-runtime-command> lint --only seals")
         );
         assert_eq!(
             hint.get("group").and_then(json::Value::as_str),

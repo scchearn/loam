@@ -57,7 +57,7 @@ Then your summary or answer, in your own words.
 
 ## Interim tier rule
 
-While `<native-runtime-command> state` has no `hub_tier`, ask the user once per session for the source and target tiers. Treat unknown as restricted. Refuse cross-hub copies of anything that looks restricted. This rule lapses once `state` reports `hub_tier`; use that value instead.
+Read the tier from `hub_tier` in `<native-runtime-command> state`, or the SessionStart `Hub tier:` line; it can be `org`, `engagement` or `restricted`. That gives the tier of the hub the session is bound to. For whichever end of a copy `state` does not give, ask the user once per session. An unknown source is restricted. An unknown target counts as the widest readership: refuse the copy unless the content is safe for any reader (nothing org-internal, nothing client-identifying); otherwise ask. Refuse cross-hub copies of anything that looks restricted.
 
 ## Harness-loaded files
 

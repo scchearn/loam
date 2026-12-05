@@ -6,6 +6,30 @@ All notable changes to loam are documented here. This file follows
 
 ## [Unreleased]
 
+## [1.3.0]
+
+Plugin 1.3.0 and runtime 1.3.0 ship together. This release adds hub sync.
+
+### Added
+
+- **`hub sync`** keeps local clones of every hub you can read, listed from
+  GitHub and Azure DevOps sources (`hub.sources` in `config.json`). It clones
+  and fast-forwards hubs with a hardened git setup and holds any change to
+  protected paths until you accept it by full commit id
+  (`--accept <hub>@<oid>`). It indexes each hub into its own opaque qmd
+  collection, keeping engagement and restricted hubs out of default searches,
+  and runs `qmd cleanup` after a hub deletes pages so removed content leaves
+  the index. Client code linked from an engagement hub is cloned only after
+  you accept it. Output, `--json` and `last-run.json` redact restricted and
+  engagement names unless `--verbose`; exit codes are documented in
+  `docs/hub-setup.md` and `loam-using/references/runtime.md`.
+- **Revocation.** When a forge stops listing a hub you could read, sync stops
+  indexing it after a confirmation gap, deletes clean client code clones, and
+  keeps the hub clone until `hub sync --prune`. A clone with uncommitted or
+  unpushed work is never deleted; sync reports its path every run.
+- **`hub_tier` in state.** SessionStart reports the tier of the hub a session
+  is bound to, and the hub rules read it instead of asking.
+
 ## [1.2.0]
 
 Plugin 1.2.0 and runtime 1.2.0 ship together. This release adds the org hub:

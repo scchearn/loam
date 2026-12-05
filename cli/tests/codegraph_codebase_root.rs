@@ -15,8 +15,12 @@ impl Temp {
             .duration_since(UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
+        // A per-process counter as well: macOS clocks tick in microseconds, so two
+        // parallel tests could otherwise share a directory and its git index lock.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path =
-            std::env::temp_dir().join(format!("loam-{label}-{}-{nonce}", std::process::id()));
+            std::env::temp_dir().join(format!("loam-{label}-{}-{seq}-{nonce}", std::process::id()));
         fs::create_dir_all(&path).expect("temp dir");
         Self(path)
     }
