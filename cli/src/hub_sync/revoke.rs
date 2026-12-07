@@ -334,7 +334,11 @@ fn nested_clones(hub_dir: &Path) -> Vec<String> {
     let mut stack: Vec<(PathBuf, Vec<String>)> = vec![(hub_dir.to_path_buf(), Vec::new())];
     while let Some((dir, rel)) = stack.pop() {
         let Ok(rd) = fs::read_dir(&dir) else {
-            found.push(rel.join("/"));
+            found.push(if rel.is_empty() {
+                ".".to_owned()
+            } else {
+                rel.join("/")
+            });
             continue;
         };
         for item in rd.flatten() {
@@ -877,6 +881,18 @@ impl<R: ForgeRunner, Q: QmdRunner> Pass<'_, R, Q> {
                     self.say(&hub, None, "prune_refused", "not_a_directory".to_owned());
                     idx += 1;
                     continue;
+                } else {
+                    // A half-pruned hub still never takes a clone with it: one
+                    // may have been placed (or left by 1.3.x) since the flag.
+                    let nested: Vec<String> = nested_clones(&dir)
+                        .into_iter()
+                        .map(|rel| format!("{NESTED_CLONE}: {rel}"))
+                        .collect();
+                    if !nested.is_empty() {
+                        self.say(&hub, None, "prune_refused", nested.join("; "));
+                        idx += 1;
+                        continue;
+                    }
                 }
                 registry.entries[idx].pruning = true;
                 self.persist(registry)?;

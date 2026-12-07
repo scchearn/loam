@@ -3627,6 +3627,24 @@ fn prune_finishes_a_half_deleted_clone_flagged_pruning_without_git_dir() {
 }
 
 #[test]
+fn a_half_pruned_hub_still_refuses_while_a_nested_clone_sits_under_it() {
+    let w = World::new();
+    let (mut m, q, src) = revoked_hub(&w);
+    let dir = m.clone_dir("42");
+    fs::remove_dir_all(dir.join(".git")).unwrap();
+    let nested = dir.join("code").join("app");
+    fs::create_dir_all(&nested).unwrap();
+    git_in(&nested, &["init", "-q", "-b", "main"]);
+    m.registry.entries[0].pruning = true;
+    let mut prune = m.options();
+    prune.prune = true;
+    let r = revoke_run(&mut m, &q, &empty_listing(&src), &prune);
+    assert_eq!(status_for(&r, "42"), ["prune_refused"]);
+    assert!(nested.join(".git").is_dir());
+    assert_eq!(m.registry.entries.len(), 1);
+}
+
+#[test]
 fn prune_persists_the_pruning_flag_before_deleting() {
     let w = World::new();
     let (mut m, _q, src) = revoked_hub(&w);

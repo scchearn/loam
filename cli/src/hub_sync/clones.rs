@@ -587,7 +587,16 @@ pub fn toplevel(start: &Path) -> Option<PathBuf> {
 pub fn common_dir(toplevel: &Path) -> Result<PathBuf, GitError> {
     let dot_git = toplevel.join(".git");
     let meta = fs::symlink_metadata(&dot_git).map_err(|_| GitError::NotGit)?;
-    let git_dir = if meta.is_dir() {
+    // A symlinked `.git` (git supports one) is judged by its target; a
+    // dangling link is unreadable, never "not git".
+    let is_dir = if meta.file_type().is_symlink() {
+        fs::metadata(&dot_git)
+            .map_err(|_| GitError::Unreadable)?
+            .is_dir()
+    } else {
+        meta.is_dir()
+    };
+    let git_dir = if is_dir {
         dot_git
     } else {
         let text = fs::read_to_string(&dot_git).map_err(|_| GitError::Unreadable)?;
@@ -627,10 +636,9 @@ pub fn common_dir(toplevel: &Path) -> Result<PathBuf, GitError> {
 pub fn remotes(toplevel: &Path) -> Result<Vec<Remote>, GitError> {
     let config = common_dir(toplevel)?.join("config");
     match fs::read(&config) {
-        Ok(bytes) => {
-            let text = String::from_utf8(bytes).map_err(|_| GitError::Unreadable)?;
-            Ok(parse_remotes(&text))
-        }
+        // Lossy: a non-UTF-8 byte in an unrelated value (`user.name` in a
+        // legacy encoding) must not hide the remotes.
+        Ok(bytes) => Ok(parse_remotes(&String::from_utf8_lossy(&bytes))),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
         Err(_) => Err(GitError::Unreadable),
     }
@@ -703,7 +711,8 @@ pub fn parse_remotes(text: &str) -> Vec<Remote> {
 }
 
 /// `[remote "name"]` → `Some(Some(name))`, any other section → `Some(None)`,
-/// plus the text after `]`. The deprecated `[remote.name]` form counts.
+/// plus the text after `]`. The deprecated `[remote.name]` form counts, its
+/// subsection lowercased as git does.
 fn section_header(line: &str) -> Option<(Option<String>, &str)> {
     let body = &line[1..];
     let name_end = body.find(|c: char| c == ']' || c.is_whitespace())?;
@@ -731,7 +740,7 @@ fn section_header(line: &str) -> Option<(Option<String>, &str)> {
         None => lower
             .strip_prefix("remote.")
             .filter(|n| !n.is_empty())
-            .map(|_| section["remote.".len()..].to_owned()),
+            .map(|_| section["remote.".len()..].to_ascii_lowercase()),
     };
     Some((remote, after))
 }
@@ -1185,10 +1194,38 @@ mod tests {
         let text = "[remote.Fork]\n url = a\\\nb\n[remote \"q\\\"x\"]\n\
             url = \"has # hash\" # trailing\n url\n bogus line\n";
         let r = parse_remotes(text);
-        assert_eq!(r[0].name, "Fork");
+        assert_eq!(r[0].name, "fork");
         assert_eq!(r[0].urls, ["ab"]);
         assert_eq!(r[1].name, "q\"x");
         assert_eq!(r[1].urls, ["has # hash"]);
+    }
+
+    #[test]
+    fn non_utf8_bytes_elsewhere_in_config_do_not_hide_remotes() {
+        let s = Scratch::new("latin1");
+        let repo = s.0.join("app");
+        let mut bytes = b"[user]\n\tname = Jos\xe9\n".to_vec();
+        bytes.extend_from_slice(b"[remote \"origin\"]\n\turl = https://github.com/acme/app\n");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join(".git").join("config"), bytes).unwrap();
+        let r = remotes(&repo).unwrap();
+        assert_eq!(r[0].urls, ["https://github.com/acme/app"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_git_dir_is_followed_and_a_dangling_one_is_unreadable() {
+        let s = Scratch::new("gitlink");
+        let store = s.0.join("store.git");
+        write(&store.join("config"), CONFIG);
+        let repo = s.0.join("app");
+        fs::create_dir_all(&repo).unwrap();
+        std::os::unix::fs::symlink(&store, repo.join(".git")).unwrap();
+        assert_eq!(remotes(&repo).unwrap().len(), 2);
+        let dangling = s.0.join("dangling");
+        fs::create_dir_all(&dangling).unwrap();
+        std::os::unix::fs::symlink(s.0.join("nowhere"), dangling.join(".git")).unwrap();
+        assert_eq!(remotes(&dangling), Err(GitError::Unreadable));
     }
 
     // -- path rule ---------------------------------------------------------
