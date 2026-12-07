@@ -904,16 +904,19 @@ fn after_file_scheme(line: &str, at: usize) -> bool {
     })
 }
 
-/// True when the whitespace-delimited token around `at` is a URL with a
-/// scheme other than `file`.
+/// True when the match at `at` sits inside a URL with a scheme other than
+/// `file`: the token is the run before `at` of characters a URL may carry
+/// unencoded, so a quote, angle bracket, brace, pipe, backslash or whitespace
+/// ends it (a one-line JSON object holding a URL does not hide a later path).
 fn in_url(line: &str, at: usize) -> bool {
-    let start = line[..at].rfind(char::is_whitespace).map_or(0, |n| {
-        n + line[n..].chars().next().map_or(1, char::len_utf8)
-    });
-    let end = line[at..]
-        .find(char::is_whitespace)
-        .map_or(line.len(), |n| at + n);
-    let token = &line[start..end];
+    let start = line[..at]
+        .rfind(|c: char| {
+            c.is_whitespace() || matches!(c, '"' | '<' | '>' | '`' | '{' | '}' | '|' | '\\' | '^')
+        })
+        .map_or(0, |n| {
+            n + line[n..].chars().next().map_or(1, char::len_utf8)
+        });
+    let token = &line[start..at];
     let mut from = 0;
     while let Some(found) = token[from..].find("://") {
         let colon = from + found;
@@ -1577,6 +1580,7 @@ mod tests {
             "~/.ssh/config",
             "~/Library/Caches",
             "a/home/jdoe",
+            "{\"u\":\"https://h.example/x;/home/jdoe\"}",
             "https://h.example/p?x=/home/jdoe",
             "/home/",
             "\u{00e9}/home/jdoe",
@@ -1584,6 +1588,15 @@ mod tests {
             assert_eq!(local_paths(text), vec![], "{text}");
         }
         assert_eq!(local_paths("\u{00e9} /home/jdoe"), vec![(1, KIND_HOME)]);
+        // A URL earlier on a whitespace-free line does not mask a later path.
+        assert_eq!(
+            local_paths("{\"url\":\"https://github.com/acme/app\",\"cwd\":\"/home/jdoe/app\"}"),
+            vec![(1, KIND_HOME)]
+        );
+        assert_eq!(
+            local_paths("<https://h.example/a>,/Users/jdoe/x"),
+            vec![(1, KIND_USERS)]
+        );
     }
 
     #[test]

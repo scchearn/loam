@@ -84,9 +84,15 @@ pub fn canonicalize(raw: &str) -> Result<RepoKey, KeyError> {
         if let Some(bare) = last.strip_suffix(".git") {
             *last = bare.to_owned();
         }
-        if last.is_empty() {
-            segments.pop();
-        }
+    }
+    // `.` and `..` (raw or percent-encoded) would let a key's repo segment,
+    // which later names a page directory, step outside its parent; a bare
+    // `.git` leaf names no repo.
+    if segments
+        .iter()
+        .any(|s| s.is_empty() || s == "." || s == "..")
+    {
+        return Err(KeyError::Malformed);
     }
     let (host, segments) = unify_ado(host, segments);
     if segments.is_empty() {
@@ -336,6 +342,10 @@ mod tests {
             "C:\\secret\\app",
             "",
             "https://host.example/%ff%fesecret",
+            "https://github.com/secret/..",
+            "https://github.com/secret/%2e%2e/app",
+            "https://github.com/secret/./app",
+            "https://github.com/secret/.git",
         ] {
             let err = canonicalize(raw).expect_err(raw);
             let text = format!("{err:?} {err}");
