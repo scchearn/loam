@@ -201,6 +201,12 @@ pub struct Outcome {
     /// was cut off and cannot prove it did not: qmd must `cleanup` after its
     /// `update` so the deleted pages leave the index.
     pub deleted: bool,
+    /// For a hold that changes the marker's `code`/`client_shared` lists:
+    /// the links the held commit adds and removes. Each is the canonical
+    /// URL, or `refused:<code>` for a link the shape rule refuses (its text
+    /// is never repeated).
+    pub links_added: Vec<String>,
+    pub links_removed: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -679,6 +685,38 @@ fn lowered_patterns() -> Vec<String> {
         .collect()
 }
 
+/// The links one marker list pair adds and removes against another, each
+/// rendered safely: the canonical URL, or `refused:<code>` (never the raw
+/// text, which may carry a credential).
+fn link_diff(
+    old: &(Vec<String>, Vec<String>),
+    new: &(Vec<String>, Vec<String>),
+) -> (Vec<String>, Vec<String>) {
+    let shown = |raw: &String| match super::links::validate_marker_link(raw) {
+        Ok(link) => link.url,
+        Err(why) => format!("refused:{}", why.code()),
+    };
+    let all = |l: &(Vec<String>, Vec<String>)| -> Vec<String> {
+        l.0.iter().chain(&l.1).cloned().collect()
+    };
+    let (old, new) = (all(old), all(new));
+    let mut added: Vec<String> = Vec::new();
+    for raw in new.iter().filter(|r| !old.contains(r)) {
+        let s = shown(raw);
+        if !added.contains(&s) {
+            added.push(s);
+        }
+    }
+    let mut removed: Vec<String> = Vec::new();
+    for raw in old.iter().filter(|r| !new.contains(r)) {
+        let s = shown(raw);
+        if !removed.contains(&s) {
+            removed.push(s);
+        }
+    }
+    (added, removed)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum MarkerState {
     Absent,
@@ -950,6 +988,8 @@ impl<R: ForgeRunner> Engine<'_, R> {
             held_oid: String::new(),
             detail: detail.to_owned(),
             deleted: false,
+            links_added: Vec::new(),
+            links_removed: Vec::new(),
         }
     }
 
@@ -1489,6 +1529,9 @@ impl<R: ForgeRunner> Engine<'_, R> {
             o.paths = held_paths;
             o.commits = commits;
             o.deleted = pin_deleted;
+            if let (Some(old), Some(new)) = (links_of(&old_marker), links_of(&new_marker)) {
+                (o.links_added, o.links_removed) = link_diff(&old, &new);
+            }
             return Ok(o);
         }
         if !same {

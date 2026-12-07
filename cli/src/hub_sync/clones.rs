@@ -582,6 +582,12 @@ pub fn toplevel(start: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// Whether `path` is a work tree root: it holds a `.git` directory, file or
+/// link (stat only; nothing is opened).
+pub fn is_work_tree(path: &Path) -> bool {
+    fs::symlink_metadata(path.join(".git")).is_ok()
+}
+
 /// The common git dir for a toplevel: `.git` itself, or for a linked
 /// worktree the `gitdir:` target's `commondir`.
 pub fn common_dir(toplevel: &Path) -> Result<PathBuf, GitError> {

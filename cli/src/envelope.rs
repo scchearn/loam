@@ -2673,8 +2673,10 @@ mod tests {
             // Hub sync: reads `config.json`, canonicalizes clone-root paths;
             // never touches a clone's working tree.
             "hub_sync/config.rs",
-            // Hub sync: reads engagement markers from committed hub objects;
-            // writes nothing and never touches a client code repo.
+            // Hub sync: reads engagement markers from committed hub objects,
+            // the hook ledger (read-only) and code clones' git config files
+            // through `clones.rs`; writes nothing, runs nothing in and never
+            // writes into a client code repo.
             "hub_sync/engagement.rs",
             // Hub sync: clones into the clone root; the only writer of a
             // clone's working tree (a fast-forward merge), guarded by
