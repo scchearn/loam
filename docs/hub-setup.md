@@ -10,8 +10,6 @@ The rules the skills follow are in `skills/loam-using/references/hubs.md`. Templ
 - **Engagement hub**: one repository per engagement or client. Pages are direct-commit; only agent config and automation files need review (a protected-path rule, nothing more).
 - **Restricted hub**: a repository whose readers are a named subset. It needs the read-boundary settings in [Restricted hubs](#restricted-hubs).
 
-Use neutral repository names (for example `org-hub`, `eng-hub-01`): a name that identifies a client or person leaks through the forge UI, notifications and clones.
-
 ## Create a hub from the skeleton
 
 1. Create an empty private repository on the forge. Do not initialize it with a README.
