@@ -5,9 +5,9 @@ log entries exactly once.
 
 .DESCRIPTION
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File reapply.ps1 `
-  -Clone <hub clone> -Branch promote/<name> [-DefaultBranch main] [-Runtime <loam.exe>] [-DenyFile <file>] [-SourceRepo <dir>] [-Push]
+  -Clone <hub clone> -Branch promote/<name> -Runtime <loam.exe> [-DefaultBranch main] [-DenyFile <file>] [-SourceRepo <dir>] [-Push]
 
-Without -Push this is a dry run: it rebases, lints (hub, markdown, seals with -Runtime) and rescans in the
+Without -Push this is a dry run: it rebases, lints (hub, markdown, seals) and rescans in the
 temporary worktree, then discards everything; only -Push updates the remote branch.
 
 Mirrors reapply.sh: works in a temporary worktree, resolves index.md and log.md conflicts by
@@ -38,7 +38,7 @@ function G { $o = (& git @args 2>$null); $script:Rc = $LASTEXITCODE; return $o }
 
 if ($DenyFile -and -not (Test-Path -LiteralPath $DenyFile)) { Die "no such deny file: $DenyFile" }
 try {
-if (-not $Clone -or -not $Branch) { Die 'usage: reapply.ps1 -Clone <dir> -Branch promote/<name>' }
+if (-not $Clone -or -not $Branch -or -not $Runtime) { Die 'usage: reapply.ps1 -Clone <dir> -Branch promote/<name> -Runtime <loam.exe>' }
 if (-not $Branch.StartsWith('promote/')) { Die 'only promote/* branches are reapplied' }
 & git -C $Clone fetch --quiet origin 2>&1 | Out-Null; if ($LASTEXITCODE -ne 0) { Die 'fetch failed' }
 if (-not $DefaultBranch) {
@@ -104,16 +104,14 @@ if (Test-Path -LiteralPath $idx) { $dups += @([System.IO.File]::ReadAllLines($id
 if (Test-Path -LiteralPath $lg) { $dups += @([System.IO.File]::ReadAllLines($lg) | Where-Object { $_ -match '^## \[' } | Group-Object | Where-Object { $_.Count -gt 1 }) }
 if ($dups.Count -gt 0) { Die 'duplicate index lines or log entries after reapply' 7 }
 
-if ($Runtime) {
-    foreach ($domain in @('hub', 'markdown', 'seals')) {
-        $largs = @('lint', '--only', $domain)
-        if ($domain -eq 'hub') { $largs += @('--changed-from', $baseRef) }
-        $out = (& $Runtime @largs $wt 2>&1 | Out-String)
-        if ($LASTEXITCODE -ne 0) { [Console]::Error.WriteLine($out); Die "$domain lint findings after reapply" 5 }
-    }
+foreach ($domain in @('hub', 'markdown', 'seals')) {
+    $largs = @('lint', '--only', $domain)
+    if ($domain -eq 'hub') { $largs += @('--changed-from', $baseRef) }
+    $out = (& $Runtime @largs $wt 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0) { [Console]::Error.WriteLine($out); Die "$domain lint findings after reapply" 5 }
 }
 # The scan and the source-repo deny run on every reapply, dry run included.
-$scan = @{ Repo = $wt; Base = $baseRef; Branch = $Branch }
+$scan = @{ Runtime = $Runtime; Repo = $wt; Base = $baseRef; Branch = $Branch }
 if ($DenyFile) { $scan.DenyFile = $DenyFile }
 if ($SourceRepo) { $scan.SourceRepo = $SourceRepo }
 & (Join-Path $here 'scan-promotion.ps1') @scan

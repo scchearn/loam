@@ -568,9 +568,13 @@ test('local-only spans, a stale runtime and non-wiki changes are refused with no
 
 test('scan-promotion fails closed without a deny file match, gitleaks or a base', { skip }, async () => {
   const f = await setup();
-  const out = sh(S('scan-promotion.sh'), ['--repo', f.clone, '--base', 'does-not-exist'], { cwd: f.base });
+  const out = sh(S('scan-promotion.sh'), ['--runtime', runtime, '--repo', f.clone, '--base', 'does-not-exist'], { cwd: f.base });
   assert.equal(out.status, 2);
-  const clean = sh(S('scan-promotion.sh'), ['--repo', f.clone, '--base', 'HEAD'], { cwd: f.base });
+  assert.match(out.stderr, /cannot resolve base/u);
+  const noRuntime = sh(S('scan-promotion.sh'), ['--repo', f.clone, '--base', 'HEAD'], { cwd: f.base });
+  assert.equal(noRuntime.status, 2);
+  assert.match(noRuntime.stderr, /usage: scan-promotion\.sh --runtime/u);
+  const clean = sh(S('scan-promotion.sh'), ['--runtime', runtime, '--repo', f.clone, '--base', 'HEAD'], { cwd: f.base });
   assert.equal(clean.status, 0, clean.stderr);
   // Without gitleaks on PATH the scan is blocked, never skipped.
   const bin = join(f.base, 'nogl-bin');
@@ -579,7 +583,7 @@ test('scan-promotion fails closed without a deny file match, gitleaks or a base'
     const found = spawnSync('which', [tool], { encoding: 'utf8' }).stdout.trim();
     if (found) await symlink(found, join(bin, tool)).catch(() => {});
   }
-  const noGitleaks = spawnSync(join(bin, 'bash'), [S('scan-promotion.sh'), '--repo', f.clone, '--base', 'HEAD'], {
+  const noGitleaks = spawnSync(join(bin, 'bash'), [S('scan-promotion.sh'), '--runtime', runtime, '--repo', f.clone, '--base', 'HEAD'], {
     cwd: f.base, encoding: 'utf8', env: cleanEnv({ PATH: bin }),
   });
   assert.equal(noGitleaks.status, 2, noGitleaks.stderr);
@@ -648,7 +652,7 @@ test('reapply stops on a page that both sides changed instead of dropping either
   git(merger, ['commit', '-q', '-m', 'squash A']);
   git(merger, ['push', '-q', 'origin', 'main']);
   const tip = git(f.forge, ['rev-parse', brB]);
-  const r = sh(S('reapply.sh'), ['--clone', f.clone, '--branch', brB, '--push'], { cwd: f.base });
+  const r = sh(S('reapply.sh'), ['--clone', f.clone, '--branch', brB, '--runtime', runtime, '--push'], { cwd: f.base });
   assert.equal(r.status, 6, r.stderr);
   assert.equal(git(f.forge, ['rev-parse', brB]), tip, 'remote branch unchanged');
   assert.equal(git(f.clone, ['worktree', 'list']).split('\n').length, 1);
@@ -678,10 +682,103 @@ test('amend reports removed lines, and reapply without --push is a dry run that 
   // The source-repo deny is re-applied: the page is clean, a deny file naming it blocks the dry run.
   const deny = join(f.base, 'deny.txt');
   await writeFile(deny, 'Short.\n');
-  const blocked = sh(S('reapply.sh'), ['--clone', f.clone, '--branch', brA, '--deny-file', deny], { cwd: f.base });
+  const blocked = sh(S('reapply.sh'), ['--clone', f.clone, '--branch', brA, '--runtime', runtime, '--deny-file', deny], { cwd: f.base });
   assert.equal(blocked.status, 5, blocked.stderr);
-  const named = sh(S('reapply.sh'), ['--clone', f.clone, '--branch', brA, '--source-repo', f.proj], { cwd: f.base });
+  const named = sh(S('reapply.sh'), ['--clone', f.clone, '--branch', brA, '--runtime', runtime, '--source-repo', f.proj], { cwd: f.base });
   assert.equal(named.status, 0, named.stderr);
+  // --runtime is required: reapply always lints and the scan needs hub scan-paths.
+  const bare = sh(S('reapply.sh'), ['--clone', f.clone, '--branch', brA], { cwd: f.base });
+  assert.equal(bare.status, 2, bare.stderr);
+  assert.match(bare.stderr, /--runtime <loam>/u);
+});
+
+// A runtime that predates `hub scan-paths`: everything else goes to the real runtime, and the
+// unknown subcommand gets the old `run_hub` answer (usage on stderr, exit 1, the code of a finding).
+async function oldRuntime(dir) {
+  const file = join(dir, 'old-loam');
+  await writeFile(file, `#!/usr/bin/env bash\nif [ "$1 $2" = "hub scan-paths" ]; then echo "Usage:" >&2; echo "  loam hub sync" >&2; exit 1; fi\nexec "${runtime}" "$@"\n`);
+  await chmod(file, 0o755);
+  return file;
+}
+
+test('a home-directory path in the page is refused by prepare-page with nothing pushed', { skip }, async () => {
+  const f = await setup();
+  const page = await source(f, `${PAGE}\nThe connector config sits in /home/jdoe/work/app/config.toml.\n`);
+  const before = cloneState(f);
+  const r = promote(f, page);
+  assert.equal(r.status, 5, r.stderr + r.stdout);
+  assert.match(r.stderr, /HUB009 wiki\/topics\/tls-order\.md:\d+ \/home\/<user>/u, 'tree-relative file, line and kind');
+  assert.doesNotMatch(r.stdout + r.stderr, /jdoe|work\/app|loam-hubp-/u, 'neither the path nor the temp tree is echoed');
+  assert.deepEqual(remoteBranches(f), []);
+  assert.deepEqual(cloneState(f), before);
+});
+
+test('a home path already in the hub log blocks every promotion until it is cleaned', { skip }, async () => {
+  const f = await setup();
+  await writeFile(join(f.seed, 'wiki', 'log.md'), '# Log\n\n## [2026-01-01] note | setup\nCloned into ~/work/hub.\n');
+  git(f.seed, ['commit', '-qam', 'old log']);
+  git(f.seed, ['push', '-q', 'origin', 'main']);
+  const page = await source(f);
+  const r = promote(f, page);
+  assert.equal(r.status, 5, r.stderr + r.stdout);
+  assert.match(r.stderr, /HUB009 wiki\/log\.md:4 ~\//u);
+  assert.deepEqual(remoteBranches(f), []);
+});
+
+test('a home-directory path in the summary is refused with nothing pushed', { skip }, async () => {
+  const f = await setup();
+  const page = await source(f);
+  const r = promote(f, page, ['--summary', 'see ~/work/app for the setup']);
+  assert.equal(r.status, 5, r.stderr + r.stdout);
+  assert.doesNotMatch(r.stdout + r.stderr, /work\/app/u);
+  assert.deepEqual(remoteBranches(f), []);
+});
+
+test('scan-promotion blocks home paths in PR text, branch names and commit messages', { skip }, async () => {
+  const f = await setup();
+  const scan = (args) => sh(S('scan-promotion.sh'), ['--runtime', runtime, '--repo', f.clone, '--base', 'HEAD', ...args], { cwd: f.base });
+  const text = async (name, body) => { const p = join(f.base, name); await writeFile(p, body); return p; };
+
+  const clean = scan(['--text', await text('clean.md', 'Adds the TLS note. Paths: <path>, ~/.config/loam, /home/runner/work.\n'), '--branch', 'promote/20260101-s1']);
+  assert.equal(clean.status, 0, clean.stderr);
+  assert.match(clean.stdout, /SCAN CLEAN/u);
+
+  const body = scan(['--text', await text('title.txt', 'TLS note\n'), '--text', await text('body.md', 'Summary\n\nsee ~/work/app\n')]);
+  assert.equal(body.status, 1, body.stderr);
+  assert.match(body.stderr, /FINDING: local home path in text-2\.txt/u);
+  assert.doesNotMatch(body.stderr + body.stdout, /work\/app|loam-pscan|HUB009/u, 'neither the path nor the temp file is echoed');
+
+  const branch = scan(['--branch', 'promote/C:/Users/jdoe/x']);
+  assert.equal(branch.status, 1, branch.stderr);
+  assert.match(branch.stderr, /FINDING: local home path in branch\.txt/u);
+  assert.doesNotMatch(branch.stderr, /jdoe/u);
+
+  const before = git(f.clone, ['rev-parse', 'HEAD']);
+  git(f.clone, ['commit', '-q', '--allow-empty', '-m', 'notes', '-m', 'copied from /Users/jdoe/src/app']);
+  const commit = sh(S('scan-promotion.sh'), ['--runtime', runtime, '--repo', f.clone, '--base', before], { cwd: f.base });
+  assert.equal(commit.status, 1, commit.stderr);
+  assert.match(commit.stderr, /FINDING: local home path in commit-messages/u);
+  assert.doesNotMatch(commit.stderr, /jdoe/u);
+});
+
+test('a runtime without hub scan-paths blocks the scan and the promotion', { skip }, async () => {
+  const f = await setup();
+  const old = await oldRuntime(f.base);
+  const scan = sh(S('scan-promotion.sh'), ['--runtime', old, '--repo', f.clone, '--base', 'HEAD'], { cwd: f.base });
+  assert.equal(scan.status, 2, scan.stderr);
+  assert.match(scan.stderr, /BLOCKED: runtime refused 'hub scan-paths': run npx @scchearn\/loam setup/u);
+  assert.doesNotMatch(scan.stderr, /FINDING/u, 'a refusal is not reported as a finding');
+
+  const page = await source(f);
+  const before = cloneState(f);
+  const args = ['--runtime', old, '--clone', f.clone, '--page', page, '--session-id', 's1', '--forge', 'github', '--repo', 'org/hub',
+    '--hub-source', 'confirmed', '--org-hub', 'org/hub', '--origin', 'github.com/org/proj', '--origin-tier', 'org', '--actor', 'tester', '--attest-flow'];
+  const r = sh(S('promote.sh'), args, { cwd: f.base, env: { FAKE_DIR: f.fake, PATH: `${join(f.fake, 'bin')}:${process.env.PATH}`, GH_TOKEN: 'tok' } });
+  // prepare-page asks for hub scan-paths first, so the refusal stops the run before the scan.
+  assert.equal(r.status, 3, r.stderr + r.stdout);
+  assert.match(r.stderr, /runtime refused 'hub scan-paths': run npx @scchearn\/loam setup/u);
+  assert.deepEqual(remoteBranches(f), []);
+  assert.deepEqual(cloneState(f), before);
 });
 
 test('the skill ships a ps1 twin per script, a reading pointer and no private paths', { skip: false }, async () => {
@@ -694,6 +791,14 @@ test('the skill ships a ps1 twin per script, a reading pointer and no private pa
   assert.match(text, /loam-using\/references\/hubs\.md` `## Reading hub pages`/u);
   assert.match(text, /powershell\.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File/u);
   assert.match(text, /npx @scchearn\/loam setup/u);
+  assert.match(text, /`<native-runtime-command> hub scan-paths <file>` must be accepted/u);
+  assert.match(text, /Never promote a local path/u);
+  assert.match(await readFile(join(SKILL, 'references', 'forge-prs.md'), 'utf8'), /HUB009[^\n]*`hub scan-paths`/u);
+  for (const name of ['scan-promotion.ps1', 'reapply.ps1', 'promote.ps1']) {
+    const ps = await readFile(join(SKILL, 'scripts', name), 'utf8');
+    assert.match(ps, /Runtime = \$Runtime|\$Runtime hub scan-paths/u, `${name} passes the runtime to the scan`);
+  }
+  assert.match(await readFile(join(SKILL, 'scripts', 'scan-promotion.ps1'), 'utf8'), /Usage:\|unknown subcommand/u);
   assert.ok(text.split('\n').length < 500);
   for (const file of [text, await readFile(join(SKILL, 'references', 'forge-prs.md'), 'utf8')]) {
     assert.doesNotMatch(file, /\b(plans|specs|goals)\/|\/home\//u);

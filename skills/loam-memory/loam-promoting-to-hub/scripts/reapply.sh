@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Rebase a promotion branch onto the hub's current default branch after another promotion
 # landed (for example squash-merged), re-applying index lines and log entries exactly once.
-# Usage: reapply.sh --clone <hub clone> --branch promote/<name> [--default-branch main]
-#   [--runtime <loam>] [--deny-file <file>] [--source-repo <dir>] [--push]
-# Without --push this is a dry run: it rebases, lints (hub, markdown, seals with --runtime) and rescans
+# Usage: reapply.sh --clone <hub clone> --branch promote/<name> --runtime <loam> [--default-branch main]
+#   [--deny-file <file>] [--source-repo <dir>] [--push]
+# Without --push this is a dry run: it rebases, lints (hub, markdown, seals) and rescans
 # in the temporary worktree, then discards everything; only --push updates the remote branch.
 # Works in a temporary worktree; the clone's HEAD, index and working tree are never touched.
 # index.md and log.md conflicts are resolved by keeping upstream and appending only the
@@ -29,7 +29,7 @@ while [ "$#" -gt 0 ]; do
     *) die "unknown argument: $1" ;;
   esac
 done
-[ -n "$clone" ] && [ -n "$branch" ] || die "usage: reapply.sh --clone <dir> --branch promote/<name>"
+[ -n "$clone" ] && [ -n "$branch" ] && [ -n "$runtime" ] || die "usage: reapply.sh --clone <dir> --branch promote/<name> --runtime <loam>"
 case "$branch" in promote/*) ;; *) die "only promote/* branches are reapplied" ;; esac
 
 g -C "$clone" fetch --quiet origin >/dev/null 2>&1 || die "fetch failed"
@@ -93,14 +93,12 @@ g -C "$wt" merge-base --is-ancestor "$base_ref" HEAD || die "rebase did not land
 dup="$( { grep '^- \[\[' "$wt/wiki/index.md" 2>/dev/null | sort | uniq -d; grep '^## \[' "$wt/wiki/log.md" 2>/dev/null | sort | uniq -d; } )"
 [ -z "$dup" ] || die "duplicate index lines or log entries after reapply" 7
 
-if [ -n "$runtime" ]; then
-  for domain in hub markdown seals; do
-    if [ "$domain" = hub ]; then extra=(--changed-from "$base_ref"); else extra=(); fi
-    out="$("$runtime" lint --only "$domain" "${extra[@]+"${extra[@]}"}" "$wt" 2>&1)" || { printf '%s\n' "$out" >&2; die "$domain lint findings after reapply" 5; }
-  done
-fi
+for domain in hub markdown seals; do
+  if [ "$domain" = hub ]; then extra=(--changed-from "$base_ref"); else extra=(); fi
+  out="$("$runtime" lint --only "$domain" "${extra[@]+"${extra[@]}"}" "$wt" 2>&1)" || { printf '%s\n' "$out" >&2; die "$domain lint findings after reapply" 5; }
+done
 # The scan and the source-repo deny run on every reapply, dry run included.
-bash "$here/scan-promotion.sh" --repo "$wt" --base "$base_ref" --branch "$branch" ${deny:+--deny-file "$deny"} ${srcrepo:+--source-repo "$srcrepo"}
+bash "$here/scan-promotion.sh" --runtime "$runtime" --repo "$wt" --base "$base_ref" --branch "$branch" ${deny:+--deny-file "$deny"} ${srcrepo:+--source-repo "$srcrepo"}
 case "$?" in 0) ;; 1) die "scan finding; nothing was pushed" 5 ;; *) die "scan could not run; nothing was pushed" 2 ;; esac
 if [ "$push" -eq 1 ]; then
   g -C "$wt" push --quiet --force-with-lease="refs/heads/$branch:$old" origin "HEAD:refs/heads/$branch" >/dev/null 2>&1 || die "push failed"

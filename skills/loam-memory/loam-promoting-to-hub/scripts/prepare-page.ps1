@@ -11,7 +11,8 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File prepare-
 Mirrors prepare-page.sh: keeps links that resolve in the hub, flattens the rest (listed in
 -LinksOut), strips loam:seal and loam:class markers, never copies .seals/, refuses local-only
 spans, stamps provenance (trust tier from `seal tier`), updates index.md and log.md exactly
-once, then lints with the hub, markdown and seals domains.
+once, then lints with the hub, markdown and seals domains and runs `hub scan-paths` (HUB009) over
+the page, index.md and log.md.
 Exit: 0 ok, 2 usage, 3 runtime refused a needed command (run npx @scchearn/loam setup),
 4 refused content, 5 lint findings.
 #>
@@ -204,6 +205,12 @@ if ($ChangedFrom) { $hubArgs += @('--changed-from', $ChangedFrom) }
 $out = (& $Runtime @hubArgs $Tree 2>&1 | Out-String); $rc = $LASTEXITCODE
 if (Test-Refused $out) { Die "runtime refused 'lint --only hub': run npx @scchearn/loam setup" 3 }
 if ($rc -ne 0) { [Console]::Error.WriteLine($out); $fail = $true }
+# The changes are not committed yet, so --changed-from (base...HEAD) sees none of them: check the
+# files this promotion writes for home-directory paths (HUB009) directly. Hits print tree-relative.
+$out = (& $Runtime hub scan-paths $target $index $log 2>&1 | Out-String); $rc = $LASTEXITCODE
+if ($out -match 'Usage:|unknown subcommand|unknown command') { Die "runtime refused 'hub scan-paths': run npx @scchearn/loam setup" 3 }
+if ($rc -eq 1) { [Console]::Error.WriteLine($out.Replace($Tree + [System.IO.Path]::DirectorySeparatorChar, '').Replace($Tree + '/', '')); $fail = $true }
+elseif ($rc -ne 0) { Die 'hub scan-paths failed on the prepared page' 4 }
 foreach ($domain in @('markdown', 'seals')) {
     $out = (& $Runtime lint --only $domain $Tree 2>&1 | Out-String); $rc = $LASTEXITCODE
     if (Test-Refused $out) { Die "runtime refused 'lint --only $domain': run npx @scchearn/loam setup" 3 }

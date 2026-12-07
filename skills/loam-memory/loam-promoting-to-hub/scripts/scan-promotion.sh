@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Pre-push scan for a promotion branch. Fail closed: any finding or any tool problem blocks the push.
-# Usage: scan-promotion.sh --repo <worktree> --base <ref> [--text <file>]... [--branch <name>] [--deny-file <file>] [--source-repo <dir>]
+# Usage: scan-promotion.sh --runtime <loam> --repo <worktree> --base <ref> [--text <file>]... [--branch <name>] [--deny-file <file>] [--source-repo <dir>]
+#   --runtime   the native loam runtime; `hub scan-paths` checks the PR text, branch name and commit messages
+#               for home-directory paths (HUB009). A runtime without it blocks the scan.
 #   --source-repo the non-org source repository: its directory name, remote name and remote path are denied
 #   --text      drafted PR title/body files (scanned as text; also checked against the deny list)
 #   --deny-file one entry per line: a restricted name (case-insensitive, fixed string) or
 #               `figure:<number>` (matched after dropping separators, currency symbols and k/m suffixes)
 # Checks: gitleaks (pinned config) over base..HEAD and the PR text and branch name; restricted
-# names and figures over the diff, commit messages, PR text and branch name.
+# names and figures over the diff, commit messages, PR text and branch name; home-directory paths (HUB009)
+# over the PR text, branch name and commit messages.
 # Exit: 0 clean, 1 finding, 2 tool missing or bad usage.
 set -u
 
@@ -14,9 +17,10 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 config="$here/gitleaks-pinned.toml"
 block() { echo "BLOCKED: $1" >&2; exit 2; }
 
-repo=""; base=""; branch=""; deny=""; srcrepo=""; texts=()
+runtime=""; repo=""; base=""; branch=""; deny=""; srcrepo=""; texts=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --runtime) runtime="${2:-}"; shift 2 ;;
     --repo) repo="${2:-}"; shift 2 ;;
     --base) base="${2:-}"; shift 2 ;;
     --branch) branch="${2:-}"; shift 2 ;;
@@ -26,7 +30,8 @@ while [ "$#" -gt 0 ]; do
     *) block "unknown argument: $1" ;;
   esac
 done
-[ -n "$repo" ] && [ -n "$base" ] || block "usage: scan-promotion.sh --repo <dir> --base <ref> [--text <file>]... [--branch <name>] [--deny-file <file>]"
+[ -n "$runtime" ] && [ -n "$repo" ] && [ -n "$base" ] || block "usage: scan-promotion.sh --runtime <loam> --repo <dir> --base <ref> [--text <file>]... [--branch <name>] [--deny-file <file>]"
+[ -x "$runtime" ] || block "runtime is not executable: run npx @scchearn/loam setup"
 command -v gitleaks >/dev/null 2>&1 || block "gitleaks is not installed; nothing can be pushed unscanned."
 [ -f "$config" ] || block "pinned gitleaks config missing: $config"
 [ -z "$deny" ] || [ -f "$deny" ] || block "no such deny file: $deny"
@@ -82,5 +87,22 @@ if [ -n "$deny" ]; then
     fi
   done
 fi
+# 4. Home-directory paths (HUB009) over the PR text, branch name and commit messages. A runtime older than
+# 1.4.0 answers `hub scan-paths` with `Usage:` and exit 1 (the code of a finding), so check the text first.
+# Scan output is never echoed: it names temp files, and the label is enough to find the hit.
+mkdir -p "$work/paths"
+gitenv -C "$repo" log --format=%B "$base_sha..$head_sha" > "$work/paths/commit-messages" 2>/dev/null || block "git log failed"
+for f in "$work/stage"/*; do [ -f "$f" ] && cp "$f" "$work/paths/" || true; done
+for f in "$work/paths"/*; do
+  [ -f "$f" ] || continue
+  label="$(basename "$f")"
+  out="$("$runtime" hub scan-paths "$f" 2>&1)"; rc=$?
+  case "$out" in *Usage:*|*"unknown subcommand"*|*"unknown command"*) block "runtime refused 'hub scan-paths': run npx @scchearn/loam setup" ;; esac
+  case "$rc" in
+    0) ;;
+    1) echo "FINDING: local home path in $label" >&2; status=1 ;;
+    *) block "hub scan-paths failed on $label" ;;
+  esac
+done
 [ "$status" -eq 0 ] && echo "SCAN CLEAN"
 exit "$status"

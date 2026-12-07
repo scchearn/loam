@@ -316,7 +316,7 @@ deny="$work/deny.txt"; : > "$deny"
 [ -z "$deny_user" ] || cat "$deny_user" >> "$deny" || die "cannot read --deny-file"
 srcarg=()
 [ "$origin_tier" = "org" ] || srcarg=(--source-repo "$source_repo")
-bash "$here/scan-promotion.sh" --repo "$wt" --base "$base_sha" --text "$work/pr-title.txt" --text "$work/pr-body.md" \
+bash "$here/scan-promotion.sh" --runtime "$runtime" --repo "$wt" --base "$base_sha" --text "$work/pr-title.txt" --text "$work/pr-body.md" \
   --branch "$branch" --deny-file "$deny" "${srcarg[@]+"${srcarg[@]}"}"
 case "$?" in 0) ;; 1) die "scan finding; nothing was pushed" 5 ;; *) die "scan could not run; nothing was pushed" 2 ;; esac
 

@@ -4,14 +4,16 @@ Pre-push scan for a promotion branch. Fail closed.
 
 .DESCRIPTION
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scan-promotion.ps1 `
-  -Repo <worktree> -Base <ref> [-Text <file>[,<file>]] [-Branch <name>] [-DenyFile <file>] [-SourceRepo <dir>]
+  -Runtime <loam.exe> -Repo <worktree> -Base <ref> [-Text <file>[,<file>]] [-Branch <name>] [-DenyFile <file>] [-SourceRepo <dir>]
 
 Mirrors scan-promotion.sh: gitleaks (pinned config) over Base..HEAD and the PR text and branch
 name, then restricted names and figures (`figure:<number>` entries, compared after dropping
 separators, currency symbols and k/m suffixes) over the diff, commit messages, PR text and
-branch name. Exit 0 clean, 1 finding, 2 tool missing or bad usage.
+branch name, then `<Runtime> hub scan-paths` (HUB009 home-directory paths) over the PR text,
+branch name and commit messages; a runtime without it blocks. Exit 0 clean, 1 finding, 2 tool
+missing, refused runtime or bad usage.
 #>
-param([string]$Repo, [string]$Base, [string[]]$Text = @(), [string]$Branch = '', [string]$DenyFile = '', [string]$SourceRepo = '')
+param([string]$Runtime, [string]$Repo, [string]$Base, [string[]]$Text = @(), [string]$Branch = '', [string]$DenyFile = '', [string]$SourceRepo = '')
 $ErrorActionPreference = 'Continue'
 $utf8 = New-Object System.Text.UTF8Encoding $false
 function Block([string]$Message) { [Console]::Error.WriteLine("BLOCKED: $Message"); exit 2 }
@@ -20,7 +22,8 @@ Get-ChildItem Env: | Where-Object { $_.Name -like 'GIT_*' } | ForEach-Object { R
 
 # Lists may arrive comma-joined when this script is started with -File.
 $Text = @($Text | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
-if (-not $Repo -or -not $Base) { Block 'usage: scan-promotion.ps1 -Repo <dir> -Base <ref> [-Text <file>] [-Branch <name>] [-DenyFile <file>]' }
+if (-not $Runtime -or -not $Repo -or -not $Base) { Block 'usage: scan-promotion.ps1 -Runtime <loam.exe> -Repo <dir> -Base <ref> [-Text <file>] [-Branch <name>] [-DenyFile <file>]' }
+if (-not (Test-Path -LiteralPath $Runtime -PathType Leaf)) { Block 'runtime not found: run npx @scchearn/loam setup' }
 if (-not (Get-Command gitleaks -ErrorAction SilentlyContinue)) { Block 'gitleaks is not installed; nothing can be pushed unscanned.' }
 $config = Join-Path $PSScriptRoot 'gitleaks-pinned.toml'
 if (-not (Test-Path -LiteralPath $config)) { Block "pinned gitleaks config missing: $config" }
@@ -110,6 +113,22 @@ try {
                 }
             }
         }
+    }
+
+    # Home-directory paths (HUB009) over the PR text, branch name and commit messages. A runtime older
+    # than 1.4.0 answers `hub scan-paths` with `Usage:` and exit 1 (the code of a finding), so check the
+    # text first. Scan output is never echoed: it names temp files, and the label is enough.
+    $paths = Join-Path $work 'paths'
+    New-Item -ItemType Directory -Force -Path $paths | Out-Null
+    $messages = ((& git -C $Repo log --format=%B "$baseSha..$headSha") -join "`n"); if ($LASTEXITCODE -ne 0) { Block 'git log failed' }
+    [System.IO.File]::WriteAllText((Join-Path $paths 'commit-messages'), "$messages`n", $utf8)
+    Get-ChildItem -LiteralPath $stage -File | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $paths }
+    foreach ($file in @(Get-ChildItem -LiteralPath $paths -File | Sort-Object Name)) {
+        $out = (& $Runtime hub scan-paths $file.FullName 2>&1 | Out-String)
+        $code = $LASTEXITCODE
+        if ($out -match 'Usage:|unknown subcommand|unknown command') { Block "runtime refused 'hub scan-paths': run npx @scchearn/loam setup" }
+        if ($code -eq 1) { [Console]::Error.WriteLine("FINDING: local home path in $($file.Name)"); $status = 1 }
+        elseif ($code -ne 0) { Block "hub scan-paths failed on $($file.Name)" }
     }
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
