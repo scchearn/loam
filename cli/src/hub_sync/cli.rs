@@ -1,7 +1,9 @@
 //! `loam hub sync`: argument parsing, the run order under the sync lock and
 //! the redacted report.
 //!
-//! Run order, all under one [`SyncLock`]: list every source, engine sync,
+//! Run order, all under one [`SyncLock`]: the 1.3.x migration
+//! (`engagement::migrate`, when the clone map is readable), list every
+//! source, engine sync,
 //! engagement code repo lists, revocation (and `--prune`), the clone map
 //! refresh, then qmd indexing; the clone map and then the registry are saved
 //! under the lock. A `--dry-run` takes no lock, writes nothing (no clone map,
@@ -283,6 +285,8 @@ struct Outputs<'a> {
     revoke: &'a RevokeReport,
     index: Option<&'a IndexReport>,
     pre_notes: &'a [String],
+    /// The 1.3.x migration's one-time notes.
+    migration: &'a engagement::Migration,
     /// Configured `role: client-code` source ids (inert; one note each).
     inert_sources: &'a [String],
     /// `(collection, oid)` of the holds `--accept` is taking.
@@ -661,6 +665,31 @@ fn build(o: &Outputs<'_>, verbose: bool) -> View {
         if !notes.contains(&n) {
             notes.push(n);
         }
+    }
+    for c in &o.migration.legacy {
+        let path = red.hide(&format!("path:{}", c.path), &c.path);
+        notes.push(format!(
+            "legacy_clone {path}: loam-made 1.3.x copy, not updated since it was cloned; \
+             work in your own clone, or bind this one with loam hub code add"
+        ));
+        if c.limited {
+            notes.push(format!(
+                "legacy_clone_limited {path}: cloned with --single-branch/--no-tags; \
+                 widen it with git remote set-branches origin '*', git fetch --tags, \
+                 git lfs pull and git submodule update --init"
+            ));
+        }
+    }
+    for p in &o.migration.tmp_failed {
+        let path = red.hide(&format!("path:{p}"), p);
+        notes.push(format!("code_tmp_remove_failed {path}"));
+    }
+    if o.migration.runtime_repoint {
+        notes.push(
+            "runtime_repoint: a scheduled hub sync pinned to an older runtime path must be \
+             re-pointed at this runtime"
+                .to_owned(),
+        );
     }
     for r in &o.code.released {
         let link = hide_link(&mut red, &r.link);
@@ -1183,6 +1212,24 @@ pub fn execute<R: ForgeRunner, Q: QmdRunner, W: Write, E: Write>(
             None
         }
     };
+    // The 1.3.x migration runs before anything else can save the registry,
+    // so its `code_links` are read before the rewrite drops them and a
+    // leftover `code/.tmp-*` is gone before prune looks for nested clones.
+    let mut migration = engagement::Migration::default();
+    if let (Some(lock), Some(map)) = (lock.as_ref(), clone_map.as_mut()) {
+        match engagement::migrate(
+            &clone_root,
+            lock,
+            &mut registry,
+            &registry_path,
+            map,
+            &map_path,
+            now,
+        ) {
+            Ok(m) => migration = m,
+            Err(e) => return fail_recorded(err, recorded, &at, e.code(), e.to_string()),
+        }
+    }
     let ledger = match engagement::ledger_cwds() {
         Ok(l) => l,
         Err(_) => {
@@ -1307,6 +1354,7 @@ pub fn execute<R: ForgeRunner, Q: QmdRunner, W: Write, E: Write>(
         revoke: &revoked,
         index: indexed.as_ref(),
         pre_notes: &pre_notes,
+        migration: &migration,
         inert_sources: &inert_sources,
         taking: &taking,
         dry_run: args.dry_run,

@@ -22,6 +22,11 @@
 //! - A hub whose list could not be read this run (source unavailable, marker
 //!   invalid) keeps the list the map already holds; one revoked, gone or no
 //!   longer engagement-tier drops its list, which releases its bindings.
+//! - The 1.3.x migration ([`migrate`]) runs first, under the lock: it binds
+//!   no loam-made `<hub>/code/<dir>` clone (each is reported once), turns
+//!   revoked `code_links` into released records, removes only
+//!   `<hub>/code/.tmp-*` (through `revoke.rs`), and saves the clone map
+//!   before it rewrites the registry.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -336,6 +341,9 @@ pub fn refresh_clones(
                 legacy_notes_shown: old
                     .map(|h| h.legacy_notes_shown.clone())
                     .unwrap_or_default(),
+                // The migration runs first and adds every hub it knew;
+                // one new this run has no 1.3.x state to migrate.
+                migrated: old.is_none_or(|h| h.migrated),
             },
         );
     }
@@ -519,4 +527,265 @@ pub fn refresh_clones(
             paths: vec![r.path.clone()],
         });
     }
+}
+
+// ---------------------------------------------------------------------------
+// 1.3.x migration
+// ---------------------------------------------------------------------------
+
+/// A 1.3.x loam-made clone under `<hub>/code/<dir>`, reported once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LegacyClone {
+    /// Canonical local path (output hides it unless `--verbose`).
+    pub path: String,
+    /// Its config shows `--single-branch` or `--no-tags`.
+    pub limited: bool,
+}
+
+/// What one migration pass did; every list is empty on a migrated install.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Migration {
+    /// Legacy clones whose one-time note is due this run.
+    pub legacy: Vec<LegacyClone>,
+    /// Revoked `code_links` records turned into released records this run.
+    pub released: usize,
+    /// `code/.tmp-*` directories removed, and ones that could not be.
+    pub tmp_removed: Vec<String>,
+    pub tmp_failed: Vec<String>,
+    /// The one-time `runtime_repoint` note is due this run.
+    pub runtime_repoint: bool,
+}
+
+/// Why the migration could not save.
+#[derive(Debug)]
+pub enum MigrationError {
+    Map(clones::CloneMapError),
+    Registry(super::registry::RegistryError),
+}
+
+impl MigrationError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Map(e) => e.code(),
+            Self::Registry(e) => e.code(),
+        }
+    }
+}
+
+impl std::fmt::Display for MigrationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Map(e) => e.fmt(f),
+            Self::Registry(e) => e.fmt(f),
+        }
+    }
+}
+
+/// A live engagement hub: the only kind whose `code/` the migration scans.
+fn live_engagement(entry: &super::registry::Entry) -> bool {
+    entry.tier == Tier::Engagement && entry.state != State::Revoked
+}
+
+/// A real directory (not a symlink).
+fn real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+}
+
+/// `<hub>/code` when the hub sits under the clone root and `code` is a real
+/// directory; the migration reads and deletes nowhere else.
+fn legacy_code_dir(clone_root: &Path, entry: &super::registry::Entry) -> Option<PathBuf> {
+    let code = Path::new(&entry.path).join(CODE_DIR);
+    (entry.path_is_under(clone_root) && real_dir(&code)).then_some(code)
+}
+
+/// The registry or map still needs the 1.3.x migration: an entry carries
+/// `pending_links` or `code_links`, or a live engagement hub lacks the map's
+/// `migrated` marker. `hub sync` runs the migration; `hub code list` only
+/// reports this.
+pub fn migration_pending(registry: &Registry, map: &CloneMap) -> bool {
+    registry.entries.iter().any(|e| {
+        !e.pending_links.is_empty()
+            || !e.code_links.is_empty()
+            || (live_engagement(e) && !map.hubs.get(&e.collection).is_some_and(|h| h.migrated))
+    })
+}
+
+/// Migration step 1, in memory: turns each revoked 1.3.x `code_links`
+/// record whose clone still exists into a `released` record (never a
+/// candidate or a legacy clone), marks each other `<hub>/code/<dir>` clone
+/// of a not-yet-migrated live engagement hub as shown and returns its
+/// one-time note, and marks `runtime_repoint` shown when any 1.3.x client
+/// code state exists. Binds nothing; reads directory entries and git config
+/// files only. Idempotent: notes already marked shown are not returned again.
+pub fn migrate_map(clone_root: &Path, registry: &Registry, map: &mut CloneMap) -> Migration {
+    let mut out = Migration::default();
+    let mut found_legacy = false;
+    for entry in &registry.entries {
+        if !entry.pending_links.is_empty() || !entry.code_links.is_empty() {
+            found_legacy = true;
+        }
+        let code = legacy_code_dir(clone_root, entry);
+        let mut released_dirs: BTreeSet<&str> = BTreeSet::new();
+        for rec in entry.code_links.iter().filter(|r| r.revoked) {
+            let Some(code) = &code else { continue };
+            let dir = code.join(&rec.dir);
+            // A record whose link no longer canonicalizes falls through to
+            // a legacy clone note: it is still a loam-made copy on disk.
+            let Ok(key) = repo_key::canonicalize(&rec.url) else {
+                continue;
+            };
+            if !real_dir(&dir) {
+                continue;
+            }
+            released_dirs.insert(rec.dir.as_str());
+            let path = clones::canonical_path(&dir);
+            let released = Record {
+                state: RecordState::Released,
+                key,
+                path,
+                collection: entry.collection.clone(),
+                remote_name: String::new(),
+                matched: MatchKind::Link,
+                bound_by: clones::BoundBy::Migration,
+                bound_at: String::new(),
+                released_note_shown: false,
+            };
+            match map.records.iter_mut().find(|r| {
+                r.key == released.key
+                    && r.path == released.path
+                    && r.collection == released.collection
+            }) {
+                // A candidate proposed before the migration ran: revoked
+                // copies are never proposed.
+                Some(r) if r.state == RecordState::Candidate => {
+                    *r = released;
+                    out.released += 1;
+                }
+                Some(_) => {}
+                None => {
+                    map.records.push(released);
+                    out.released += 1;
+                }
+            }
+        }
+        if !live_engagement(entry) {
+            continue;
+        }
+        let hub = map.hubs.entry(entry.collection.clone()).or_default();
+        if hub.migrated {
+            continue;
+        }
+        let Some(code) = &code else { continue };
+        if !super::revoke::code_tmp_dirs(Path::new(&entry.path)).is_empty() {
+            found_legacy = true;
+        }
+        let Ok(rd) = std::fs::read_dir(code) else {
+            continue;
+        };
+        let mut dirs: Vec<(String, PathBuf)> = rd
+            .flatten()
+            .filter_map(|item| Some((item.file_name().into_string().ok()?, item.path())))
+            .filter(|(name, path)| {
+                super::registry::is_code_dir_name(name)
+                    && !released_dirs.contains(name.as_str())
+                    && real_dir(path)
+                    && std::fs::symlink_metadata(path.join(".git")).is_ok()
+            })
+            .collect();
+        dirs.sort();
+        for (name, path) in dirs {
+            found_legacy = true;
+            if hub.legacy_notes_shown.contains(&name) {
+                continue;
+            }
+            hub.legacy_notes_shown.push(name);
+            out.legacy.push(LegacyClone {
+                path: clones::canonical_path(&path),
+                limited: limited_clone(&path),
+            });
+        }
+    }
+    const REPOINT: &str = "runtime_repoint";
+    if found_legacy && !map.notes_shown.iter().any(|n| n == REPOINT) {
+        map.notes_shown.push(REPOINT.to_owned());
+        out.runtime_repoint = true;
+    }
+    out
+}
+
+/// The clone was made `--single-branch` (its `origin` fetches one named
+/// branch, no `*` refspec) or `--no-tags`.
+fn limited_clone(path: &Path) -> bool {
+    let Ok(remotes) = clones::remotes(path) else {
+        return false;
+    };
+    let Some(origin) = remotes
+        .iter()
+        .find(|r| r.name == "origin")
+        .or(remotes.first())
+    else {
+        return false;
+    };
+    let single = !origin.fetch.is_empty() && origin.fetch.iter().all(|f| !f.contains('*'));
+    single || origin.tag_opt.as_deref() == Some("--no-tags")
+}
+
+/// Runs the 1.3.x migration under the sync lock, before anything else in
+/// the run can save the registry: step 1 ([`migrate_map`]) is saved to the
+/// clone map, step 2 removes each not-yet-migrated hub's `code/.tmp-*`
+/// through the guarded remover and marks it migrated (saved again), step 3
+/// rewrites the registry with `pending_links: []` and no `code_links`. Each
+/// step finds its own work, so a run killed between any two is completed
+/// by the next. A hub whose `.tmp-*` could not all be removed stays
+/// unmigrated and is retried next run.
+pub fn migrate(
+    clone_root: &Path,
+    lock: &SyncLock,
+    registry: &mut Registry,
+    registry_path: &Path,
+    map: &mut CloneMap,
+    map_path: &Path,
+    now: chrono::DateTime<chrono::FixedOffset>,
+) -> Result<Migration, MigrationError> {
+    let before = map.clone();
+    let mut out = migrate_map(clone_root, registry, map);
+    if *map != before {
+        map.save(lock, map_path, now).map_err(MigrationError::Map)?;
+    }
+    let before = map.clone();
+    for entry in registry.entries.iter().filter(|e| live_engagement(e)) {
+        let Some(hub) = map.hubs.get_mut(&entry.collection) else {
+            continue;
+        };
+        if hub.migrated {
+            continue;
+        }
+        if entry.path_is_under(clone_root) {
+            let (removed, failed) = super::revoke::remove_code_tmp(Path::new(&entry.path));
+            let text = |p: PathBuf| p.to_string_lossy().into_owned();
+            out.tmp_removed.extend(removed.into_iter().map(text));
+            if !failed.is_empty() {
+                out.tmp_failed.extend(failed.into_iter().map(text));
+                continue;
+            }
+        }
+        hub.migrated = true;
+    }
+    if *map != before {
+        map.save(lock, map_path, now).map_err(MigrationError::Map)?;
+    }
+    let legacy = registry
+        .entries
+        .iter()
+        .any(|e| !e.pending_links.is_empty() || !e.code_links.is_empty());
+    if legacy {
+        for e in &mut registry.entries {
+            e.pending_links.clear();
+            e.code_links.clear();
+        }
+        registry
+            .save(lock, registry_path, now)
+            .map_err(MigrationError::Registry)?;
+    }
+    Ok(out)
 }

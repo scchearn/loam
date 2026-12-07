@@ -18,10 +18,12 @@
 //! - Revocation keeps the registry entry with `state: revoked`, clears the
 //!   index (`index::unindex`) and leaves the clone. Only `--prune` deletes a
 //!   hub clone, and only then is the entry removed.
-//! - Client code repos are never deleted. A hub prune refuses while any
-//!   nested clone (a directory holding a `.git` dir or file, clean or dirty,
-//!   found without following symlinks) sits anywhere under the hub, and the
-//!   hub clone itself must be clean.
+//! - Client code repos are never deleted. The 1.3.x migration's
+//!   [`remove_code_tmp`] deletes only loam-made partial clones (real
+//!   `<hub>/code/.tmp-*` directories) through the same guarded remover.
+//! - A hub prune refuses while any nested clone (a directory holding a
+//!   `.git` dir or file, clean or dirty, found without following symlinks)
+//!   sits anywhere under the hub, and the hub clone itself must be clean.
 //! - Every delete passes the registry's `path_is_under`, a layout check, and
 //!   a canonical re-check immediately before removal. Symlinks are never
 //!   followed: a link is removed as a link and a tree walk never enters one.
@@ -379,6 +381,44 @@ fn delete_tree(path: &Path) -> Result<(), String> {
     }
     clear_readonly(path, dev);
     walk_remove(path, dev)
+}
+
+/// Loam-made partial clones 1.3.x left under an engagement hub: the direct
+/// children of `<hub_dir>/code/` named `.tmp-*` that are real directories.
+/// `code/` itself must be a real directory (never a symlink), and each child
+/// must be its own canonical path below it. Returns what was found.
+pub(crate) fn code_tmp_dirs(hub_dir: &Path) -> Vec<PathBuf> {
+    let code = hub_dir.join(super::engagement::CODE_DIR);
+    let real_dir =
+        |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+    if !real_dir(&code) || !guarded(&code, hub_dir) {
+        return Vec::new();
+    }
+    let Ok(rd) = fs::read_dir(&code) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = rd
+        .flatten()
+        .filter(|item| item.file_name().to_string_lossy().starts_with(".tmp-"))
+        .map(|item| item.path())
+        .filter(|p| real_dir(p) && guarded(p, &code))
+        .collect();
+    out.sort();
+    out
+}
+
+/// The 1.3.x migration's only delete: removes [`code_tmp_dirs`] through the
+/// guarded remover (never entering a symlink or another device, clearing
+/// read-only bits once). Returns `(removed, failed)`.
+pub(crate) fn remove_code_tmp(hub_dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut removed, mut failed) = (Vec::new(), Vec::new());
+    for dir in code_tmp_dirs(hub_dir) {
+        match delete_tree(&dir) {
+            Ok(()) => removed.push(dir),
+            Err(_) => failed.push(dir),
+        }
+    }
+    (removed, failed)
 }
 
 impl<R: ForgeRunner, Q: QmdRunner> Pass<'_, R, Q> {

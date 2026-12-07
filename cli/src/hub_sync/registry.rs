@@ -103,9 +103,9 @@ pub struct Progress {
     pub cleanup_pending: bool,
 }
 
-/// Revocation bookkeeping for one client code clone under an engagement hub's
-/// `code/`: refused fetches counted across runs, and whether a dirty clone was
-/// kept after its access ended (only `--prune` deletes it).
+/// 1.3.x revocation bookkeeping for one loam-made client code clone under an
+/// engagement hub's `code/`: refused fetches counted across runs, and whether
+/// a dirty clone was kept after its access ended. Read for the migration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodeLinkRecord {
     /// The canonical clone URL of the link (no credentials).
@@ -146,6 +146,8 @@ pub struct Entry {
     pub wiki_root: String,
     pub collection: String,
     pub state: State,
+    /// 1.3.x links awaiting `--accept`, read only so the migration can tell
+    /// an unmigrated registry; always written empty.
     pub pending_links: Vec<String>,
     /// Consecutive refused fetches, persisted across runs.
     pub refusals: u32,
@@ -153,7 +155,9 @@ pub struct Entry {
     /// The commit a `held` update was reported at (empty when nothing is
     /// held). `--accept` fast-forwards to exactly this commit.
     pub held_oid: String,
-    /// Per client code clone revocation state (engagement hubs only).
+    /// 1.3.x per client code clone revocation state, read for the migration
+    /// (revoked records become released clone-map records) and written only
+    /// while non-empty, so an unmigrated registry never loses them.
     pub code_links: Vec<CodeLinkRecord>,
     /// RFC 3339 time of the first refusal in the current streak (or empty).
     pub first_refusal_at: String,
@@ -630,7 +634,7 @@ impl Registry {
             .entries
             .iter()
             .map(|e| {
-                Value::Object(vec![
+                let mut fields = vec![
                     (
                         "sources".to_owned(),
                         Value::Array(e.sources.iter().map(|x| s(x)).collect()),
@@ -642,15 +646,28 @@ impl Registry {
                     ("wiki_root".to_owned(), s(&e.wiki_root)),
                     ("collection".to_owned(), s(&e.collection)),
                     ("state".to_owned(), s(e.state.name())),
-                    (
-                        "pending_links".to_owned(),
-                        Value::Array(e.pending_links.iter().map(|l| s(l)).collect()),
-                    ),
+                    // Always empty: 1.3.1 requires the key, and links are
+                    // never pended any more (`engagement::migrate`).
+                    ("pending_links".to_owned(), Value::Array(Vec::new())),
                     ("refusals".to_owned(), Value::Number(e.refusals.to_string())),
                     ("held_oid".to_owned(), s(&e.held_oid)),
                     ("first_refusal_at".to_owned(), s(&e.first_refusal_at)),
                     ("pruning".to_owned(), b(e.pruning)),
                     (
+                        "progress".to_owned(),
+                        Value::Object(vec![
+                            ("cloned".to_owned(), b(e.progress.cloned)),
+                            ("indexed_add".to_owned(), b(e.progress.indexed_add)),
+                            ("indexed_update".to_owned(), b(e.progress.indexed_update)),
+                            ("indexed_embed".to_owned(), b(e.progress.indexed_embed)),
+                            ("cleanup_pending".to_owned(), b(e.progress.cleanup_pending)),
+                        ]),
+                    ),
+                ];
+                // 1.3.x records are carried only until the migration turns
+                // them into clone-map records; then the key is never written.
+                if !e.code_links.is_empty() {
+                    fields.push((
                         "code_links".to_owned(),
                         Value::Array(
                             e.code_links
@@ -669,18 +686,9 @@ impl Registry {
                                 })
                                 .collect(),
                         ),
-                    ),
-                    (
-                        "progress".to_owned(),
-                        Value::Object(vec![
-                            ("cloned".to_owned(), b(e.progress.cloned)),
-                            ("indexed_add".to_owned(), b(e.progress.indexed_add)),
-                            ("indexed_update".to_owned(), b(e.progress.indexed_update)),
-                            ("indexed_embed".to_owned(), b(e.progress.indexed_embed)),
-                            ("cleanup_pending".to_owned(), b(e.progress.cleanup_pending)),
-                        ]),
-                    ),
-                ])
+                    ));
+                }
+                Value::Object(fields)
             })
             .collect();
         let mut root = vec![("schema".to_owned(), s(SCHEMA))];
@@ -977,7 +985,6 @@ mod tests {
         )
         .unwrap();
         e.state = State::Live;
-        e.pending_links = vec!["https://example.com/acme/code".to_owned()];
         e.refusals = 2;
         e.progress = Progress {
             cloned: true,
@@ -1049,6 +1056,102 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    /// The 1.3.1 entry contract, frozen from
+    /// `git show cli-v1.3.1:cli/src/hub_sync/registry.rs`.
+    const V131_ENTRY_KEYS: [&str; 15] = [
+        "sources",
+        "forge_repo_id",
+        "remote_digest",
+        "tier",
+        "path",
+        "wiki_root",
+        "collection",
+        "state",
+        "pending_links",
+        "refusals",
+        "progress",
+        "held_oid",
+        "code_links",
+        "first_refusal_at",
+        "pruning",
+    ];
+    const V131_REQUIRED: [&str; 11] = [
+        "sources",
+        "forge_repo_id",
+        "remote_digest",
+        "tier",
+        "path",
+        "wiki_root",
+        "collection",
+        "state",
+        "pending_links",
+        "refusals",
+        "progress",
+    ];
+
+    fn assert_v131_entries(text: &str) {
+        let doc = json::parse(text).unwrap();
+        assert_eq!(doc.get("schema").and_then(Value::as_str), Some("1"));
+        for entry in doc.get("entries").and_then(Value::as_array).unwrap() {
+            let Value::Object(pairs) = entry else {
+                panic!("entry is not an object")
+            };
+            for (k, _) in pairs {
+                assert!(V131_ENTRY_KEYS.contains(&k.as_str()), "1.3.1 refuses {k}");
+            }
+            for k in V131_REQUIRED {
+                assert!(entry.get(k).is_some(), "1.3.1 needs {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_1_3_x_entry_is_read_whole_and_rewritten_in_the_1_3_1_contract() {
+        let s = Scratch::new("v13");
+        let clone = s.0.join("clone");
+        fs::create_dir_all(clone.join("wiki")).unwrap();
+        let mut entry = sample(&clone);
+        entry.pending_links = vec!["https://github.com/acme/app".to_owned()];
+        entry.code_links = vec![CodeLinkRecord {
+            url: "https://github.com/acme/old.git".to_owned(),
+            dir: "old".to_owned(),
+            refusals: 2,
+            revoked: true,
+            first_refusal_at: String::new(),
+        }];
+        let mut reg = registry_of(entry);
+        let path = s.0.join("hubs").join("registry.json");
+        let lock = SyncLock::acquire(&s.0.join("hubs"), now()).unwrap();
+        reg.save(&lock, &path, now()).unwrap();
+        // Pending links are never written; revoked records are carried until
+        // the migration takes them.
+        let text = fs::read_to_string(&path).unwrap();
+        assert_v131_entries(&text);
+        assert!(text.contains("\"pending_links\":[]"), "{text}");
+        let back = Registry::load(&path).unwrap();
+        assert!(back.entries[0].pending_links.is_empty());
+        assert_eq!(back.entries[0].code_links, reg.entries[0].code_links);
+        // A 1.3.x file with both keys is read whole.
+        let v13 = text.replace(
+            "\"pending_links\":[]",
+            "\"pending_links\":[\"https://github.com/acme/app\"]",
+        );
+        let read = Registry::parse(&v13).unwrap();
+        assert_eq!(
+            read.entries[0].pending_links,
+            ["https://github.com/acme/app"]
+        );
+        // Once migrated, no `code_links` key is written at all.
+        reg.entries[0].code_links.clear();
+        reg.save(&lock, &path, now()).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_v131_entries(&text);
+        assert!(!text.contains("code_links"), "{text}");
+        assert!(Registry::load(&path).unwrap().entries[0]
+            .code_links
+            .is_empty());
     }
 
     #[test]

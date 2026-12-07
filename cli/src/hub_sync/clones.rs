@@ -111,6 +111,10 @@ pub struct HubRepos {
     pub listed: Vec<Listed>,
     /// `<hub>/code/<dir>` names whose one-time `legacy_clone` note was shown.
     pub legacy_notes_shown: Vec<String>,
+    /// The 1.3.x migration finished for this hub (its `code/` was scanned
+    /// and its `code/.tmp-*` removed). A hub first seen by this runtime has
+    /// nothing to migrate and starts `true`. Absent in the file = false.
+    pub migrated: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,7 +228,7 @@ pub struct CloneMap {
 }
 
 const ROOT_KEYS: [&str; 5] = ["schema", "updated_at", "hubs", "records", "notes_shown"];
-const HUB_KEYS: [&str; 2] = ["listed", "legacy_notes_shown"];
+const HUB_KEYS: [&str; 3] = ["listed", "legacy_notes_shown", "migrated"];
 const LISTED_KEYS: [&str; 3] = ["key", "url", "shape"];
 const KEY_KEYS: [&str; 2] = ["host", "path"];
 const RECORD_KEYS: [&str; 9] = [
@@ -422,12 +426,18 @@ impl CloneMap {
                     }
                     let legacy_notes_shown =
                         strings(hub.get("legacy_notes_shown"), "legacy_notes_shown")?;
+                    let migrated = match hub.get("migrated") {
+                        None => false,
+                        Some(Value::Bool(b)) => *b,
+                        Some(_) => return Err(malformed("`migrated` must be a boolean")),
+                    };
                     if hubs
                         .insert(
                             collection.clone(),
                             HubRepos {
                                 listed,
                                 legacy_notes_shown,
+                                migrated,
                             },
                         )
                         .is_some()
@@ -494,6 +504,7 @@ impl CloneMap {
                             "legacy_notes_shown".to_owned(),
                             list(&hub.legacy_notes_shown),
                         ),
+                        ("migrated".to_owned(), Value::Bool(hub.migrated)),
                     ]),
                 )
             })
@@ -991,6 +1002,7 @@ mod tests {
                     },
                 ],
                 legacy_notes_shown: vec!["app".to_owned()],
+                migrated: true,
             },
         );
         map.records = vec![
@@ -1048,6 +1060,11 @@ mod tests {
         );
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"schema\":\"1\""), "{text}");
+        // `migrated` is optional on read (absent = not migrated), strict on type.
+        assert!(text.contains(",\"migrated\":true"), "{text}");
+        let absent = CloneMap::parse(&text.replace(",\"migrated\":true", "")).unwrap();
+        assert!(!absent.hubs["hub-0123abcd"].migrated);
+        assert!(CloneMap::parse(&text.replace("\"migrated\":true", "\"migrated\":1")).is_err());
         let leftovers = fs::read_dir(path.parent().unwrap())
             .unwrap()
             .filter_map(Result::ok)
@@ -1123,6 +1140,7 @@ mod tests {
                     shape: Shape::Path,
                 }],
                 legacy_notes_shown: vec![],
+                migrated: false,
             },
         );
         assert!(!map.render().contains("secret"));

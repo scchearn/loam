@@ -2674,9 +2674,11 @@ mod tests {
             // never touches a clone's working tree.
             "hub_sync/config.rs",
             // Hub sync: reads engagement markers from committed hub objects,
-            // the hook ledger (read-only) and code clones' git config files
-            // through `clones.rs`; writes nothing, runs nothing in and never
-            // writes into a client code repo.
+            // the hook ledger (read-only), code clones' git config files
+            // through `clones.rs` and, for the 1.3.x migration, the entries of
+            // `<hub>/code/`; saves only through the clone map and registry
+            // writers, deletes only through `revoke.rs`, runs nothing in and
+            // never writes into a client code repo.
             "hub_sync/engagement.rs",
             // Hub sync: clones into the clone root; the only writer of a
             // clone's working tree (a fast-forward merge), guarded by
@@ -2687,7 +2689,8 @@ mod tests {
             // Hub sync: the only code that deletes hub clones (`--prune`),
             // guarded by `path_is_under` and a canonical re-check; refuses
             // while any nested clone sits under the hub; never deletes client
-            // code.
+            // code (the migration's `remove_code_tmp` takes only loam-made
+            // `<hub>/code/.tmp-*` partial clones).
             "hub_sync/revoke.rs",
             "hooks.rs",
             "ipc/unix.rs",

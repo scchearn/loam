@@ -4863,3 +4863,367 @@ fn code_cli_unlisting_prints_the_released_note_once() {
     );
     assert!(app.join(".git").is_dir());
 }
+
+// ------------------------------------------------------------- migration
+
+const OLD_URL: &str = "https://github.com/clientorg/old";
+
+/// The 1.3.1 registry entry contract, frozen from
+/// `git show cli-v1.3.1:cli/src/hub_sync/registry.rs`: every key an entry may
+/// carry, and the ones its parser requires.
+const V131_ENTRY_KEYS: [&str; 15] = [
+    "sources",
+    "forge_repo_id",
+    "remote_digest",
+    "tier",
+    "path",
+    "wiki_root",
+    "collection",
+    "state",
+    "pending_links",
+    "refusals",
+    "progress",
+    "held_oid",
+    "code_links",
+    "first_refusal_at",
+    "pruning",
+];
+const V131_REQUIRED: [&str; 11] = [
+    "sources",
+    "forge_repo_id",
+    "remote_digest",
+    "tier",
+    "path",
+    "wiki_root",
+    "collection",
+    "state",
+    "pending_links",
+    "refusals",
+    "progress",
+];
+
+/// A 1.3.x install: an engagement hub listing `app` and `old`, with a
+/// single-branch no-tags loam clone at `code/app`, a revoked dirty clone at
+/// `code/old`, a half-written `code/.tmp-api` holding a read-only pack file,
+/// a registry with `pending_links` and `code_links`, and the user's own
+/// clone of `app` bound.
+struct Legacy {
+    w: World,
+    q: FakeQmd,
+    col: String,
+    hub: PathBuf,
+    app: PathBuf,
+    old: PathBuf,
+    tmp: PathBuf,
+    mine: PathBuf,
+}
+
+/// A git repo built outside the hub, then moved into `code/<name>`.
+fn legacy_clone(w: &World, code: &std::path::Path, name: &str, origin: &str) -> PathBuf {
+    let build = w.root.join("legacy-build").join(name);
+    fs::create_dir_all(&build).unwrap();
+    git_in(&build, &["init", "-q", "-b", "main"]);
+    git_in(&build, &["remote", "add", "origin", origin]);
+    fs::write(build.join("README.md"), format!("{name}\n")).unwrap();
+    git_in(&build, &["add", "README.md"]);
+    git_in(&build, &["commit", "-q", "-m", "init"]);
+    let dir = code.join(name);
+    fs::rename(&build, &dir).unwrap();
+    dir
+}
+
+fn legacy_world() -> Legacy {
+    let w = World::new();
+    cli_config(&w, &[ENG_SRC]);
+    let remotes = cli_forge(&w, &[(42, "hub-e")]);
+    remotes[0].commit(&[(".loam-hub.json", &marker_with(&[CLIENT_URL, OLD_URL]))]);
+    let q = FakeQmd::default();
+    let first = cli_with(&w, &q, &[]);
+    assert_eq!(first.code, 0, "{}{}", first.out, first.err);
+    let col = collection_of(&w, 42);
+    let hubs = w.root.join("config/hubs");
+    let reg_path = hubs.join("registry.json");
+    let hub = PathBuf::from(&Registry::load(&reg_path).unwrap().entries[0].path);
+    // 1.3.x ignored `code/` through the hub's info/exclude.
+    let exclude = hub.join(".git/info/exclude");
+    let mut text = fs::read_to_string(&exclude).unwrap_or_default();
+    text.push_str("/code/\n");
+    fs::write(&exclude, text).unwrap();
+    let code = hub.join("code");
+    fs::create_dir_all(&code).unwrap();
+    let app = legacy_clone(&w, &code, "app", &format!("{CLIENT_URL}.git"));
+    git_in(
+        &app,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/main:refs/remotes/origin/main",
+        ],
+    );
+    git_in(&app, &["config", "remote.origin.tagOpt", "--no-tags"]);
+    let old = legacy_clone(&w, &code, "old", &format!("{OLD_URL}.git"));
+    fs::write(old.join("wip.txt"), "unsaved work\n").unwrap();
+    let tmp = code.join(".tmp-api");
+    let pack_dir = tmp.join(".git/objects/pack");
+    fs::create_dir_all(&pack_dir).unwrap();
+    let pack = pack_dir.join("pack-1.pack");
+    fs::write(&pack, b"PACK").unwrap();
+    let mut perms = fs::metadata(&pack).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&pack, perms).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&pack_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    // The user's own clone, bound; a 1.3.x registry beside it.
+    let mine = user_clone(&w, "work/app", CLIENT_URL);
+    let map_path = hubs.join(clones::FILE_NAME);
+    let mut map = CloneMap {
+        records: vec![record(RecordState::Bound, CLIENT_URL, &mine, &col)],
+        ..CloneMap::default()
+    };
+    {
+        let lock = SyncLock::acquire(&hubs, now()).unwrap();
+        map.save(&lock, &map_path, now()).unwrap();
+    }
+    let text = fs::read_to_string(&reg_path).unwrap();
+    let v13 = text.replacen(
+        "\"pending_links\":[]",
+        &format!(
+            "\"pending_links\":[\"{CLIENT_URL}\"],\"code_links\":[{{\"url\":\"{OLD_URL}.git\",\
+             \"dir\":\"old\",\"refusals\":2,\"revoked\":true,\"first_refusal_at\":\"\"}}]"
+        ),
+        1,
+    );
+    assert_ne!(v13, text, "the registry did not carry `pending_links`");
+    fs::write(&reg_path, v13).unwrap();
+    // A session in the revoked clone must never make it a candidate.
+    seed_ledger(&w, &[&old]);
+    Legacy {
+        w,
+        q,
+        col,
+        hub,
+        app,
+        old,
+        tmp,
+        mine,
+    }
+}
+
+impl Drop for Legacy {
+    /// A pack dir left read-only (the delete did not run) would leak the
+    /// fixture root.
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let pack = self.tmp.join(".git/objects/pack");
+            let _ = fs::set_permissions(pack, fs::Permissions::from_mode(0o755));
+        }
+    }
+}
+
+fn one_time_notes(out: &str) -> Vec<&str> {
+    out.lines()
+        .filter(|l| {
+            [
+                "note: legacy_clone ",
+                "note: legacy_clone_limited ",
+                "note: runtime_repoint",
+                "note: code_repo_released ",
+            ]
+            .iter()
+            .any(|n| l.trim_start().starts_with(n))
+        })
+        .collect()
+}
+
+/// The end state every completed migration reaches.
+fn assert_migrated(l: &Legacy) {
+    let hubs = l.w.root.join("config/hubs");
+    let reg_path = hubs.join("registry.json");
+    let text = fs::read_to_string(&reg_path).unwrap();
+    let doc = loam::json::parse(&text).unwrap();
+    assert_eq!(doc.get("schema").and_then(|v| v.as_str()), Some("1"));
+    for entry in doc.get("entries").and_then(|v| v.as_array()).unwrap() {
+        let loam::json::Value::Object(pairs) = entry else {
+            panic!("entry is not an object")
+        };
+        for (k, _) in pairs {
+            assert!(V131_ENTRY_KEYS.contains(&k.as_str()), "1.3.1 refuses {k}");
+        }
+        for k in V131_REQUIRED {
+            assert!(entry.get(k).is_some(), "1.3.1 needs {k}");
+        }
+        assert_eq!(
+            entry.get("pending_links").and_then(|v| v.as_array()),
+            Some(&[][..])
+        );
+        assert!(entry.get("code_links").is_none(), "{text}");
+    }
+    let reg = Registry::load(&reg_path).unwrap();
+    let map = CloneMap::load(&hubs.join(clones::FILE_NAME)).unwrap();
+    assert!(!engagement::migration_pending(&reg, &map));
+    let hub = &map.hubs[&l.col];
+    assert!(hub.migrated);
+    assert_eq!(hub.legacy_notes_shown, ["app"]);
+    assert!(map.notes_shown.iter().any(|n| n == "runtime_repoint"));
+    let old_path = clones::canonical_path(&l.old);
+    let app_path = clones::canonical_path(&l.app);
+    let of_old: Vec<&Record> = map.records.iter().filter(|r| r.path == old_path).collect();
+    assert_eq!(of_old.len(), 1, "{:?}", map.records);
+    assert_eq!(of_old[0].state, RecordState::Released);
+    assert_eq!(of_old[0].bound_by, BoundBy::Migration);
+    assert_eq!(of_old[0].key, repo_key::canonicalize(OLD_URL).unwrap());
+    assert!(map.records.iter().all(|r| r.path != app_path));
+    let mine: Vec<&Record> = map
+        .records
+        .iter()
+        .filter(|r| r.state == RecordState::Bound)
+        .collect();
+    assert_eq!(mine.len(), 1);
+    assert_eq!(mine[0].path, clones::canonical_path(&l.mine));
+    assert!(!l.tmp.exists());
+    assert!(l.app.join(".git").is_dir() && l.old.join("wip.txt").is_file());
+}
+
+#[test]
+fn migration_upgrade_from_1_3_x_reports_once_and_deletes_only_tmp() {
+    let l = legacy_world();
+    let hubs = l.w.root.join("config/hubs");
+    {
+        let reg = Registry::load(&hubs.join("registry.json")).unwrap();
+        let map = CloneMap::load(&hubs.join(clones::FILE_NAME)).unwrap();
+        assert!(engagement::migration_pending(&reg, &map));
+    }
+    let (app_before, old_before) = (snapshot(&l.app), snapshot(&l.old));
+    let r = cli_with(&l.w, &l.q, &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    let notes = one_time_notes(&r.out);
+    let count = |p: &str| {
+        notes
+            .iter()
+            .filter(|l| l.trim_start().starts_with(p))
+            .count()
+    };
+    assert_eq!(count("note: legacy_clone "), 1, "{}", r.out);
+    assert_eq!(count("note: legacy_clone_limited "), 1, "{}", r.out);
+    assert_eq!(count("note: runtime_repoint"), 1, "{}", r.out);
+    assert_eq!(count("note: code_repo_released "), 1, "{}", r.out);
+    assert!(
+        r.out.contains("git remote set-branches origin '*'"),
+        "{}",
+        r.out
+    );
+    for leak in ["clientorg", "code/app", "code/old", ".tmp-api"] {
+        assert!(!r.out.contains(leak), "{leak} leaked: {}", r.out);
+    }
+    assert!(!last_run(&l.w).contains("clientorg"));
+    assert_eq!(snapshot(&l.app), app_before);
+    assert_eq!(snapshot(&l.old), old_before);
+    assert_migrated(&l);
+    assert!(l.hub.join("code").is_dir());
+    // `code/old` stays released and is never proposed, even with a session
+    // there and its repo still listed.
+    let again = cli_with(&l.w, &l.q, &[]);
+    assert_eq!(again.code, 0, "{}{}", again.out, again.err);
+    assert!(one_time_notes(&again.out).is_empty(), "{}", again.out);
+    assert!(!again.out.contains("candidate"), "{}", again.out);
+    assert_migrated(&l);
+    let loud = cli_with(&l.w, &l.q, &["--verbose"]);
+    assert!(one_time_notes(&loud.out).is_empty(), "{}", loud.out);
+    // A 1.3.1 binary run afterwards re-pends the links; the next run of this
+    // runtime re-migrates silently.
+    let reg_path = hubs.join("registry.json");
+    let text = fs::read_to_string(&reg_path).unwrap();
+    let repended = text.replacen(
+        "\"pending_links\":[]",
+        &format!("\"pending_links\":[\"{CLIENT_URL}\"]"),
+        1,
+    );
+    assert_ne!(repended, text);
+    fs::write(&reg_path, repended).unwrap();
+    let after = cli_with(&l.w, &l.q, &[]);
+    assert_eq!(after.code, 0, "{}{}", after.out, after.err);
+    assert!(one_time_notes(&after.out).is_empty(), "{}", after.out);
+    assert_migrated(&l);
+}
+
+#[test]
+fn migration_a_run_killed_between_the_map_and_the_registry_completes_on_rerun() {
+    let l = legacy_world();
+    let hubs = l.w.root.join("config/hubs");
+    let reg_path = hubs.join("registry.json");
+    let map_path = hubs.join(clones::FILE_NAME);
+    // Step 1 landed (the clone map, notes marked shown); the `.tmp-*` delete
+    // and the registry rewrite did not.
+    let reg = Registry::load(&reg_path).unwrap();
+    let mut map = CloneMap::load(&map_path).unwrap();
+    let step1 = engagement::migrate_map(&l.w.root.join("clones"), &reg, &mut map);
+    assert_eq!(step1.legacy.len(), 1);
+    {
+        let lock = SyncLock::acquire(&hubs, now()).unwrap();
+        map.save(&lock, &map_path, now()).unwrap();
+    }
+    assert!(l.tmp.exists());
+    assert!(engagement::migration_pending(&reg, &map));
+    let r = cli_with(&l.w, &l.q, &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    let notes = one_time_notes(&r.out);
+    assert!(
+        notes.iter().all(|n| n.contains("code_repo_released")),
+        "{}",
+        r.out
+    );
+    assert_migrated(&l);
+}
+
+#[test]
+fn migration_waits_for_a_readable_clone_map_and_keeps_revoked_records() {
+    let l = legacy_world();
+    let hubs = l.w.root.join("config/hubs");
+    fs::write(hubs.join(clones::FILE_NAME), "{\"schema\":\"9\"}").unwrap();
+    let r = cli_with(&l.w, &l.q, &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(r.out.contains("code_clones_unreadable"), "{}", r.out);
+    assert!(one_time_notes(&r.out).is_empty(), "{}", r.out);
+    assert!(l.tmp.exists());
+    let text = fs::read_to_string(hubs.join("registry.json")).unwrap();
+    assert!(text.contains("\"code_links\":[{"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_never_deletes_through_a_symlink() {
+    let l = legacy_world();
+    let outside = l.w.root.join("outside");
+    let victim = outside.join(".tmp-victim");
+    fs::create_dir_all(&victim).unwrap();
+    fs::write(victim.join("keep"), "keep\n").unwrap();
+    std::os::unix::fs::symlink(&victim, l.hub.join("code/.tmp-link")).unwrap();
+    let r = cli_with(&l.w, &l.q, &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(victim.join("keep").is_file());
+    assert!(!l.tmp.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_never_enters_a_symlinked_code_dir() {
+    use std::os::unix::fs::PermissionsExt;
+    let l = legacy_world();
+    let code = l.hub.join("code");
+    let real = l.w.root.join("elsewhere");
+    fs::rename(&code, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &code).unwrap();
+    let r = cli_with(&l.w, &l.q, &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(real.join(".tmp-api").is_dir());
+    assert!(!r.out.contains("note: legacy_clone "), "{}", r.out);
+    let _ = fs::set_permissions(
+        real.join(".tmp-api/.git/objects/pack"),
+        fs::Permissions::from_mode(0o755),
+    );
+}
