@@ -794,6 +794,8 @@ test('the skill ships a ps1 twin per script, a reading pointer and no private pa
   assert.match(text, /`<native-runtime-command> hub scan-paths <file>` must be accepted/u);
   assert.match(text, /Never promote a local path/u);
   assert.match(await readFile(join(SKILL, 'references', 'forge-prs.md'), 'utf8'), /HUB009[^\n]*`hub scan-paths`/u);
+  // A pre-1.4.0 runtime is refused inside prepare-page, so promote exits 3, not the scan's 2.
+  assert.match(await readFile(join(SKILL, 'references', 'forge-prs.md'), 'utf8'), /^\| 3 \|[^\n]*`hub scan-paths`/mu);
   for (const name of ['scan-promotion.ps1', 'reapply.ps1', 'promote.ps1']) {
     const ps = await readFile(join(SKILL, 'scripts', name), 'utf8');
     assert.match(ps, /Runtime = \$Runtime|\$Runtime hub scan-paths/u, `${name} passes the runtime to the scan`);

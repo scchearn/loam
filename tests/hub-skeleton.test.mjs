@@ -49,6 +49,7 @@ test('skeleton text is generic and carries no local paths', () => {
 test('setup guide and skeleton describe user-kept client clones, not sync-made ones', () => {
   const agents = readFileSync(join(skeleton, 'AGENTS.md'), 'utf8');
   assert.match(agents, /hub code add <path>/);
+  assert.doesNotMatch(agents, /`loam hub/, 'the runtime is never on PATH: name it as <native-runtime-command>');
   assert.match(agents, /never into the client repo/);
   assert.match(agents, /HUB009/);
   assert.match(setup, /^### Client code repos$/m);

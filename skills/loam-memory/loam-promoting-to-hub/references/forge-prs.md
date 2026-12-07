@@ -21,7 +21,7 @@ On Windows run the twin as `powershell.exe -NoProfile -NonInteractive -Execution
 |---|---|---|
 | 0 | Done | Report the PR |
 | 2 | Usage, missing tool, push or fetch failure, or a runtime that refuses `hub scan-paths` during the scan | Fix the cause (for the runtime, `npx @scchearn/loam setup`); nothing was pushed unless a `BRANCH` line printed |
-| 3 | Target refused, or runtime refused `seal tier` or `lint --only hub` | Refusals are final; for the runtime, `npx @scchearn/loam setup` |
+| 3 | Target refused, or runtime refused `seal tier`, `lint --only hub` or `hub scan-paths` while preparing the page | Refusals are final; for the runtime, `npx @scchearn/loam setup` |
 | 4 | Page refused (local-only span, unopaque origin, missing attestation, change outside page/index/log) | Fix the page |
 | 5 | Scan finding (secret, restricted name or figure, or a HUB009 home-directory path in the PR title, body, branch name or commit messages via `hub scan-paths`) or lint findings on the prepared tree (HUB009 included) | Fix the page or text (write `<path>`); never bypass |
 | 6 | `reapply` hit a conflict it will not resolve | Amend by hand |

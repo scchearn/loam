@@ -96,6 +96,8 @@ test('the router and hubs.md carry the engagement-repo rules', async () => {
   for (const field of ['engagement_hub', 'engagement_candidate', 'engagement_ambiguous']) assert.match(router, new RegExp(`\`${field}\``, 'u'));
   assert.match(router, /ask the user before running `<native-runtime-command> hub code add <toplevel>`/u);
   assert.match(router, /`references\/hubs\.md` `## Engagement repos`/u);
+  const hubsPara = router.slice(router.indexOf('## Hubs'), router.indexOf('**Client code clones.**'));
+  assert.match(hubsPara, /references\/protected-paths\.txt/u, 'the protected-paths pointer stays in the general hub paragraph');
   const hubs = await readFile(join(skillsRoot, 'loam-using', 'references', 'hubs.md'), 'utf8');
   const section = hubs.slice(hubs.indexOf('## Engagement repos'), hubs.indexOf('## Harness-loaded files'));
   assert.ok(section.length > 100, 'hubs.md has an Engagement repos section');
