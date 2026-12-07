@@ -339,3 +339,206 @@ fn diff_without_a_wiki_root_refuses_inside_a_hub() {
     assert!(String::from_utf8_lossy(&diff.stderr).contains("Pass the wiki root explicitly"));
     assert_eq!(before, snapshot(&client), "client clone changed");
 }
+
+// ---------------------------------------------------------------------------
+// Clones bound with `hub code add`, anywhere on disk
+// ---------------------------------------------------------------------------
+
+/// The spelling the clone map stores: symlinks resolved, Windows verbatim prefix dropped.
+fn map_path(path: &Path) -> String {
+    let canonical = fs::canonicalize(path)
+        .expect("canonical")
+        .to_string_lossy()
+        .into_owned();
+    match canonical.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC") => rest.to_owned(),
+        _ => canonical,
+    }
+}
+
+fn json_str(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Writes `<config>/hubs/code-clones.json`: `listed` is the hub's repo list in marker order
+/// (url, key host, key path), `bound` the clones bound to it (path, key host, key path).
+fn write_clone_map(hub: &Path, listed: &[(&str, &str, &str)], bound: &[(&Path, &str, &str)]) {
+    let listed: Vec<String> = listed
+        .iter()
+        .map(|(url, host, path)| {
+            let shape = if url.contains("/_git/") {
+                "ado"
+            } else {
+                "path"
+            };
+            format!(
+                "{{\"key\":{{\"host\":{},\"path\":{}}},\"url\":{},\"shape\":\"{shape}\"}}",
+                json_str(host),
+                json_str(path),
+                json_str(url)
+            )
+        })
+        .collect();
+    let records: Vec<String> = bound
+        .iter()
+        .map(|(clone, host, path)| {
+            format!(
+                "{{\"state\":\"bound\",\"key\":{{\"host\":{},\"path\":{}}},\"path\":{},\"collection\":\"hub-0123abcd\",\"remote_name\":\"origin\",\"match\":\"exact\",\"bound_by\":\"add\",\"bound_at\":\"2026-12-07T10:00:00+00:00\",\"released_note_shown\":false}}",
+                json_str(host),
+                json_str(path),
+                json_str(&map_path(clone))
+            )
+        })
+        .collect();
+    let dir = env_dir(hub).join("config/hubs");
+    fs::create_dir_all(&dir).expect("hubs dir");
+    fs::write(
+        dir.join("code-clones.json"),
+        format!(
+            "{{\"schema\":\"1\",\"updated_at\":\"2026-12-07T10:00:00+00:00\",\"hubs\":{{\"hub-0123abcd\":{{\"listed\":[{}],\"legacy_notes_shown\":[],\"migrated\":true}}}},\"records\":[{}],\"notes_shown\":[]}}\n",
+            listed.join(","),
+            records.join(",")
+        ),
+    )
+    .expect("clone map");
+}
+
+/// A user's own clone outside any hub, under `<work>/<name>`.
+fn own_clone(work: &Path, name: &str, body: &str) -> PathBuf {
+    let root = work.join(name);
+    fs::create_dir_all(root.join("src")).expect("clone dir");
+    fs::write(root.join("src/main.rs"), body).expect("file");
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-q", "-m", "init"]);
+    root
+}
+
+/// `hub()` plus a git repo, a work dir for the user's clones under the same Temp (so the
+/// hermetic env resolves) but outside the hub's tracked tree.
+fn hub_with_work() -> (Temp, PathBuf) {
+    let hub = hub();
+    git(&hub.0, &["init", "-q"]);
+    let work = hub.0.join(".testenv/work");
+    fs::create_dir_all(&work).expect("work");
+    (hub, work)
+}
+
+#[test]
+fn a_bound_clone_outside_the_hub_takes_its_name_from_the_link_and_refuses_auto_resolution() {
+    let (hub, work) = hub_with_work();
+    // Folder named differently from the repo; link spelled in mixed case; 1.3.x page dir.
+    let clone = own_clone(&work, "App-Main", "fn main() {}\n");
+    page(
+        &hub.0,
+        Some("app"),
+        "src-main-rs",
+        "src/main.rs",
+        "sha256:aaaa1111",
+    );
+    write_clone_map(
+        &hub.0,
+        &[("https://github.com/acme/App", "github.com", "acme/app")],
+        &[(&clone, "github.com", "acme/app")],
+    );
+    // A root index.md would otherwise let the wiki auto-resolve inside the clone.
+    fs::write(clone.join("index.md"), "# index\n").expect("index");
+    let before = snapshot(&clone);
+    let (clone_s, wiki) = (clone.to_str().unwrap(), hub.0.join("wiki"));
+    let wiki_s = wiki.to_str().unwrap();
+
+    let refused = loam(&hub.0, &["codegraph", "diff", clone_s]);
+    assert_eq!(refused.status.code(), Some(2), "{}", text(&refused));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("Pass the wiki root explicitly"));
+
+    let index = loam(
+        &hub.0,
+        &["codegraph", "index", wiki_s, "--codebase-root", clone_s],
+    );
+    assert!(index.status.success(), "{}", text(&index));
+    assert!(
+        String::from_utf8_lossy(&index.stdout).contains("aaaa1111"),
+        "the 1.3.x `code/app/` pages are read: {}",
+        text(&index)
+    );
+
+    let diff = loam(&hub.0, &["codegraph", "diff", clone_s, wiki_s]);
+    assert!(diff.status.success(), "{}", text(&diff));
+    assert!(
+        hub.0
+            .join(".git/loam/code-bodies/app/aa/sha256-aaaa1111.md")
+            .is_file(),
+        "the body store is named from the link, not the folder"
+    );
+    assert!(!hub.0.join(".git/loam/code-bodies/App-Main").exists());
+    assert_eq!(before, snapshot(&clone), "client clone changed");
+}
+
+#[test]
+fn same_leaf_repos_in_one_hub_keep_first_name_and_suffix_the_later_one() {
+    let (hub, work) = hub_with_work();
+    let first = own_clone(&work, "a", "fn a() {}\n");
+    let second = own_clone(&work, "b", "fn b() {}\n");
+    let suffix = &loam::sha256::hex(b"dev.azure.com/org/projb/_git/app")[..8];
+    let second_name = format!("app--{suffix}");
+    page(
+        &hub.0,
+        Some("app"),
+        "src-main-rs",
+        "src/main.rs",
+        "sha256:aaaa1111",
+    );
+    page(
+        &hub.0,
+        Some(&second_name),
+        "src-main-rs",
+        "src/main.rs",
+        "sha256:bbbb2222",
+    );
+    write_clone_map(
+        &hub.0,
+        &[
+            (
+                "https://dev.azure.com/org/projA/_git/app",
+                "dev.azure.com",
+                "org/proja/_git/app",
+            ),
+            (
+                "https://dev.azure.com/org/projB/_git/app",
+                "dev.azure.com",
+                "org/projb/_git/app",
+            ),
+        ],
+        &[
+            (&second, "dev.azure.com", "org/projb/_git/app"),
+            (&first, "dev.azure.com", "org/proja/_git/app"),
+        ],
+    );
+    let wiki = hub.0.join("wiki");
+    let wiki_s = wiki.to_str().unwrap();
+    for (clone, name, id, other) in [
+        (&first, "app".to_owned(), "aaaa1111", "bbbb2222"),
+        (&second, second_name.clone(), "bbbb2222", "aaaa1111"),
+    ] {
+        let before = snapshot(clone);
+        let clone_s = clone.to_str().unwrap();
+        let index = loam(
+            &hub.0,
+            &["codegraph", "index", wiki_s, "--codebase-root", clone_s],
+        );
+        assert!(index.status.success(), "{}", text(&index));
+        let out = String::from_utf8_lossy(&index.stdout).into_owned();
+        assert!(out.contains(id) && !out.contains(other), "{name}: {out}");
+        let diff = loam(&hub.0, &["codegraph", "diff", clone_s, wiki_s]);
+        assert!(diff.status.success(), "{}", text(&diff));
+        assert!(
+            hub.0
+                .join(".git/loam/code-bodies")
+                .join(&name)
+                .join(format!("{}/sha256-{id}.md", &id[..2]))
+                .is_file(),
+            "{name} body missing from its own store"
+        );
+        assert_eq!(before, snapshot(clone), "client clone changed");
+    }
+}

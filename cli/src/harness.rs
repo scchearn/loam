@@ -996,8 +996,16 @@ fn workspace_state_section(workspace: &Path) -> String {
         if let Some(line) = hub_tier_line(state.get("hub_tier").and_then(Value::as_str)) {
             lines.push(line);
         }
+        if let Some(repos) = state.get("code_repos").and_then(Value::as_array) {
+            lines.extend(code_repo_lines(repos));
+        }
+    } else if let Some(hub) = state.get("engagement_hub") {
+        lines.extend(engagement_hub_lines(hub));
     } else {
         lines.push("Wiki: none".to_owned());
+        if let Some(line) = engagement_candidate_line(&state) {
+            lines.push(line);
+        }
     }
 
     // Detection-only optional integration: hcom is workspace-independent, so it
@@ -1064,6 +1072,144 @@ fn hub_tier_line(tier: Option<&str>) -> Option<String> {
         _ => return None,
     };
     Some(format!("Hub tier: {} — {rule}", tier?))
+}
+
+/// At most this many `Code repo:` lines; the rest are counted.
+const CODE_REPO_LINES: usize = 10;
+
+/// `path` with the home directory spelled `~`; unchanged outside it. Reads
+/// the environment only.
+fn home_relative(path: &str) -> String {
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|home| !home.is_empty()));
+    let Some(home) = home else {
+        return path.to_owned();
+    };
+    match Path::new(path).strip_prefix(Path::new(&home)) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Ok(rest) => Path::new("~").join(rest).display().to_string(),
+        Err(_) => path.to_owned(),
+    }
+}
+
+fn field<'a>(value: &'a Value, key: &str) -> &'a str {
+    value.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+/// A state path, `~`-relative and cleaned for injection.
+fn shown_path(path: &str) -> String {
+    clean_text(&home_relative(path), CONTEXT_LIMIT)
+}
+
+/// The hub side: one `Code repo:` line per listed repo, capped.
+fn code_repo_lines(repos: &[Value]) -> Vec<String> {
+    let mut lines: Vec<String> = repos
+        .iter()
+        .take(CODE_REPO_LINES)
+        .map(|repo| {
+            let url = clean_text(field(repo, "url"), CONTEXT_LIMIT);
+            let paths = repo
+                .get("paths")
+                .and_then(Value::as_array)
+                .unwrap_or_default();
+            let target = match (field(repo, "status"), paths.first()) {
+                ("candidate", Some(first)) => {
+                    let path = shown_path(field(first, "path"));
+                    format!(
+                        "found at {path}, unconfirmed (ask the user, then: <native-runtime-command> hub code add {path})"
+                    )
+                }
+                ("bound" | "missing", Some(first)) => {
+                    let mut text = shown_path(field(first, "path"));
+                    if !matches!(first.get("exists"), Some(Value::Bool(true))) {
+                        text.push_str(" (missing; run hub sync)");
+                    }
+                    if matches!(first.get("legacy"), Some(Value::Bool(true))) {
+                        text.push_str(" (loam-made 1.3.x clone; may be stale)");
+                    }
+                    let more = paths
+                        .iter()
+                        .skip(1)
+                        .filter(|p| field(p, "state") == "bound")
+                        .count();
+                    if more > 0 {
+                        text.push_str(&format!(" (+{more} more)"));
+                    }
+                    text
+                }
+                _ => format!(
+                    "not cloned here (git clone {url} anywhere; confirm it from a session there)"
+                ),
+            };
+            format!("Code repo: {url} → {target}")
+        })
+        .collect();
+    if repos.len() > CODE_REPO_LINES {
+        lines.push(format!(
+            "+{} more: <native-runtime-command> hub code list",
+            repos.len() - CODE_REPO_LINES
+        ));
+    }
+    lines
+}
+
+/// The repo side of a bound clone: the hub that holds its memory, then that
+/// hub's tier rule.
+fn engagement_hub_lines(hub: &Value) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Engagement hub: {} · {} · memory goes to the hub, never into this repo",
+        shown_path(field(hub, "path")),
+        clean_text(field(hub, "collection"), CONTEXT_LIMIT)
+    )];
+    lines.extend(hub_tier_line(hub.get("tier").and_then(Value::as_str)));
+    lines
+}
+
+/// The repo side of an unbound clone that matches listed repos: a proposal,
+/// never a binding.
+fn engagement_candidate_line(state: &Value) -> Option<String> {
+    let strings = |value: &Value, key: &str| -> Vec<String> {
+        value
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|item| clean_text(item, CONTEXT_LIMIT))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    if let Some(candidate) = state.get("engagement_candidate") {
+        return Some(format!(
+            "Possible engagement repo {} listed by {}; ask the user, then confirm with <native-runtime-command> hub code add {}",
+            clean_text(field(candidate, "url"), CONTEXT_LIMIT),
+            strings(candidate, "collections").join(", "),
+            shown_path(field(candidate, "toplevel"))
+        ));
+    }
+    let ambiguous = state.get("engagement_ambiguous")?;
+    let (urls, collections) = (
+        strings(ambiguous, "urls"),
+        strings(ambiguous, "collections"),
+    );
+    let mut confirm = format!(
+        "<native-runtime-command> hub code add {}",
+        shown_path(field(ambiguous, "toplevel"))
+    );
+    if urls.len() > 1 {
+        confirm.push_str(" --link <url>");
+    }
+    if collections.len() > 1 {
+        confirm.push_str(" --hub <collection>");
+    }
+    Some(format!(
+        "Possible engagement repo {} listed by {}; ambiguous, nothing is bound: ask the user which one, then confirm with {confirm}",
+        urls.join(", "),
+        collections.join(", ")
+    ))
 }
 
 /// `Seals: 14 citable · 2 drifted`, non-zero buckets in a fixed order. None
@@ -1633,6 +1779,72 @@ mod tests {
         );
         assert_eq!(super::hub_tier_line(Some("other")), None);
         assert_eq!(super::hub_tier_line(None), None);
+    }
+
+    #[test]
+    fn engagement_lines_pin_the_spec_text() {
+        let parse = |text: &str| crate::json::parse(text).unwrap();
+        // Paths outside any home directory render unchanged.
+        let hub = parse(
+            r#"{"path":"/srv/hubs/acme","wiki_root":"/srv/hubs/acme/wiki","collection":"hub-0123abcd","tier":"engagement"}"#,
+        );
+        assert_eq!(
+            super::engagement_hub_lines(&hub),
+            vec![
+                "Engagement hub: /srv/hubs/acme · hub-0123abcd · memory goes to the hub, never into this repo".to_owned(),
+                super::hub_tier_line(Some("engagement")).unwrap(),
+            ]
+        );
+        let candidate = parse(
+            r#"{"engagement_candidate":{"url":"https://github.com/acme/app","collections":["hub-0123abcd"],"toplevel":"/srv/work/app"}}"#,
+        );
+        assert_eq!(
+            super::engagement_candidate_line(&candidate).unwrap(),
+            "Possible engagement repo https://github.com/acme/app listed by hub-0123abcd; ask the user, then confirm with <native-runtime-command> hub code add /srv/work/app"
+        );
+        let ambiguous = parse(
+            r#"{"engagement_ambiguous":{"urls":["https://github.com/acme/app"],"collections":["hub-a","hub-b"],"toplevel":"/srv/work/app"}}"#,
+        );
+        assert_eq!(
+            super::engagement_candidate_line(&ambiguous).unwrap(),
+            "Possible engagement repo https://github.com/acme/app listed by hub-a, hub-b; ambiguous, nothing is bound: ask the user which one, then confirm with <native-runtime-command> hub code add /srv/work/app --hub <collection>"
+        );
+        assert_eq!(super::engagement_candidate_line(&parse("{}")), None);
+
+        let repos = parse(
+            r#"[
+              {"url":"https://github.com/acme/app","status":"bound","paths":[
+                {"path":"/srv/work/app","state":"bound","exists":true,"legacy":false},
+                {"path":"/srv/hubs/acme/code/app","state":"bound","exists":true,"legacy":true}]},
+              {"url":"https://github.com/acme/gone","status":"missing","paths":[
+                {"path":"/srv/work/gone","state":"bound","exists":false,"legacy":false}]},
+              {"url":"https://github.com/acme/old","status":"bound","paths":[
+                {"path":"/srv/hubs/acme/code/old","state":"bound","exists":true,"legacy":true}]},
+              {"url":"https://github.com/acme/cand","status":"candidate","paths":[
+                {"path":"/srv/work/cand","state":"candidate","exists":true,"legacy":false}]},
+              {"url":"https://github.com/acme/r5","status":"not_cloned","paths":[]},
+              {"url":"https://github.com/acme/r6","status":"not_cloned","paths":[]},
+              {"url":"https://github.com/acme/r7","status":"not_cloned","paths":[]},
+              {"url":"https://github.com/acme/r8","status":"not_cloned","paths":[]},
+              {"url":"https://github.com/acme/r9","status":"not_cloned","paths":[]},
+              {"url":"https://github.com/acme/r10","status":"not_cloned","paths":[]},
+              {"url":"https://github.com/acme/r11","status":"not_cloned","paths":[]},
+              {"url":"https://github.com/acme/r12","status":"not_cloned","paths":[]}
+            ]"#,
+        );
+        let lines = super::code_repo_lines(repos.as_array().unwrap());
+        assert_eq!(lines.len(), 11, "{lines:#?}");
+        assert_eq!(
+            lines[..5],
+            [
+                "Code repo: https://github.com/acme/app → /srv/work/app (+1 more)",
+                "Code repo: https://github.com/acme/gone → /srv/work/gone (missing; run hub sync)",
+                "Code repo: https://github.com/acme/old → /srv/hubs/acme/code/old (loam-made 1.3.x clone; may be stale)",
+                "Code repo: https://github.com/acme/cand → found at /srv/work/cand, unconfirmed (ask the user, then: <native-runtime-command> hub code add /srv/work/cand)",
+                "Code repo: https://github.com/acme/r5 → not cloned here (git clone https://github.com/acme/r5 anywhere; confirm it from a session there)",
+            ]
+        );
+        assert_eq!(lines[10], "+2 more: <native-runtime-command> hub code list");
     }
 
     use super::*;

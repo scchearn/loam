@@ -20,7 +20,7 @@ use super::clones::{self, BoundBy, CloneMap, MatchKind, Record, RecordState};
 use super::engagement;
 use super::links;
 use super::registry::{self, LockError, Registry, SyncLock};
-use super::repo_key::{self, RepoKey};
+use super::repo_key::RepoKey;
 use crate::json::Value;
 
 pub const EXIT_OK: i32 = 0;
@@ -225,24 +225,7 @@ fn remote_matches(
     listed: &[RepoKey],
 ) -> Result<Vec<(RepoKey, MatchKind, String)>, Refusal> {
     let remotes = clones::remotes(toplevel).map_err(|e| refuse(EXIT_USAGE, e.code()))?;
-    let (mut exact, mut path_only): (Vec<(RepoKey, MatchKind, String)>, Vec<_>) =
-        (Vec::new(), Vec::new());
-    for remote in &remotes {
-        for url in &remote.urls {
-            let Ok(key) = repo_key::canonicalize(url) else {
-                continue;
-            };
-            let (slot, i, kind) = match repo_key::matches(listed, &key) {
-                repo_key::Match::Exact(i) => (&mut exact, i, MatchKind::Exact),
-                repo_key::Match::PathOnly(i) => (&mut path_only, i, MatchKind::PathOnly),
-                repo_key::Match::None => continue,
-            };
-            if !slot.iter().any(|(k, _, _)| k == &listed[i]) {
-                slot.push((listed[i].clone(), kind, remote.name.clone()));
-            }
-        }
-    }
-    Ok(if exact.is_empty() { path_only } else { exact })
+    Ok(clones::match_remotes(&remotes, listed))
 }
 
 fn add(path: &str, link: Option<&str>, hub: Option<&str>) -> Result<String, Refusal> {

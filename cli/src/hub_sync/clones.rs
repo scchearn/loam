@@ -950,6 +950,108 @@ fn code_dir_rule(candidate: &Path, hub: &Path) -> Result<(), PathRefusal> {
 }
 
 // ---------------------------------------------------------------------------
+// Read-side lookups (state, codegraph)
+// ---------------------------------------------------------------------------
+
+impl CloneMap {
+    /// The `bound` record whose path is the longest ancestor-or-equal of
+    /// `path` (already in canonical spelling). Pure: no filesystem access.
+    pub fn binding_for(&self, path: &Path) -> Option<&Record> {
+        self.records
+            .iter()
+            .filter(|r| r.state == RecordState::Bound && is_within(path, Path::new(&r.path)))
+            .max_by_key(|r| Path::new(&r.path).components().count())
+    }
+
+    /// The display URL `collection` lists for `key`, else one built from the
+    /// key.
+    pub fn listed_url(&self, collection: &str, key: &RepoKey) -> String {
+        self.hubs
+            .get(collection)
+            .and_then(|h| h.listed.iter().find(|l| &l.key == key))
+            .map(|l| l.url.clone())
+            .unwrap_or_else(|| format!("https://{}/{}", key.host, key.path))
+    }
+
+    /// The code page and body-store directory name for `key` in
+    /// `collection`: the key's last segment through [`repo_dir_name`]. When
+    /// an earlier repo in the hub's list maps to the same name, the later
+    /// one gets `--<first 8 hex of sha256(key)>`.
+    pub fn page_name(&self, collection: &str, key: &RepoKey) -> String {
+        let base = repo_dir_name(key);
+        let listed = self
+            .hubs
+            .get(collection)
+            .map(|h| h.listed.as_slice())
+            .unwrap_or_default();
+        let earlier = match listed.iter().position(|l| &l.key == key) {
+            Some(i) => &listed[..i],
+            // Not on the list (should not happen for a binding): any other
+            // listed repo with the same name wins the plain name.
+            None => listed,
+        };
+        if earlier
+            .iter()
+            .any(|l| &l.key != key && repo_dir_name(&l.key) == base)
+        {
+            let digest = crate::sha256::hex(key.to_string().as_bytes());
+            format!("{base}--{}", &digest[..8])
+        } else {
+            base
+        }
+    }
+}
+
+/// The listed keys a clone's remotes match: every exact match, or (when none
+/// is exact) every path-only match, each with the first remote naming it.
+/// Pure: the caller reads the remotes.
+pub fn match_remotes(remotes: &[Remote], listed: &[RepoKey]) -> Vec<(RepoKey, MatchKind, String)> {
+    let (mut exact, mut path_only): (Vec<(RepoKey, MatchKind, String)>, Vec<_>) =
+        (Vec::new(), Vec::new());
+    for remote in remotes {
+        for url in &remote.urls {
+            let Ok(key) = repo_key::canonicalize(url) else {
+                continue;
+            };
+            let (slot, i, kind) = match repo_key::matches(listed, &key) {
+                repo_key::Match::Exact(i) => (&mut exact, i, MatchKind::Exact),
+                repo_key::Match::PathOnly(i) => (&mut path_only, i, MatchKind::PathOnly),
+                repo_key::Match::None => continue,
+            };
+            if !slot.iter().any(|(k, _, _)| k == &listed[i]) {
+                slot.push((listed[i].clone(), kind, remote.name.clone()));
+            }
+        }
+    }
+    if exact.is_empty() {
+        path_only
+    } else {
+        exact
+    }
+}
+
+/// A repo key's last path segment, lowercased, with every character outside
+/// `[A-Za-z0-9._-]` mapped to `_`; `repo` when nothing usable is left.
+pub fn repo_dir_name(key: &RepoKey) -> String {
+    let leaf = key.path.rsplit('/').next().unwrap_or("").to_lowercase();
+    let safe: String = leaf
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.is_empty() || safe.chars().all(|c| c == '.') {
+        "repo".to_owned()
+    } else {
+        safe
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -1390,5 +1492,80 @@ mod tests {
         assert_eq!(wiki, Err(PathRefusal::HubTree));
         assert_eq!(config, Err(PathRefusal::ConfigDir));
         assert_eq!(ok, Ok(()));
+    }
+
+    fn bound_at(path: &str, key: RepoKey) -> Record {
+        Record {
+            state: RecordState::Bound,
+            key,
+            path: path.to_owned(),
+            collection: "hub-0123abcd".to_owned(),
+            remote_name: "origin".to_owned(),
+            matched: MatchKind::Exact,
+            bound_by: BoundBy::Add,
+            bound_at: "2026-12-07T10:00:00+02:00".to_owned(),
+            released_note_shown: false,
+        }
+    }
+
+    #[test]
+    fn binding_for_takes_the_longest_bound_ancestor_and_ignores_other_states() {
+        let root = if cfg!(windows) { r"C:\work" } else { "/work" };
+        let at = |rel: &str| Path::new(root).join(rel).to_string_lossy().into_owned();
+        let mut map = sample(&at("app"));
+        map.records = vec![
+            bound_at(&at("mono"), key("https://github.com/acme/mono")),
+            bound_at(&at("mono/vendor/app"), key("https://github.com/acme/app")),
+            Record {
+                state: RecordState::Candidate,
+                bound_by: BoundBy::None,
+                bound_at: String::new(),
+                ..bound_at(&at("other"), key("https://github.com/acme/app"))
+            },
+        ];
+        let deep = Path::new(root).join("mono/vendor/app/src");
+        assert_eq!(map.binding_for(&deep).unwrap().key.path, "acme/app");
+        let shallow = Path::new(root).join("mono/lib");
+        assert_eq!(map.binding_for(&shallow).unwrap().key.path, "acme/mono");
+        assert!(map.binding_for(&Path::new(root).join("other")).is_none());
+        assert!(map.binding_for(&Path::new(root).join("monorepo")).is_none());
+    }
+
+    #[test]
+    fn page_name_maps_the_leaf_and_suffixes_a_later_collision() {
+        let mut map = CloneMap::default();
+        let (a, b) = (
+            key("https://dev.azure.com/org/projA/_git/My%20App"),
+            key("https://dev.azure.com/org/projB/_git/my%20app"),
+        );
+        map.hubs.insert(
+            "hub-0123abcd".to_owned(),
+            HubRepos {
+                listed: [&a, &b]
+                    .iter()
+                    .map(|k| Listed {
+                        key: (*k).clone(),
+                        url: format!("https://{k}"),
+                        shape: Shape::Ado,
+                    })
+                    .collect(),
+                ..HubRepos::default()
+            },
+        );
+        assert_eq!(map.page_name("hub-0123abcd", &a), "my_app");
+        let digest = crate::sha256::hex(b"dev.azure.com/org/projb/_git/my app");
+        assert_eq!(
+            map.page_name("hub-0123abcd", &b),
+            format!("my_app--{}", &digest[..8])
+        );
+        // Another hub's list never causes a suffix.
+        assert_eq!(map.page_name("hub-other", &b), "my_app");
+        assert_eq!(
+            repo_dir_name(&RepoKey {
+                host: "h".into(),
+                path: "o/..".into()
+            }),
+            "repo"
+        );
     }
 }
