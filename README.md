@@ -309,26 +309,26 @@ the skill runs. The table below shows how much space each skill uses against the
 |-------|---:|---:|---:|---:|
 | loam::initializing-vault | 206 | 51 | 9 | 73 |
 | loam::scaffolding-wiki | 445 | 90 | 207 | 2,400 |
-| loam::adding-to-memory | 592 | 116 | 222 | 2,458 |
-| loam::amending-memory | 505 | 114 | 186 | 2,237 |
+| loam::adding-to-memory | 592 | 116 | 224 | 2,512 |
+| loam::amending-memory | 505 | 114 | 188 | 2,307 |
 | loam::auditing-guidance | 410 | 85 | 306 | 3,338 |
-| loam::ingesting-codebase | 329 | 76 | 309 | 4,529 |
-| loam::learning-from-session | 487 | 101 | 370 | 4,345 |
+| loam::ingesting-codebase | 329 | 76 | 309 | 4,766 |
+| loam::learning-from-session | 487 | 101 | 372 | 4,399 |
 | loam::linting-memory | 471 | 102 | 263 | 4,323 |
 | loam::normalizing-memory | 457 | 101 | 266 | 2,808 |
-| loam::promoting-to-hub | 732 | 158 | 67 | 2,316 |
-| loam::querying-memory | 530 | 105 | 210 | 2,189 |
+| loam::promoting-to-hub | 732 | 158 | 68 | 2,466 |
+| loam::querying-memory | 530 | 105 | 212 | 2,275 |
 | loam::reviewing-memory | 510 | 113 | 139 | 1,840 |
 | loam::sealing-memory | 518 | 125 | 91 | 1,620 |
-| loam::syncing-code-graph | 363 | 84 | 236 | 3,175 |
-| loam::using | 368 | 77 | 81 | 1,947 |
+| loam::syncing-code-graph | 363 | 84 | 236 | 3,274 |
+| loam::using | 368 | 77 | 83 | 2,065 |
 | loam::amending-plan | 437 | 88 | 275 | 3,114 |
-| loam::checkpointing | 365 | 69 | 181 | 2,338 |
+| loam::checkpointing | 365 | 69 | 183 | 2,553 |
 | loam::configuring-agents | 459 | 91 | 225 | 3,237 |
-| loam::planning | 327 | 62 | 329 | 4,443 |
-| loam::resuming | 376 | 77 | 146 | 1,944 |
+| loam::planning | 327 | 62 | 331 | 4,518 |
+| loam::resuming | 376 | 77 | 148 | 2,019 |
 | loam::setting-goals | 473 | 101 | 188 | 1,976 |
-| loam::starting | 166 | 34 | 343 | 4,929 |
+| loam::starting | 166 | 34 | 345 | 4,983 |
 | loam::writing-spec | 332 | 66 | 265 | 3,419 |
 <!-- END skill-metrics -->
 

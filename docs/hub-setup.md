@@ -10,8 +10,6 @@ The rules the skills follow are in `skills/loam-using/references/hubs.md`. Templ
 - **Engagement hub**: one repository per engagement or client. Pages are direct-commit; only agent config and automation files need review (a protected-path rule, nothing more).
 - **Restricted hub**: a repository whose readers are a named subset. It needs the read-boundary settings in [Restricted hubs](#restricted-hubs).
 
-Use neutral repository names (for example `org-hub`, `eng-hub-01`): a name that identifies a client or person leaks through the forge UI, notifications and clones.
-
 ## Create a hub from the skeleton
 
 1. Create an empty private repository on the forge. Do not initialize it with a README.
@@ -19,11 +17,11 @@ Use neutral repository names (for example `org-hub`, `eng-hub-01`): a name that 
 3. Copy `docs/hub/templates/gitattributes` to `.gitattributes`.
 4. Copy `docs/hub/templates/CODEOWNERS` to `CODEOWNERS` (GitHub) and replace every `@<owners>` with the owners team. The file ends in the protected paths; the leading `*` rule makes the owners review every change on the org hub. On an engagement hub, delete the leading `*` line so only the protected paths need review.
 5. Bootstrap order matters. First commit `docs/hub/templates/gitleaks.toml` as `.gitleaks.toml` to the authoritative branch. Only then install the gate: `docs/hub/templates/loam-hub-gate.yml` as `.github/workflows/loam-hub-gate.yml`, or `docs/hub/templates/azure-pipelines.yml` as `azure-pipelines.yml`. The gate reads `.gitleaks.toml` and `.gitleaksignore` from the pull request's base commit and fails closed if the config is missing.
-6. Pin the runtime in the gate: `LOAM_RUNTIME_VERSION`, `LOAM_RUNTIME_TARGET` and `LOAM_RUNTIME_SHA256`. The templates ship pinned to the matching release asset's SHA-256 (from that release's `loam-runtime-manifest.json`); the gate refuses to run if it is not 64 hex characters or disagrees with the manifest. Bump all three together through a reviewed pull request.
+6. Pin the runtime in the gate: `LOAM_RUNTIME_VERSION`, `LOAM_RUNTIME_TARGET` and `LOAM_RUNTIME_SHA256`. The templates ship pinned to the matching release asset's SHA-256 (from that release's `loam-runtime-manifest.json`); the gate refuses to run if it is not 64 hex characters or disagrees with the manifest. Bump all three together through a reviewed pull request. Upgrading an existing hub's gate to runtime 1.4.0 or later turns on HUB009 (`hub-local-path`, home-directory paths in wiki pages): first run one unscoped `<native-runtime-command> lint --only hub <clone>` and clean every HUB009 hit by writing `<user>` or `<path>`, above all in `wiki/index.md` and `wiki/log.md` (every promotion changes them, so a hit there blocks all promotions under `--changed-from`), then re-pin. Until a hub re-pins, its CI does not run HUB009; promotions through a 1.4.0 runtime still enforce it.
 7. Push the initial commit directly (the only direct push the hub will ever take), then configure the forge as below before anyone else gets access.
 8. Check locally: `<native-runtime-command> lint --only hub <clone>` must report no findings.
 
-The skeleton's `.gitignore` anchors `/wiki/checkpoints/` and `/code/` at the repository root so they stay out of the hub. Checkpoints are per-clone and the gate rejects any file under `wiki/checkpoints/` (HUB003). Generated code pages under `wiki/code/` are exempt from the stamp rule and are not ignored by the skeleton; a hub that wants them out of the repository adds `/wiki/code/` to `.gitignore` through a reviewed change.
+The skeleton's `.gitignore` anchors `/wiki/checkpoints/` and `/code/` at the repository root so they stay out of the hub. Checkpoints are per-clone and the gate rejects any file under `wiki/checkpoints/` (HUB003). Loam no longer clones client code into `code/`; the rule stays so a 1.3.x loam-made clone, or a clone a teammate chooses to keep at `<hub>/code/<dir>`, never reaches the hub. Generated code pages under `wiki/code/` are exempt from the stamp rule and are not ignored by the skeleton; a hub that wants them out of the repository adds `/wiki/code/` to `.gitignore` through a reviewed change.
 
 ## Required checks
 
@@ -183,23 +181,41 @@ Run `loam hub check` on a schedule (for example daily) from a machine or pipelin
 
 ## Sync
 
-`loam hub sync` gives a person exactly the hubs their forge accounts can read: it lists each configured source (`hub.sources` in `config.json`), clones or fast-forwards the hubs, registers and indexes them under opaque names, and revokes honestly when access ends. It never runs at session start and never writes into a clone's working tree.
+`loam hub sync` gives a person exactly the hubs their forge accounts can read: it lists each configured source (`hub.sources` in `config.json`), clones or fast-forwards the hubs, registers and indexes them under opaque names, and revokes honestly when access ends. It never runs at session start and never writes into a clone's working tree. It never clones, fetches, writes or deletes client code repos (see [Client code repos](#client-code-repos)).
 
 ```
-<native-runtime-command> hub sync [--dry-run] [--accept <collection-or-repo-id>@<full-oid> | <hub> | <hub>:<url>]... [--accept-revocations <source>]... [--prune] [--verbose] [--json]
+<native-runtime-command> hub sync [--dry-run] [--accept <collection-or-repo-id>@<full-oid>]... [--accept-revocations <source>]... [--prune] [--verbose] [--json]
 ```
 
 - `--dry-run` lists what would happen and touches nothing: no lock, no clone or fetch, no qmd call, no registry or last-run write. It still reads the forges' listings.
-- `--accept <collection-or-repo-id>@<full-oid>` confirms a held update, and only that way: a hold is taken by naming its full `held_oid`. Every hold prints its `held_oid` and the exact flag (`<collection>` is the opaque `hub-xxxxxxxx` name shown beside every hub). A prefix of the oid, or a bare `--accept <collection>` naming a held hub, takes no hold: the run prints `accept_needs_oid` with the held oid. A hold with a partial path list (`diff_too_large`) says so. A `code_dir_change` hold cannot be accepted: fix it upstream. The two kinds of accept never cross: `--accept <collection>@<oid>` takes only that hold and never the hub's pending client links, while a bare `--accept <hub>` (id or collection) takes only the hub's pending client code links and lists them, even when the hub is held (the hold stays, with the `accept_needs_oid` note). `--accept <hub>:<url>` takes one link. The "accepting" line for a hold prints only when that exact commit landed. A hold's protected paths for a non-org hub print only under `--verbose`.
+- `--accept <collection-or-repo-id>@<full-oid>` confirms a held update, and only that way: a hold is taken by naming its full `held_oid`. Every hold prints its `held_oid` and the exact flag (`<collection>` is the opaque `hub-xxxxxxxx` name shown beside every hub). A prefix of the oid takes no hold. A bare `--accept <hub>` exits `1` before anything runs: `accept_needs_oid` with the exact flag when the hub is held, otherwise a pointer to `hub code add` (the 1.3.x client-link accept forms are gone). A hold with a partial path list (`diff_too_large`) says so. A `code_dir_change` hold cannot be accepted: fix it upstream. A held change to the hub marker lists the code links it adds and removes. The "accepting" line for a hold prints only when that exact commit landed. A hold's protected paths for a non-org hub print only under `--verbose`.
 - `--accept-revocations <source>` lets a run revoke past the blast-radius cap (more than 3 repos, or 20% of a source) for that source.
-- `--prune` deletes revoked hub clones, listing each deletion. A clone with uncommitted or unpushed work is `prune_refused` with its reasons and path, and is reported on every run until you remove it by hand.
+- `--prune` deletes revoked hub clones, listing each deletion. A clone with uncommitted or unpushed work is `prune_refused` with its reasons and path, and is reported on every run until you remove it by hand. A hub with any git clone inside it (for example a client repo kept at `<hub>/code/<dir>`) is refused with `code_clone_inside`; move or remove that clone first.
 - `--json` prints the same summary machine-readably. Every non-dry run also writes it, redacted, to `<config dir>/hubs/last-run.json`, so a failed timer run is visible later.
 
-Run order under one lock (`<config dir>/hubs/sync.lock`): list sources, sync hubs, engagement code clones, revocation, qmd indexing (`update`, then `cleanup` once when a fetch deleted files, then `embed` per hub; `cleanup` is reported as its own step and a failure exits `4`). A missing qmd leaves hubs synced but unindexed and still exits `0`, with a notice. When anything was revoked the output states that already-cloned content and backups cannot be clawed back.
+Run order under one lock (`<config dir>/hubs/sync.lock`): the one-time 1.3.x migration, list sources, sync hubs, engagement code repo lists, revocation, the clone map refresh, qmd indexing (`update`, then `cleanup` once when a fetch deleted files, then `embed` per hub; `cleanup` is reported as its own step and a failure exits `4`). A missing qmd leaves hubs synced but unindexed and still exits `0`, with a notice. When anything was revoked the output states that already-cloned content and backups cannot be clawed back.
 
-Exit codes. When several reasons apply the exit is the first of `2`, `5`, `3`, `4` in that order (`--json` `exit_reasons` lists every reason that applied): `0` ok; `1` usage, config or registry error; `2` a source or hub was unreachable (listing, clone or fetch); `3` something awaits you (held, pending, diverged, or a refused accept); `4` index partial (a qmd step failed); `5` revocation cap tripped; `6` another sync holds the lock.
+Exit codes. When several reasons apply the exit is the first of `2`, `5`, `3`, `4` in that order (`--json` `exit_reasons` lists every reason that applied): `0` ok; `1` usage (a bare `--accept` included), config or registry error; `2` a source or hub was unreachable (listing, clone or fetch); `3` something awaits you (held, pending or diverged); `4` index partial (a qmd step failed); `5` revocation cap tripped; `6` another sync holds the lock.
 
-Redaction: hubs that are not org-tier, client code links, client repo names in kept-clone paths, restricted source ids, and every account and host print as `<restricted:N>` unless `--verbose`; `--json` and `last-run.json` carry the same redaction. Tokens never appear. A kept-clone path keeps the clone root (it is your own path) and hides only the client repo's directory name. A failure after the lock is taken writes a minimal `last-run.json` (exit `1` and an error code).
+Redaction: hubs that are not org-tier, client code links, local code clone paths, client repo names in kept-clone paths, restricted source ids, and every account and host print as `<restricted:N>` unless `--verbose`; `--json` and `last-run.json` carry the same redaction. Tokens never appear. A kept-clone path keeps the clone root (it is your own path) and hides only the client repo's directory name. A failure after the lock is taken writes a minimal `last-run.json` (exit `1` and an error code).
+
+### Client code repos
+
+An engagement hub's `.loam-hub.json` `code` array lists the engagement's code repos by https URL. Each teammate keeps their own clone of each repo wherever they like; loam never makes, updates or deletes a copy. A machine-local clone map (`<config dir>/hubs/code-clones.json`, never shared) ties each clone to its hub once the user confirms it:
+
+```
+<native-runtime-command> hub code add <path> [--link <url>] [--hub <collection>]
+<native-runtime-command> hub code remove <path>
+<native-runtime-command> hub code list [--json] [--verbose]
+```
+
+- `add` binds the clone at `<path>` to the live engagement hub that lists one of its remotes. `--link` names the listed URL when the remote does not match (for example an SSH host alias), and `--hub` picks the hub when several list the repo. It refuses a non-git path, a loam workspace, the hub's own tree and anything deeper than `<hub>/code/<dir>`. Agents run it only after the user agrees.
+- `remove` forgets a binding and never touches the clone. `list` shows every record, with links and paths redacted unless `--verbose`.
+- Exit codes: `0` ok, `1` usage or refused path, `3` no match, ambiguous, or `migration_pending` (run `hub sync` first), `6` another sync or `hub code` holds the lock.
+- Sessions: in a bound clone the SessionStart block shows `Engagement hub:` and the hub's tier, and every memory skill writes to the hub, never into the clone. An unbound clone that matches a listed repo shows a `Possible engagement repo` line with the `hub code add` command; nothing is bound until the user confirms. A hub session lists up to ten `Code repo:` lines saying where each repo lives on this machine.
+- `hub sync` reports each listed repo as `bound`, `bound_missing`, `candidate`, `not_on_this_machine`, `released`, `ambiguous` or `refused <code>`, proposes clones seen in earlier sessions as candidates, and releases a binding (one-time `code_repo_released` note, clone untouched) when no live engagement hub lists the repo any more. Code-repo status never changes the exit code.
+- Upgrading from 1.3.x: the first 1.4.0 sync binds nothing, deletes only loam-made `code/.tmp-*` partial clones, and reports each old `<hub>/code/<dir>` clone once as `legacy_clone`. Work in your own clone, or bind that one with `hub code add`. Re-point any scheduled sync at the 1.4.0 runtime, and never run `--prune` or link accepts with a 1.3.x binary afterwards.
+- Never paste `Code repo:` or `Engagement hub:` paths, or `hub code list --verbose` output, into hub pages, commits or pull requests. HUB009 refuses home-directory paths in hub pages.
 
 ## Rollback
 

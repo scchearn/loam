@@ -311,7 +311,7 @@ if ($OriginTier -ne 'org' -and $SourceRepo) {
     if ($sr) { $sr = $sr -replace '\.git$', ''; $denyLines.Add((Split-Path -Leaf $sr)); $denyLines.Add(($sr -replace '^[a-z]+://', '')) }
 }
 Write-Text $deny (($denyLines -join "`n") + "`n")
-$scanArgs = @{ Repo = $script:wt; Base = $baseSha; Text = @((Join-Path $script:work 'pr-title.txt'), (Join-Path $script:work 'pr-body.md')); Branch = $branch; DenyFile = $deny }
+$scanArgs = @{ Runtime = $Runtime; Repo = $script:wt; Base = $baseSha; Text = @((Join-Path $script:work 'pr-title.txt'), (Join-Path $script:work 'pr-body.md')); Branch = $branch; DenyFile = $deny }
 if ($OriginTier -ne 'org') { $scanArgs.SourceRepo = $SourceRepo }
 & (Join-Path $here 'scan-promotion.ps1') @scanArgs
 if ($LASTEXITCODE -eq 1) { Die 'scan finding; nothing was pushed' 5 }

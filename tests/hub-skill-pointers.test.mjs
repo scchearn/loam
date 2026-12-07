@@ -24,6 +24,13 @@ const WRITES = new Set([
   'loam-normalizing-memory', 'loam-linting-memory', 'loam-ingesting-codebase', 'loam-syncing-code-graph',
   'loam-auditing-guidance', 'loam-promoting-to-hub',
 ]);
+// Skills that route memory through the bound engagement hub when the workspace is a client clone.
+const ENGAGEMENT = /`engagement_hub`[^\n]*`loam-using\/references\/hubs\.md` `## Engagement repos`|`loam-using\/references\/hubs\.md` `## Engagement repos`[^\n]*`engagement_hub`/u;
+const ROUTES = new Set([
+  'loam-querying-memory', 'loam-amending-memory', 'loam-resuming', 'loam-starting', 'loam-planning',
+  'loam-learning-from-session', 'loam-adding-to-memory', 'loam-checkpointing', 'loam-ingesting-codebase',
+  'loam-syncing-code-graph',
+]);
 // Skills that need neither pointer, each with a reason.
 const ALLOWLIST = new Map([
   ['loam-using', 'router; carries its own Hubs section that points at hubs.md'],
@@ -64,6 +71,10 @@ test('skills carry the pointers they require', async () => {
       const line = text.split('\n').find((l) => WRITING.test(l)) || '';
       assert.match(line, INTERIM, `${name}: interim tier pointer must sit on the hubs.md pointer line`);
     }
+    if (ROUTES.has(name)) {
+      assert.match(text, ENGAGEMENT, `${name} lacks the engagement-repo routing rule`);
+      assert.match(text, /engagement_candidate/u, `${name} does not handle an unconfirmed clone`);
+    }
     assert.doesNotMatch(text, /\b(plans|specs|goals)\/loam-hub/u, `${name} references private paths`);
   }
 });
@@ -78,6 +89,36 @@ test('specific rules are stated where required', async () => {
   assert.match(audit, /`## Harness-loaded files`/u);
   assert.match(audit, /titles leak by name/u);
   assert.match(await get('loam-querying-memory'), /`## Retrieval scoping`/u);
+});
+
+test('the router and hubs.md carry the engagement-repo rules', async () => {
+  const router = await readFile(join(skillsRoot, 'loam-using', 'SKILL.md'), 'utf8');
+  for (const field of ['engagement_hub', 'engagement_candidate', 'engagement_ambiguous']) assert.match(router, new RegExp(`\`${field}\``, 'u'));
+  assert.match(router, /ask the user before running `<native-runtime-command> hub code add <toplevel>`/u);
+  assert.match(router, /`references\/hubs\.md` `## Engagement repos`/u);
+  const hubsPara = router.slice(router.indexOf('## Hubs'), router.indexOf('**Client code clones.**'));
+  assert.match(hubsPara, /references\/protected-paths\.txt/u, 'the protected-paths pointer stays in the general hub paragraph');
+  const hubs = await readFile(join(skillsRoot, 'loam-using', 'references', 'hubs.md'), 'utf8');
+  const section = hubs.slice(hubs.indexOf('## Engagement repos'), hubs.indexOf('## Harness-loaded files'));
+  assert.ok(section.length > 100, 'hubs.md has an Engagement repos section');
+  assert.match(section, /Never bind without asking/u);
+  assert.match(section, /never run it/u, 'clone commands are suggested, never run');
+  assert.match(section, /no `wiki\/`, checkpoints/u, 'only loam artifacts are forbidden in the clone');
+  assert.match(section, /Work in the clone normally/u);
+  assert.match(section, /`Code repo:` and `Engagement hub:` paths[^\n]*never go into hub pages, commits, PR text or branch names/u);
+  assert.match(section, /HUB009/u);
+  const runtime = await readFile(join(skillsRoot, 'loam-using', 'references', 'runtime.md'), 'utf8');
+  assert.match(runtime, /`hub code add <path> \[--link <url>\] \[--hub <collection>\]/u);
+  assert.match(runtime, /runtime_repoint/u);
+  assert.doesNotMatch(runtime, /<hub>:<url>|not even by `--prune`/u, 'retired accept forms and the wrong prune claim are gone');
+  for (const field of ['code_repos', 'engagement_hub', 'engagement_candidate', 'engagement_ambiguous']) assert.match(runtime, new RegExp(`\`${field}`, 'u'));
+});
+
+test('checkpointing never creates a wiki inside a client clone', async () => {
+  const text = await readFile(skills.find((s) => s.name === 'loam-checkpointing').path, 'utf8');
+  assert.match(text, /This fallback never fires in a client code clone/u);
+  assert.match(text, /`engagement_hub\.wiki_root`, and the note goes to its `checkpoints\/`/u);
+  assert.match(text, /Never create `wiki\/`, `notes\/checkpoints\/` or any ignore rule inside the clone/u);
 });
 
 test('discovery reference carries the reading pointer', async () => {
