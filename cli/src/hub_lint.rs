@@ -467,12 +467,18 @@ pub(crate) fn findings(
         }
     }
 
-    // HUB003: any file under checkpoints/.
-    for path in &tree.files {
-        let rel = rel_of(&wiki, path);
-        if rel.starts_with("checkpoints/") {
-            sink.add(finding(R_CHECKPOINT, &show(&rel), String::new()));
-        }
+    // HUB003: any committable file under checkpoints/. Git-ignored checkpoints
+    // are per-clone session state (the skeleton ignores them), so a working
+    // clone stays clean; a fresh CI checkout never has ignored files anyway.
+    let checkpoints: Vec<String> = tree
+        .files
+        .iter()
+        .map(|path| rel_of(&wiki, path))
+        .filter(|rel| rel.starts_with("checkpoints/"))
+        .collect();
+    let ignored = git_ignored(&wiki, &checkpoints);
+    for rel in checkpoints.iter().filter(|rel| !ignored.contains(*rel)) {
+        sink.add(finding(R_CHECKPOINT, &show(rel), String::new()));
     }
 
     // HUB001 / HUB002.
@@ -1190,6 +1196,58 @@ fn seals(wiki: &Path, pages: &[Page], show: &impl Fn(&str) -> String, sink: &mut
             );
         }
     }
+}
+
+/// The subset of `rels` (relative to `dir`) that git ignores. Tracked files
+/// are never reported, even if a pattern matches them. Fails closed: outside a
+/// repository, or if git cannot run, nothing counts as ignored.
+fn git_ignored(dir: &Path, rels: &[String]) -> BTreeSet<String> {
+    if rels.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut input = Vec::new();
+    for rel in rels {
+        input.extend_from_slice(rel.as_bytes());
+        input.push(0);
+    }
+    let child = Command::new("git")
+        .args(["-c", "core.quotepath=off", "check-ignore", "-z", "--stdin"])
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .spawn();
+    let Ok(mut child) = child else {
+        return BTreeSet::new();
+    };
+    // Feed stdin from a thread: check-ignore streams results as it reads, so
+    // writing everything first deadlocks once both pipes fill.
+    let writer = child.stdin.take().map(|mut stdin| {
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = stdin.write_all(&input);
+        })
+    });
+    let output = child.wait_with_output();
+    if let Some(writer) = writer {
+        let _ = writer.join();
+    }
+    let Ok(output) = output else {
+        return BTreeSet::new();
+    };
+    // 0: some ignored; 1: none; anything else is an error.
+    if output.status.code() != Some(0) {
+        return BTreeSet::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .split('\0')
+        .filter(|name| !name.is_empty())
+        .map(|name| name.replace('\\', "/"))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------

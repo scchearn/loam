@@ -6,6 +6,14 @@ All notable changes to loam are documented here. This file follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **HUB003 no longer flags git-ignored checkpoints.** `lint --only hub` on a
+  working hub clone reported every local checkpoint under `wiki/checkpoints/`,
+  even though the skeleton ignores them. It now flags only checkpoints git
+  would commit (tracked or not ignored); outside a repository, or if git
+  fails, it still flags all of them.
+
 ## [1.3.0]
 
 Plugin 1.3.0 and runtime 1.3.0 ship together. This release adds hub sync.

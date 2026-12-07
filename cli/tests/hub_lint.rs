@@ -308,6 +308,49 @@ fn hub003_checkpoint_files() {
     assert_eq!(found[0].1, "wiki/checkpoints/checkpoint-2026-12-04-1000.md");
 }
 
+/// A git-ignored checkpoint is per-clone state, not a finding; a tracked one
+/// is, even when the ignore rule matches it.
+#[test]
+fn hub003_ignores_git_ignored_checkpoints() {
+    let hub = clean();
+    hub.write(".gitignore", "/wiki/checkpoints/\n");
+    git(&hub.0, &["init", "-q"]);
+    hub.write("wiki/checkpoints/checkpoint-2026-12-04-1000.md", "# Cp\n");
+    let found = hub.rules(&[]);
+    assert!(found.is_empty(), "{found:?}");
+
+    hub.write("wiki/checkpoints/checkpoint-2026-12-04-1100.md", "# Cp\n");
+    git(
+        &hub.0,
+        &[
+            "add",
+            "-f",
+            "wiki/checkpoints/checkpoint-2026-12-04-1100.md",
+        ],
+    );
+    let found = hub.rules(&[]);
+    assert!(only_rule(&found, "HUB003"), "{found:?}");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].1, "wiki/checkpoints/checkpoint-2026-12-04-1100.md");
+}
+
+/// Thousands of ignored checkpoints overflow both pipes to `git check-ignore`;
+/// the lint must still finish (it once deadlocked here).
+#[test]
+fn hub003_many_ignored_checkpoints_do_not_hang() {
+    let hub = clean();
+    hub.write(".gitignore", "/wiki/checkpoints/\n");
+    git(&hub.0, &["init", "-q"]);
+    for n in 0..5000 {
+        hub.write(
+            &format!("wiki/checkpoints/checkpoint-2026-12-04-{n:05}.md"),
+            "# Cp\n",
+        );
+    }
+    let found = hub.rules(&[]);
+    assert!(found.is_empty(), "{} findings", found.len());
+}
+
 #[test]
 fn hub004_duplicate_slug_and_title() {
     let hub = clean();
