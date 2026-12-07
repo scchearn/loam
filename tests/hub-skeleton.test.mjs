@@ -46,6 +46,20 @@ test('skeleton text is generic and carries no local paths', () => {
   }
 });
 
+test('setup guide and skeleton describe user-kept client clones, not sync-made ones', () => {
+  const agents = readFileSync(join(skeleton, 'AGENTS.md'), 'utf8');
+  assert.match(agents, /hub code add <path>/);
+  assert.match(agents, /never into the client repo/);
+  assert.match(agents, /HUB009/);
+  assert.match(setup, /^### Client code repos$/m);
+  assert.match(setup, /hub code add <path> \[--link <url>\] \[--hub <collection>\]/);
+  assert.match(setup, /never makes, updates or deletes a copy/);
+  assert.match(setup, /`code_clone_inside`/);
+  assert.match(setup, /`legacy_clone`/);
+  assert.doesNotMatch(setup, /<hub>:<url>|pending client (code )?links/, 'retired link accepts are gone');
+  assert.match(setup, /hub sync \[--dry-run\] \[--accept <collection-or-repo-id>@<full-oid>\]\.\.\. /);
+});
+
 test('PR template headings are filled by the promote script field matcher', () => {
   const src = readFileSync(promote, 'utf8');
   const fn = src.match(/^fill\(\) \{\n[\s\S]*?^\}\n/m);
