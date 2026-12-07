@@ -134,8 +134,9 @@ pub struct SourceListing {
     pub listing: Result<Listing, Unavailable>,
 }
 
-/// Lists every source. Returns the listings and the marker cache as the
-/// listings left it.
+/// Lists every `ours` source. `role: client-code` sources are inert: never
+/// listed and never handed to the forge runner (so no token is minted for
+/// them). Returns the listings and the marker cache as the listings left it.
 pub fn list_all<R: ForgeRunner>(
     runner: &R,
     config: &HubConfig,
@@ -145,6 +146,7 @@ pub fn list_all<R: ForgeRunner>(
     let listings = config
         .sources
         .iter()
+        .filter(|source| source.role != Role::ClientCode)
         .map(|source| SourceListing {
             listing: forge::list(runner, source, &mut cache),
             source: source.clone(),
@@ -1602,6 +1604,36 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn list_all_never_lists_or_runs_for_client_code_sources() {
+        use super::super::config;
+        use std::cell::RefCell;
+        struct Recorder(RefCell<Vec<Vec<String>>>);
+        impl ForgeRunner for Recorder {
+            fn run(
+                &self,
+                _program: &str,
+                args: &[String],
+                _env: &[(String, String)],
+            ) -> Result<String, Fail> {
+                self.0.borrow_mut().push(args.to_vec());
+                Ok("[]".to_owned())
+            }
+        }
+        let text = r#"{"hub":{"sources":[
+            {"id":"ours","forge":"github","host":"github.com","scope":"acme","account":"alice","role":"ours","match":"prefix:hub","tier":"engagement"},
+            {"id":"cc","forge":"github","host":"github.com","scope":"clientorg","account":"carol","role":"client-code","match":"none","tier":"engagement","engagement":"ours/hub-1"}
+        ]}}"#;
+        let cfg = config::parse(text).unwrap();
+        let runner = Recorder(RefCell::new(Vec::new()));
+        let (listings, _) = list_all(&runner, &cfg, &MarkerCache::default());
+        let ids: Vec<&str> = listings.iter().map(|l| l.source.id.as_str()).collect();
+        assert_eq!(ids, ["ours"]);
+        assert!(runner.0.borrow().iter().all(|args| !args
+            .iter()
+            .any(|a| a.contains("clientorg") || a.contains("carol"))));
     }
 
     #[test]

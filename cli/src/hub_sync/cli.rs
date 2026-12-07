@@ -1110,7 +1110,7 @@ pub fn execute<R: ForgeRunner, Q: QmdRunner, W: Write, E: Write>(
         Ok(r) => r,
         Err(e) => return fail_recorded(err, recorded, &at, engine_code(&e), e.to_string()),
     };
-    let code = match engagement::sync_code(&env, lock_ref, &registry, &config, &listings, &opts) {
+    let code = match engagement::sync_code(&env, lock_ref, &registry, &listings, &opts) {
         Ok(r) => r,
         Err(e) => return fail_recorded(err, recorded, &at, engine_code(&e), e.to_string()),
     };

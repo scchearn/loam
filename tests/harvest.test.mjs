@@ -22,6 +22,7 @@ import { harvestRecursion, harvestTick, startHarvestWorker, runHarvest } from '.
 import { harvestLastRunPath, readHarvestState as readHarvestStateFile } from '../integration/harvest-state.mjs';
 import { acquireLease, releaseLease } from '../integration/ingest.mjs';
 import { createGitWorkspace } from './fixtures/git-workspace.mjs';
+import { writeCloneMap } from './fixtures/clone-map.mjs';
 
 // mkdtemp under os.tmpdir() can land behind a symlink (macOS: /var/folders -> /private/var/folders);
 // canonicalWorkspace() in the implementation resolves through realpath, so tests must start from an
@@ -1270,6 +1271,45 @@ test('harvest_commit: the default writer wait polls an OpenCode child until idle
     assert.equal(ws.commitCount(), before + 1);
     assert.equal(result.memory_commit, 'committed');
   } finally { await ws.cleanup(); }
+});
+
+test('harvest_hub: tick and worker skip a candidate engagement clone; a released record is not skipped', async () => {
+  const ws = await createGitWorkspace();
+  const globalRoot = join(ws.root, '..', 'global');
+  try {
+    const configDir = await ws.tempDir('config');
+    await writeCloneMap(configDir, { records: [[ws.root, 'candidate']] });
+    let spawns = 0;
+    let launches = 0;
+    const tickWith = (env) => harvestTick({
+      harness: 'claude', payload: { cwd: ws.root, session_id: 'sess-clone' },
+      globalRoot, env, now: 1000, storePath: join(ws.root, 'store.jsonl'),
+      startWorker: async () => { spawns += 1; },
+      measureStore: async () => ({ present: true, size: 999999, mtime_ms: 1 }),
+    });
+    const tick = await tickWith({ LOAM_CONFIG_DIR: configDir });
+    assert.equal(tick.action, 'skip');
+    assert.equal(tick.reason, 'hub_workspace');
+    assert.equal(spawns, 0);
+    const before = ws.commitCount();
+    const run = await runHarvest({
+      harness: 'claude', workspace: ws.root, sessionId: 'sess-clone', globalRoot, env: { ...ws.env, LOAM_CONFIG_DIR: configDir },
+      probeFullState: async () => { throw new Error('probe must not run'); },
+      acquireLease: async () => { throw new Error('lease must not run'); },
+      backend: { readWindow: async () => ({ records: [] }), locateStore: async () => ({ path: join(ws.root, 'store.jsonl'), kind: 'jsonl' }) },
+      launch: async () => { launches += 1; return { category: null, completion: Promise.resolve({ code: 0 }) }; },
+      readWindow: async () => ({ records: [], boundaryCursor: 0 }),
+    });
+    assert.equal(run.detail, 'hub_workspace');
+    assert.equal(run.memory_commit, 'commit_skipped:hub_workspace');
+    assert.equal(launches, 0);
+    assert.equal(ws.commitCount(), before);
+    await writeCloneMap(configDir, { records: [[ws.root, 'released']] });
+    const released = await tickWith({ LOAM_CONFIG_DIR: configDir });
+    assert.notEqual(released.reason, 'hub_workspace');
+  } finally {
+    await ws.cleanup();
+  }
 });
 
 test('harvest_hub: tick and worker skip a hub workspace with a visible reason and launch nothing', async () => {

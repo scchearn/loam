@@ -8,20 +8,19 @@
 //!   effective tier (marker narrowing applied) must both be engagement.
 //! - The marker is read from the committed object database at `HEAD`, capped
 //!   at `MAX_MARKER_BYTES`, never from the working tree.
-//! - A client-code source binds to a hub as `<ours-source-id>/<repo-name>`;
-//!   when two listed hubs resolve to the same binding nothing is followed.
+//! - Links are validated by shape alone (`links::validate_marker_link`);
+//!   `role: client-code` sources play no part.
 //! - Links are deduplicated on their repo key (`repo_key`).
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use super::config::{normalize, HubConfig, Role, Source};
+use super::config::{normalize, Role, Source};
 use super::engine::{
     is_clone_dir, read_marker, EngineError, Env, Git, MarkerState, Options, SourceListing,
 };
 use super::forge::ListedRepo;
-use super::links::{bound_sources, effective_tier, followable, CodeLink};
+use super::links::{effective_tier, followable, CodeLink};
 use super::registry::{normalize_repo_id, Registry, State, SyncLock};
-use super::repo_key;
 use crate::hub_check::Tier;
 
 /// The directory under an engagement hub where 1.3.x cloned client code.
@@ -77,7 +76,6 @@ pub fn sync_code(
     env: &Env,
     lock: Option<&SyncLock>,
     registry: &Registry,
-    config: &HubConfig,
     inputs: &[SourceListing],
     opts: &Options,
 ) -> Result<CodeReport, EngineError> {
@@ -91,12 +89,12 @@ pub fn sync_code(
         clone_root,
         report: CodeReport::default(),
     };
-    pass.run(registry, config, inputs);
+    pass.run(registry, inputs);
     Ok(pass.report)
 }
 
 impl Runner {
-    fn run(&mut self, registry: &Registry, config: &HubConfig, inputs: &[SourceListing]) {
+    fn run(&mut self, registry: &Registry, inputs: &[SourceListing]) {
         // Hubs we list and the sources that grant each.
         let mut listed: BTreeMap<String, (ListedRepo, Vec<&Source>)> = BTreeMap::new();
         for input in inputs {
@@ -114,40 +112,16 @@ impl Runner {
                 }
             }
         }
-        // Hub ids per binding, over every listed hub: a binding two hubs
-        // share is ambiguous and binds nothing.
-        let mut claims: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (id, (repo, sources)) in &listed {
-            for s in sources {
-                claims
-                    .entry(format!("{}/{}", s.id, repo.name))
-                    .or_default()
-                    .insert(id.clone());
-            }
-        }
         for entry in &registry.entries {
             if entry.tier != Tier::Engagement || !matches!(entry.state, State::Live | State::Held) {
                 continue;
             }
-            let Some((repo, sources)) = listed.get(&entry.forge_repo_id) else {
+            let Some((_, sources)) = listed.get(&entry.forge_repo_id) else {
                 self.report.notes.push("hub_not_listed".to_owned());
                 continue;
             };
             let tier = source_tier(sources);
-            let bindings: Vec<String> = sources
-                .iter()
-                .map(|s| format!("{}/{}", s.id, repo.name))
-                .collect();
-            if bindings
-                .iter()
-                .any(|b| claims.get(b).is_some_and(|hubs| hubs.len() > 1))
-            {
-                self.report
-                    .notes
-                    .push("engagement_binding_ambiguous".to_owned());
-                continue;
-            }
-            self.hub(entry, config, &bindings, tier);
+            self.hub(entry, tier);
         }
     }
 
@@ -160,13 +134,7 @@ impl Runner {
         });
     }
 
-    fn hub(
-        &mut self,
-        entry: &super::registry::Entry,
-        config: &HubConfig,
-        bindings: &[String],
-        source_tier: Tier,
-    ) {
+    fn hub(&mut self, entry: &super::registry::Entry, source_tier: Tier) {
         let hub_dir = PathBuf::from(&entry.path);
         if !entry.path_is_under(&self.clone_root) || !is_clone_dir(&hub_dir) {
             self.report.notes.push("hub_path_refused".to_owned());
@@ -182,15 +150,7 @@ impl Runner {
             }
         };
         let (effective, _) = effective_tier(source_tier, marker.tier);
-        let mut bound: Vec<&Source> = Vec::new();
-        for binding in bindings {
-            for s in bound_sources(config, binding) {
-                if !bound.iter().any(|b| b.id == s.id) {
-                    bound.push(s);
-                }
-            }
-        }
-        let follow = followable(source_tier, effective, &marker, &bound);
+        let follow = followable(source_tier, effective, &marker);
         for why in &follow.refused {
             self.report
                 .notes
@@ -203,13 +163,7 @@ impl Runner {
         }
         let mut seen = BTreeSet::new();
         for link in &follow.code {
-            let fresh = match repo_key::canonicalize(&link.url) {
-                Ok(key) => seen.insert(key),
-                Err(_) => seen.insert(repo_key::RepoKey {
-                    host: String::new(),
-                    path: link.url.to_ascii_lowercase(),
-                }),
-            };
+            let fresh = seen.insert(link.key.clone());
             let status = if fresh { "listed" } else { "duplicate" };
             self.push(&entry.forge_repo_id, link, status, "");
         }

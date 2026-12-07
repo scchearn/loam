@@ -6,6 +6,7 @@ import { test } from 'node:test';
 
 import { commitMemoryWrites, readMemoryCommitConfig, runGit, snapshotMemory } from '../integration/memory-commit.mjs';
 import { createGitWorkspace } from './fixtures/git-workspace.mjs';
+import { writeCloneMap } from './fixtures/clone-map.mjs';
 
 // Ambient identity and loam toggles in the developer's shell must never change a result.
 const AMBIENT = ['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'EMAIL', 'LOAM_MEMORY_COMMITS'];
@@ -418,6 +419,52 @@ test('isHubWorkspace: a linked worktree (.git file) of a hub and a nested repo i
     assert.equal(await isHubWorkspace(nested), false);
     await ws.write('vendor/nested/.loam-hub.json', '{}\n');
     assert.equal(await isHubWorkspace(nested), true);
+  });
+});
+
+test('isHubWorkspace: bound and candidate engagement clones count, released ones do not, a bad map fails closed', async () => {
+  const { isHubWorkspace, isEngagementClone } = await import('../integration/hub.mjs');
+  await withWorkspace(async (ws) => {
+    const configDir = await ws.tempDir('config');
+    const env = { LOAM_CONFIG_DIR: configDir };
+    assert.equal(await isHubWorkspace(ws.root, { env }), false, 'no map means no clones');
+    assert.equal(await isHubWorkspace(ws.root, { env: {} }), false, 'no config root means no clones');
+    for (const state of ['bound', 'candidate']) {
+      await writeCloneMap(configDir, { records: [[ws.root, state]] });
+      assert.equal(await isHubWorkspace(ws.root, { env }), true, state);
+      assert.equal(await isHubWorkspace(ws.wiki, { env }), true, `${state} from a subdirectory`);
+    }
+    await writeCloneMap(configDir, { records: [[ws.root, 'released'], [join(ws.root, 'other'), 'bound']] });
+    assert.equal(await isHubWorkspace(ws.root, { env }), false, 'released and other paths are not skipped');
+    for (const text of ['', '{not json', '[]', '{"schema":"2","records":[]}', '{"schema":"1"}']) {
+      await writeCloneMap(configDir, { text });
+      assert.equal(await isHubWorkspace(ws.root, { env }), true, `fail closed on ${JSON.stringify(text)}`);
+    }
+    // Component-wise: separators and trailing slashes do not matter; case folds only on win32/darwin.
+    const spelled = `${ws.root.replaceAll('\\', '/')}//`;
+    await writeCloneMap(configDir, { records: [[spelled.toUpperCase(), 'bound']] });
+    assert.equal(await isEngagementClone(ws.root, { env, platform: 'darwin' }), true);
+    assert.equal(await isEngagementClone(ws.root, { env, platform: 'linux' }), ws.root.toUpperCase() === ws.root);
+    await writeCloneMap(configDir, { records: [[spelled, 'bound']] });
+    assert.equal(await isEngagementClone(ws.root, { env, platform: 'linux' }), true);
+  });
+});
+
+test('memory_commit: a bound engagement clone never receives a commit', async () => {
+  await withWorkspace(async (ws) => {
+    const configDir = await ws.tempDir('config');
+    await writeCloneMap(configDir, { records: [[ws.root, 'bound']] });
+    const env = { ...ws.env, LOAM_CONFIG_DIR: configDir };
+    const snapshot = await snapshotMemory({ wikiRoot: ws.wiki, config: { enabled: true }, env });
+    assert.deepEqual(snapshot, { skip: 'hub_workspace' });
+    await ws.write('wiki/topics/new.md', '# New\n');
+    const before = ws.commitCount();
+    const result = await commitMemoryWrites({ snapshot, kind: 'harvest', summary: 's', env });
+    assert.equal(result.memory_commit, 'commit_skipped:hub_workspace');
+    assert.equal(ws.commitCount(), before);
+    await writeCloneMap(configDir, { records: [[ws.root, 'released']] });
+    const released = await snapshotMemory({ wikiRoot: ws.wiki, config: { enabled: true }, env });
+    assert.equal(released.skip, undefined, 'a released record is not skipped');
   });
 });
 

@@ -181,7 +181,7 @@ export async function gate({ harness, payload = {}, globalRoot, env = process.en
   // Mark the recursion refusal distinctly from a config-disabled skip so the
   // hook-finish producer can emit claude_recursion_guard only for the former.
   if (recursion(payload, env)) return { action: 'skip', reason: 'disabled', recursion: true };
-  if (await isHubWorkspace(workspace)) return { action: 'skip', reason: publicReason(HUB_SKIP_REASON), detail: HUB_SKIP_REASON, workspace };
+  if (await isHubWorkspace(workspace, { env })) return { action: 'skip', reason: publicReason(HUB_SKIP_REASON), detail: HUB_SKIP_REASON, workspace };
   const root = runRoot(globalRoot, workspace);
   await ensureRoot(root);
   const last = await json(join(root, 'last-run.json'), null);

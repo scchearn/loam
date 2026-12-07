@@ -1914,7 +1914,7 @@ impl Engagement {
 
     fn code(&self, m: &mut Machine, inputs: &[SourceListing], opts: &Options) -> CodeReport {
         let lock = (!opts.dry_run).then_some(&m.lock);
-        engagement::sync_code(&m.env, lock, &m.registry, &self.config, inputs, opts).unwrap()
+        engagement::sync_code(&m.env, lock, &m.registry, inputs, opts).unwrap()
     }
 }
 
@@ -1953,7 +1953,7 @@ fn engagement_refused_links_are_noted_without_their_text() {
             "git@github.com:clientorg/app.git",
             "http://github.com/clientorg/app",
             "https://user:pw@github.com/clientorg/app",
-            "https://github.com/otherorg/app",
+            "https://github.com/clientorg/app/tree/main",
             "file:///tmp/app",
         ],
     );
@@ -2008,7 +2008,20 @@ fn engagement_oversized_marker_is_invalid_and_follows_nothing() {
 }
 
 #[test]
-fn engagement_two_hubs_resolving_to_one_binding_follow_nothing() {
+fn engagement_links_need_no_client_code_source() {
+    let w = World::new();
+    let mut e = Engagement::new(&w, &[CLIENT_URL, "https://gitlab.example.com/grp/sub/app"]);
+    e.config.sources.retain(|s| s.role == config::Role::Ours);
+    let mut m = Machine::new(&w);
+    let inputs = e.inputs();
+    let opts = m.options();
+    let report = e.pass(&mut m, &inputs, &opts);
+    assert_eq!(status_of(&report), ["listed", "listed"]);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+}
+
+#[test]
+fn engagement_two_hubs_listing_one_repo_both_report_it() {
     let w = World::new();
     let e = Engagement::new(&w, &[CLIENT_URL]);
     let twin = Remote::new(&w, "twin");
@@ -2019,15 +2032,10 @@ fn engagement_two_hubs_resolving_to_one_binding_follow_nothing() {
     let inputs = vec![listing_of(&e.hub_src, vec![e.hub.listed("1"), twin_listed])];
     let opts = m.options();
     let report = e.pass(&mut m, &inputs, &opts);
-    assert!(report.outcomes.is_empty());
-    assert_eq!(
-        report
-            .notes
-            .iter()
-            .filter(|n| *n == "engagement_binding_ambiguous")
-            .count(),
-        2
-    );
+    // Ambiguity across hubs is decided per repo key by the clone map pass,
+    // not by source bindings.
+    assert_eq!(status_of(&report), ["listed", "listed"]);
+    assert!(!report.notes.iter().any(|n| n.contains("ambiguous")));
 }
 
 #[test]
@@ -2045,7 +2053,7 @@ fn engagement_dry_run_writes_nothing_and_a_real_run_needs_the_lock() {
     assert_eq!(status_of(&report), ["listed"]);
     assert_eq!(m.registry_text(), before);
     assert!(!m.clone_dir("1").join("code").exists());
-    assert!(engagement::sync_code(&m.env, None, &m.registry, &e.config, &inputs, &opts).is_err());
+    assert!(engagement::sync_code(&m.env, None, &m.registry, &inputs, &opts).is_err());
 }
 
 #[test]

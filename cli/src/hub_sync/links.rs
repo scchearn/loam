@@ -1,13 +1,16 @@
 //! The `.loam-hub.json` marker (`code`, `client_shared`, optional narrowing
-//! `tier`) and the code-link validator. A code link is followed only when it
-//! is an `https://` URL without userinfo whose normalized host and org/project
-//! equal a client-code source bound to the engagement. SSH and scp-style links
-//! authenticate with the user's agent key, not the source's account, so the
-//! account binding would not hold; they are refused with everything else.
+//! `tier`) and the source-free code-link shape rule. A link is followed only
+//! from a hub whose source tier and effective tier are both engagement, and
+//! only when it is an `https://` URL without userinfo whose path has a repo
+//! shape: Azure DevOps (`_git`) or a plain `<owner…>/<repo>` path. SSH and
+//! scp-style links are refused with everything else; a user's own clone may
+//! use them, and its remote is matched by repo key, not by this rule.
 //!
 //! Strict and fail closed: anything ambiguous is refused, and no refusal
 //! carries the link text (it may embed a credential).
-use super::config::{safe_segment, valid_host, ForgeKind, HubConfig, Role, Source};
+use super::clones::Shape;
+use super::config::valid_host;
+use super::repo_key::{self, RepoKey};
 use crate::hub_check::Tier;
 use crate::json::{self, Value};
 use std::fmt;
@@ -148,13 +151,8 @@ pub struct Followable {
 }
 
 /// Only a hub whose source tier and effective tier are both Engagement
-/// contributes links, and every link is validated against `bound` first.
-pub fn followable(
-    source_tier: Tier,
-    effective: Tier,
-    marker: &Marker,
-    bound: &[&Source],
-) -> Followable {
+/// contributes links, and every link must pass the shape rule.
+pub fn followable(source_tier: Tier, effective: Tier, marker: &Marker) -> Followable {
     let mut out = Followable::default();
     if source_tier != Tier::Engagement || effective != Tier::Engagement {
         return out;
@@ -164,7 +162,7 @@ pub fn followable(
         (&marker.client_shared, &mut out.client_shared),
     ] {
         for url in urls {
-            match validate_marker_link(url, bound) {
+            match validate_marker_link(url) {
                 Ok(link) => dest.push(link),
                 Err(why) => out.refused.push(why),
             }
@@ -179,10 +177,8 @@ pub enum LinkRefusal {
     UnsupportedScheme,
     /// Credentials in the authority.
     Userinfo,
-    /// Ambiguous or unparseable.
+    /// Ambiguous, unparseable, or not a repo shape (browse URLs included).
     Malformed,
-    /// Well formed but no bound source holds that host and org/project.
-    Unbound,
 }
 
 impl LinkRefusal {
@@ -191,7 +187,6 @@ impl LinkRefusal {
             Self::UnsupportedScheme => "code_link_unsupported_scheme",
             Self::Userinfo => "code_link_userinfo",
             Self::Malformed => "code_link_malformed",
-            Self::Unbound => "code_link_unbound",
         }
     }
 }
@@ -205,38 +200,28 @@ impl fmt::Display for LinkRefusal {
 /// A validated, fully qualified code link.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodeLink {
-    pub forge: ForgeKind,
-    /// Normalized host (default port dropped, ADO aliases unified).
-    pub host: String,
-    /// Org or org/project (ADO: org/project; GitLab: group path).
-    pub scope: String,
-    pub repo: String,
-    /// The bound source that accepted the link.
-    pub source_id: String,
-    /// Canonical `https://` clone URL, no credentials.
+    /// Canonical `https://` URL, no credentials: host lower-cased, `:443`
+    /// dropped, `<org>.visualstudio.com` unified into `dev.azure.com`, `.git`
+    /// and a trailing `/` stripped, segments re-encoded.
     pub url: String,
+    pub key: RepoKey,
+    pub shape: Shape,
 }
 
-/// Lower-cases the host, drops `:443`, and unifies the ADO legacy alias
-/// `<org>.visualstudio.com` into `dev.azure.com` (returning the org it named).
-fn canonical_host(kind: ForgeKind, host: &str) -> (String, Option<String>) {
-    let mut host = host.to_ascii_lowercase();
-    if let Some(bare) = host.strip_suffix(":443") {
-        host = bare.to_owned();
-    }
-    if kind == ForgeKind::AzureDevops {
-        if let Some(org) = host.strip_suffix(".visualstudio.com") {
-            if !org.is_empty() && !org.contains('.') {
-                let org = org.to_owned();
-                return ("dev.azure.com".to_owned(), Some(org));
-            }
-        }
-    }
-    (host, None)
-}
+/// Segments that, after the first two, mark a browse URL rather than a repo.
+const BROWSE: [&str; 8] = [
+    "tree",
+    "blob",
+    "src",
+    "commit",
+    "commits",
+    "merge_requests",
+    "pulls",
+    "issues",
+];
 
 /// Percent-decodes one path segment; `None` when it is not clean UTF-8 or
-/// decodes to something that is not a plain segment (`/`, `\`, `%`, control).
+/// decodes to something that is not a plain segment.
 fn decode_segment(raw: &str) -> Option<String> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -255,21 +240,37 @@ fn decode_segment(raw: &str) -> Option<String> {
         }
     }
     let decoded = String::from_utf8(out).ok()?;
-    if decoded
-        .chars()
-        .any(|c| c.is_control() || matches!(c, '/' | '\\' | '%'))
-    {
-        return None;
+    let plain = decoded.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '.' | '_' | '-' | '~' | ' ')
+            || (!c.is_ascii() && c.is_alphanumeric())
+    });
+    let ok = plain
+        && !decoded.is_empty()
+        && !decoded.starts_with(['-', ' '])
+        && !decoded.ends_with(['.', ' '])
+        && decoded != "."
+        && decoded != "..";
+    ok.then_some(decoded)
+}
+
+/// Re-encodes a decoded segment: RFC 3986 unreserved bytes stay, the rest
+/// become `%XX`.
+fn encode_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for b in segment.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
     }
-    (safe_segment(&decoded) && !decoded.ends_with('.')).then_some(decoded)
+    out
 }
 
-struct Parsed {
-    host: String,
-    segments: Vec<String>,
-}
-
-fn parse_https(url: &str) -> Result<Parsed, LinkRefusal> {
+/// `(host, segments)` of an `https://` link, `.git` stripped from the last
+/// segment. The host is lower-cased with `:443` dropped.
+fn parse_https(url: &str) -> Result<(String, Vec<String>), LinkRefusal> {
     let Some((scheme, rest)) = url.split_once("://") else {
         return Err(LinkRefusal::UnsupportedScheme);
     };
@@ -292,6 +293,15 @@ fn parse_https(url: &str) -> Result<Parsed, LinkRefusal> {
     if authority.contains('%') || authority.contains('@') || !valid_host(authority) {
         return Err(LinkRefusal::Malformed);
     }
+    if let Some((_, port)) = authority.split_once(':') {
+        if !port.parse::<u16>().is_ok_and(|p| p > 0) {
+            return Err(LinkRefusal::Malformed);
+        }
+    }
+    let mut host = authority.to_ascii_lowercase();
+    if let Some(bare) = host.strip_suffix(":443") {
+        host = bare.to_owned();
+    }
     let path = path.strip_suffix('/').unwrap_or(path);
     let mut segments = Vec::new();
     for raw in path.split('/') {
@@ -299,160 +309,111 @@ fn parse_https(url: &str) -> Result<Parsed, LinkRefusal> {
     }
     let last = segments.last_mut().ok_or(LinkRefusal::Malformed)?;
     if let Some(stem) = last.strip_suffix(".git") {
-        if !safe_segment(stem) || stem.ends_with('.') || stem.ends_with(".git") {
+        if decode_segment(stem).is_none() || stem.ends_with(".git") {
             return Err(LinkRefusal::Malformed);
         }
         *last = stem.to_owned();
     }
-    Ok(Parsed {
-        host: authority.to_owned(),
-        segments,
-    })
+    Ok((host, segments))
 }
 
-struct Located {
-    host: String,
-    scope: String,
-    repo: String,
-    url: String,
+/// The org a `<org>.visualstudio.com` host names, if it is one.
+fn visualstudio_org(host: &str) -> Option<&str> {
+    let org = host.strip_suffix(".visualstudio.com")?;
+    (!org.is_empty() && !org.contains('.') && !org.contains(':') && org != "vs-ssh").then_some(org)
 }
 
-/// Interprets the path under `source`'s forge; `None` when the host differs or
-/// the shape is not that forge's repo URL.
-fn locate(source: &Source, parsed: &Parsed) -> Option<Located> {
-    let kind = source.forge.kind;
-    let (link_host, legacy_org) = canonical_host(kind, &parsed.host);
-    let (source_host, source_legacy_org) = canonical_host(kind, &source.forge.host);
-    if link_host != source_host {
-        return None;
-    }
-    let segs = &parsed.segments;
-    let (scope, repo, path) = match kind {
-        ForgeKind::AzureDevops => {
-            let rest: &[String] = match (&legacy_org, segs.as_slice()) {
-                (None, [_org, rest @ ..]) => rest,
-                (Some(_), [first, rest @ ..]) if first == "DefaultCollection" => rest,
-                (Some(_), rest) => rest,
-                _ => return None,
-            };
-            let org = match &legacy_org {
-                Some(org) => org.clone(),
-                None => segs[0].clone(),
-            };
-            let [project, git, repo] = rest else {
-                return None;
-            };
-            if git != "_git" {
-                return None;
-            }
-            // A legacy-host source names its org in the host; its scope must
-            // agree.
-            let source_org = source.scope.split('/').next().unwrap_or_default();
-            if let Some(host_org) = &source_legacy_org {
-                if !host_org.eq_ignore_ascii_case(source_org) {
-                    return None;
-                }
-            }
-            let source_project = source.scope.split('/').nth(1);
-            if !org.eq_ignore_ascii_case(source_org) || source_project.is_some_and(|p| p != project)
-            {
-                return None;
-            }
-            (
-                format!("{org}/{project}"),
-                repo.clone(),
-                format!("{org}/{project}/_git/{repo}"),
-            )
-        }
-        ForgeKind::Github | ForgeKind::Gitlab | ForgeKind::Gitea => {
-            if segs.len() < 2 || (kind != ForgeKind::Gitlab && segs.len() != 2) {
-                return None;
-            }
-            let (scope_segs, repo) = segs.split_at(segs.len() - 1);
-            let scope = scope_segs.join("/");
-            if scope != source.scope {
-                return None;
-            }
-            (scope, repo[0].clone(), segs.join("/"))
-        }
-    };
-    Some(Located {
-        url: format!("https://{link_host}/{path}"),
-        host: link_host,
-        scope,
-        repo,
-    })
-}
-
-/// The client-code sources bound to `engagement`, spelled
-/// `<ours-source-id>/<repo-name>`.
-pub fn bound_sources<'a>(config: &'a HubConfig, engagement: &str) -> Vec<&'a Source> {
-    config
-        .sources
+/// Applies the source-free shape rule; returns the (possibly unified) host,
+/// segments and shape.
+fn shape_of(host: String, segs: Vec<String>) -> Result<(String, Vec<String>, Shape), LinkRefusal> {
+    let malformed = Err(LinkRefusal::Malformed);
+    let git_at: Vec<usize> = segs
         .iter()
-        .filter(|s| s.role == Role::ClientCode && s.engagement.as_deref() == Some(engagement))
-        .collect()
+        .enumerate()
+        .filter(|(_, s)| s.eq_ignore_ascii_case("_git"))
+        .map(|(i, _)| i)
+        .collect();
+    let ado_host = host == "dev.azure.com" || visualstudio_org(&host).is_some();
+    if git_at.is_empty() {
+        if ado_host {
+            // Azure DevOps Services repos always carry `_git`.
+            return malformed;
+        }
+        let ok = if host == "github.com" {
+            segs.len() == 2
+        } else {
+            segs.len() >= 2
+                && !segs.iter().any(|s| s == "-")
+                && !segs[2..].iter().any(|s| BROWSE.contains(&s.as_str()))
+        };
+        return if ok {
+            Ok((host, segs, Shape::Path))
+        } else {
+            malformed
+        };
+    }
+    // Exactly one `_git`, spelled exactly, directly before the repo.
+    if git_at.len() != 1 || segs[git_at[0]] != "_git" || git_at[0] + 2 != segs.len() {
+        return malformed;
+    }
+    if host == "dev.azure.com" {
+        // <org>/<project>/_git/<repo>
+        return if segs.len() == 4 {
+            Ok((host, segs, Shape::Ado))
+        } else {
+            malformed
+        };
+    }
+    if let Some(org) = visualstudio_org(&host) {
+        // [DefaultCollection/]<project>/_git/<repo>
+        let mut rest = segs.clone();
+        if rest.len() == 4 && rest[0].eq_ignore_ascii_case("DefaultCollection") {
+            rest.remove(0);
+        }
+        if rest.len() != 3 {
+            return malformed;
+        }
+        rest.insert(0, org.to_owned());
+        return Ok(("dev.azure.com".to_owned(), rest, Shape::Ado));
+    }
+    if host == "github.com" {
+        return malformed;
+    }
+    // Azure DevOps Server: <prefix…>/<collection>/<project>/_git/<repo>.
+    if segs.len() >= 4 {
+        Ok((host, segs, Shape::Ado))
+    } else {
+        malformed
+    }
 }
 
-/// Validates one marker link (`code` or `client_shared`) against the sources bound to the engagement.
-/// The first bound source (config order) that accepts it is recorded.
-pub fn validate_marker_link(url: &str, bound: &[&Source]) -> Result<CodeLink, LinkRefusal> {
-    let parsed = parse_https(url)?;
-    for source in bound {
-        if source.role != Role::ClientCode {
-            continue;
-        }
-        if let Some(found) = locate(source, &parsed) {
-            return Ok(CodeLink {
-                forge: source.forge.kind,
-                host: found.host,
-                scope: found.scope,
-                repo: found.repo,
-                source_id: source.id.clone(),
-                url: found.url,
-            });
-        }
-    }
-    Err(LinkRefusal::Unbound)
+/// Validates one marker link (`code` or `client_shared`) by shape alone.
+pub fn validate_marker_link(url: &str) -> Result<CodeLink, LinkRefusal> {
+    let (host, segs) = parse_https(url)?;
+    let (host, segs, shape) = shape_of(host, segs)?;
+    let path: Vec<String> = segs.iter().map(|s| encode_segment(s)).collect();
+    let url = format!("https://{host}/{}", path.join("/"));
+    let key = repo_key::canonicalize(&url).map_err(|_| LinkRefusal::Malformed)?;
+    Ok(CodeLink { url, key, shape })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hub_sync::config::{ForgeRef, Match};
 
-    fn src(id: &str, kind: ForgeKind, host: &str, scope: &str) -> Source {
-        Source {
-            id: id.to_owned(),
-            forge: ForgeRef {
-                kind,
-                host: host.to_owned(),
-            },
-            scope: scope.to_owned(),
-            account: "me".to_owned(),
-            role: Role::ClientCode,
-            match_rule: Match::None,
-            tier: Tier::Engagement,
-            engagement: Some("o/eng".to_owned()),
-        }
+    fn ok(url: &str) -> CodeLink {
+        validate_marker_link(url).unwrap_or_else(|e| panic!("{e} for {url}"))
     }
 
-    fn ok(url: &str, sources: &[Source]) -> CodeLink {
-        let bound: Vec<&Source> = sources.iter().collect();
-        validate_marker_link(url, &bound).unwrap_or_else(|e| panic!("{e} for {url}"))
+    fn refused(url: &str) -> LinkRefusal {
+        let r = validate_marker_link(url).expect_err(url);
+        // No refusal carries link text.
+        assert!(!format!("{r} {r:?}").contains("://"), "{url}");
+        r
     }
 
-    fn refused(url: &str, sources: &[Source]) -> LinkRefusal {
-        let bound: Vec<&Source> = sources.iter().collect();
-        validate_marker_link(url, &bound).expect_err(url)
-    }
-
-    fn gh() -> Vec<Source> {
-        vec![src("c", ForgeKind::Github, "github.com", "acme")]
-    }
-
-    fn ado(scope: &str) -> Vec<Source> {
-        vec![src("a", ForgeKind::AzureDevops, "dev.azure.com", scope)]
+    fn malformed(url: &str) {
+        assert_eq!(refused(url), LinkRefusal::Malformed, "{url}");
     }
 
     #[test]
@@ -511,10 +472,8 @@ mod tests {
 
     #[test]
     fn only_engagement_markers_are_followed() {
-        let sources = gh();
-        let bound: Vec<&Source> = sources.iter().collect();
         let m = parse_marker(
-            r#"{"code":["https://github.com/acme/a","ssh://git@github.com/acme/b"],"client_shared":["https://github.com/acme/c","https://github.com/other/d"]}"#,
+            r#"{"code":["https://github.com/acme/a","ssh://git@github.com/acme/b"],"client_shared":["https://github.com/acme/c","https://github.com/acme/d/tree/main"]}"#,
         )
         .unwrap();
         for (src, eff) in [
@@ -523,34 +482,33 @@ mod tests {
             (Tier::Restricted, Tier::Restricted),
             (Tier::Engagement, Tier::Restricted),
         ] {
-            assert_eq!(followable(src, eff, &m, &bound), Followable::default());
+            assert_eq!(followable(src, eff, &m), Followable::default());
         }
-        let f = followable(Tier::Engagement, Tier::Engagement, &m, &bound);
+        let f = followable(Tier::Engagement, Tier::Engagement, &m);
         assert_eq!(f.code.len(), 1);
-        assert_eq!(f.code[0].repo, "a");
+        assert_eq!(f.code[0].url, "https://github.com/acme/a");
         assert_eq!(f.client_shared.len(), 1);
-        assert_eq!(f.client_shared[0].repo, "c");
+        assert_eq!(f.client_shared[0].url, "https://github.com/acme/c");
         assert_eq!(
             f.refused,
-            [LinkRefusal::UnsupportedScheme, LinkRefusal::Unbound]
+            [LinkRefusal::UnsupportedScheme, LinkRefusal::Malformed]
         );
     }
 
     #[test]
     fn client_shared_refusals_match_code_rules() {
-        let sources = gh();
-        let bound: Vec<&Source> = sources.iter().collect();
         for url in [
             "git@github.com:acme/r.git",
             "https://u:p@github.com/acme/r",
             "file:///srv/r",
             "https://github.com/acme/..git",
+            "https://github.com/acme/r/blob/main/x",
         ] {
             let m = Marker {
                 client_shared: vec![url.to_owned()],
                 ..Marker::default()
             };
-            let f = followable(Tier::Engagement, Tier::Engagement, &m, &bound);
+            let f = followable(Tier::Engagement, Tier::Engagement, &m);
             assert!(f.client_shared.is_empty() && f.code.is_empty(), "{url}");
             assert_eq!(f.refused.len(), 1, "{url}");
         }
@@ -573,8 +531,7 @@ mod tests {
 
     #[test]
     fn github_forms_normalize_equal() {
-        let s = gh();
-        let base = ok("https://github.com/acme/repo", &s);
+        let base = ok("https://github.com/acme/repo");
         for url in [
             "https://github.com/acme/repo.git",
             "https://github.com/acme/repo/",
@@ -584,102 +541,117 @@ mod tests {
             "https://github.com:443/acme/repo",
             "https://github.com/acme/%72epo",
         ] {
-            assert_eq!(ok(url, &s), base, "{url}");
+            assert_eq!(ok(url), base, "{url}");
         }
         assert_eq!(base.url, "https://github.com/acme/repo");
-        assert_eq!(base.scope, "acme");
-        assert_eq!(base.repo, "repo");
-        assert_eq!(base.source_id, "c");
+        assert_eq!(base.shape, Shape::Path);
+        assert_eq!(
+            base.key,
+            repo_key::canonicalize("git@github.com:acme/repo.git").unwrap()
+        );
+        // Case differs in the URL but not in the key.
+        let upper = ok("https://github.com/Acme/Repo");
+        assert_eq!(upper.url, "https://github.com/Acme/Repo");
+        assert_eq!(upper.key, base.key);
     }
 
     #[test]
-    fn ghe_host_and_port_must_match() {
-        let s = vec![src("g", ForgeKind::Github, "ghe.example.com:8443", "acme")];
-        ok("https://GHE.example.com:8443/acme/r", &s);
-        assert_eq!(
-            refused("https://ghe.example.com/acme/r", &s),
-            LinkRefusal::Unbound
-        );
-        assert_eq!(
-            refused("https://github.com/acme/r", &gh_other()),
-            LinkRefusal::Unbound
-        );
-    }
-
-    fn gh_other() -> Vec<Source> {
-        vec![src("g", ForgeKind::Github, "ghe.example.com", "acme")]
-    }
-
-    #[test]
-    fn ado_aliases_are_one_forge() {
-        for scope in ["acme", "acme/proj"] {
-            let s = ado(scope);
-            let a = ok("https://dev.azure.com/acme/proj/_git/repo", &s);
-            let b = ok("https://acme.visualstudio.com/proj/_git/repo", &s);
-            let c = ok(
-                "https://ACME.visualstudio.com/DefaultCollection/proj/_git/repo.git/",
-                &s,
-            );
-            assert_eq!(a, b);
-            assert_eq!(a, c);
-            assert_eq!(a.url, "https://dev.azure.com/acme/proj/_git/repo");
-            assert_eq!(a.scope, "acme/proj");
+    fn github_is_exactly_owner_and_repo() {
+        for url in [
+            "https://github.com/acme",
+            "https://github.com/acme/repo/tree/main",
+            "https://github.com/acme/repo/pulls",
+            "https://github.com/acme/repo/extra",
+            "https://github.com/acme/proj/_git/r",
+        ] {
+            malformed(url);
         }
-        // Mixed-case org over the path equals the folded legacy host.
-        let s = ado("Acme");
-        assert_eq!(
-            ok("https://dev.azure.com/Acme/p/_git/r", &s).repo,
-            ok("https://acme.visualstudio.com/p/_git/r", &s).repo
-        );
     }
 
     #[test]
-    fn ado_legacy_host_source_agrees_with_dev_azure() {
-        let s = vec![src(
-            "a",
-            ForgeKind::AzureDevops,
-            "acme.visualstudio.com",
-            "acme/proj",
-        )];
-        ok("https://dev.azure.com/acme/proj/_git/r", &s);
-        ok("https://acme.visualstudio.com/proj/_git/r", &s);
-        let bad = vec![src(
-            "a",
-            ForgeKind::AzureDevops,
-            "acme.visualstudio.com",
-            "other/proj",
-        )];
-        assert_eq!(
-            refused("https://dev.azure.com/other/proj/_git/r", &bad),
-            LinkRefusal::Unbound
-        );
+    fn other_hosts_take_nested_paths_but_not_browse_urls() {
+        let l = ok("https://gitlab.com/grp/sub/proj.git");
+        assert_eq!(l.url, "https://gitlab.com/grp/sub/proj");
+        assert_eq!(l.shape, Shape::Path);
+        assert_eq!(l.key.path, "grp/sub/proj");
+        let t = ok("https://git.example.org/own/r");
+        assert_eq!(t.key.host, "git.example.org");
+        // A non-default port is kept in the URL and dropped from the key.
+        let p = ok("https://GHE.example.com:8443/acme/r");
+        assert_eq!(p.url, "https://ghe.example.com:8443/acme/r");
+        assert_eq!(p.key.host, "ghe.example.com");
+        // `tree` etc. as the first two segments are names, not browse paths.
+        ok("https://gitlab.example.com/tree/src");
+        for url in [
+            "https://gitlab.com/grp",
+            "https://gitlab.com/grp/app/-/tree/main",
+            "https://gitlab.com/grp/app/-/merge_requests/3",
+            "https://gitlab.com/grp/app/merge_requests",
+            "https://git.example.org/own/r/src/branch/main",
+            "https://git.example.org/own/r/commit/abc",
+            "https://git.example.org/own/r/commits",
+            "https://git.example.org/own/r/issues",
+            "https://git.example.org/own/r/blob/main/x",
+            "https://git.example.org/own/r/pulls",
+        ] {
+            malformed(url);
+        }
     }
 
     #[test]
-    fn ado_scope_binding() {
-        let s = ado("acme/proj");
+    fn ado_aliases_are_one_shape() {
+        let a = ok("https://dev.azure.com/acme/proj/_git/repo");
+        assert_eq!(a.shape, Shape::Ado);
+        assert_eq!(a.url, "https://dev.azure.com/acme/proj/_git/repo");
+        for url in [
+            "https://acme.visualstudio.com/proj/_git/repo",
+            "https://ACME.visualstudio.com/DefaultCollection/proj/_git/repo.git/",
+            "https://acme.visualstudio.com/defaultcollection/proj/_git/repo",
+        ] {
+            let b = ok(url);
+            assert_eq!(b, a, "{url}");
+        }
         assert_eq!(
-            refused("https://dev.azure.com/acme/other/_git/r", &s),
-            LinkRefusal::Unbound
+            a.key,
+            repo_key::canonicalize("git@ssh.dev.azure.com:v3/acme/proj/repo").unwrap()
         );
-        assert_eq!(
-            refused("https://dev.azure.com/evil/proj/_git/r", &s),
-            LinkRefusal::Unbound
-        );
-        // Project-less, extra-segment and non-`_git` shapes are ambiguous.
+        // Spaces in a project name are re-encoded.
+        let s = ok("https://dev.azure.com/acme/My%20Project/_git/r");
+        assert_eq!(s.url, "https://dev.azure.com/acme/My%20Project/_git/r");
+        assert_eq!(s.key.path, "acme/my project/_git/r");
+    }
+
+    #[test]
+    fn ado_server_takes_a_prefix() {
+        let l = ok("https://tfs.acme.com/tfs/Coll/Proj/_git/Repo");
+        assert_eq!(l.shape, Shape::Ado);
+        assert_eq!(l.key.path, "tfs/coll/proj/_git/repo");
+        ok("https://ado.acme.com/Coll/Proj/_git/Repo");
+    }
+
+    #[test]
+    fn malformed_ado_paths_are_refused() {
         for url in [
             "https://dev.azure.com/acme/_git/r",
             "https://dev.azure.com/acme/proj/_git/r/extra",
+            "https://dev.azure.com/x/acme/proj/_git/r",
             "https://dev.azure.com/acme/proj/repo",
             "https://dev.azure.com/acme/proj/_GIT/r",
+            "https://dev.azure.com/acme/proj/_git",
+            "https://dev.azure.com/acme/_git/_git/r",
+            "https://acme.visualstudio.com/_git/r",
+            "https://acme.visualstudio.com/Other/proj/_git/r",
+            "https://acme.visualstudio.com/proj/repo",
+            "https://tfs.acme.com/Proj/_git/Repo",
+            "https://tfs.acme.com/tfs/Coll/Proj/_git/Repo/x",
+            "https://tfs.acme.com/_git/Coll/Proj/_git/Repo",
         ] {
-            assert_eq!(refused(url, &s), LinkRefusal::Unbound, "{url}");
+            malformed(url);
         }
     }
 
     #[test]
     fn refuses_every_non_https_form() {
-        let s = gh();
         for url in [
             "ssh://git@github.com/acme/repo.git",
             "git@github.com:acme/repo.git",
@@ -698,40 +670,32 @@ mod tests {
             "C:\\repo",
             "",
         ] {
-            assert_eq!(refused(url, &s), LinkRefusal::UnsupportedScheme, "{url}");
+            assert_eq!(refused(url), LinkRefusal::UnsupportedScheme, "{url}");
         }
-        assert_eq!(
-            refused("ssh.dev.azure.com:v3/acme/proj/repo", &ado("acme")),
-            LinkRefusal::UnsupportedScheme
-        );
     }
 
     #[test]
     fn refuses_userinfo_without_echoing_it() {
-        let s = gh();
         for url in [
             "https://user:hunter2@github.com/acme/repo",
             "https://tok@github.com/acme/repo",
             "https://@github.com/acme/repo",
             "https://acme@dev.azure.com/acme/p/_git/r",
         ] {
-            let r = refused(url, &s);
+            let r = refused(url);
             assert_eq!(r, LinkRefusal::Userinfo, "{url}");
-            assert!(!r.to_string().contains("hunter2"));
+            assert!(!format!("{r} {r:?}").contains("hunter2"));
         }
     }
 
     #[test]
     fn refuses_ambiguous_and_hostile_shapes() {
-        let s = gh();
         for url in [
             "https://github.com",
             "https://github.com/",
-            "https://github.com/acme",
             "https://github.com/acme/",
             "https://github.com//acme/repo",
             "https://github.com/acme//repo",
-            "https://github.com/acme/repo/tree/main",
             "https://github.com/acme/repo?x=1",
             "https://github.com/acme/repo#frag",
             "https://github.com/acme/repo\\x",
@@ -739,15 +703,21 @@ mod tests {
             "https://github.com/acme/repo\n",
             "https://github.com/acme/%2e%2e",
             "https://github.com/acme/..",
+            "https://github.com/acme/.",
             "https://github.com/acme/%2Frepo",
             "https://github.com/acme/re%5Cpo",
+            "https://github.com/acme/re%25po",
             "https://github.com/acme/%252e",
             "https://github.com/acme/%zz",
             "https://github.com/acme/%ff",
             "https://github.com/acme/%00",
+            "https://github.com/acme/%20repo",
+            "https://github.com/acme/repo%20",
+            "https://github.com/acme/re%3Apo",
             "https://github.com/acme/.git",
             "https://github.com/acme/repo.git.git",
             "https://github.com/-acme/repo",
+            "https://github.com/acme/-",
             "https://github.com%2eevil.com/acme/repo",
             "https://github.com:/acme/repo",
             "https://github.com:99999/acme/repo",
@@ -759,85 +729,21 @@ mod tests {
             "https://github.com/acme/a.",
             "https://github.com/acme/a..git",
         ] {
-            let r = refused(url, &s);
-            assert!(
-                matches!(r, LinkRefusal::Malformed | LinkRefusal::Unbound),
-                "{url}: {r}"
-            );
+            malformed(url);
         }
-        // No `/` after the host at all.
-        assert_eq!(refused("https://github.com", &s), LinkRefusal::Malformed);
         let long = format!("https://github.com/acme/{}", "a".repeat(MAX_URL_LEN));
-        assert_eq!(refused(&long, &s), LinkRefusal::Malformed);
+        malformed(&long);
     }
 
     #[test]
-    fn unbound_host_org_or_no_sources() {
-        let s = gh();
-        assert_eq!(
-            refused("https://github.com/other/repo", &s),
-            LinkRefusal::Unbound
-        );
-        assert_eq!(
-            refused("https://gitlab.com/acme/repo", &s),
-            LinkRefusal::Unbound
-        );
-        assert_eq!(
-            refused("https://github.com/Acme/repo", &s),
-            LinkRefusal::Unbound
-        );
-        assert_eq!(
-            validate_marker_link("https://github.com/acme/r", &[]),
-            Err(LinkRefusal::Unbound)
-        );
-    }
-
-    #[test]
-    fn gitlab_subgroups_and_gitea() {
-        let s = vec![src("l", ForgeKind::Gitlab, "gitlab.com", "grp/sub")];
-        let l = ok("https://gitlab.com/grp/sub/proj.git", &s);
-        assert_eq!((l.scope.as_str(), l.repo.as_str()), ("grp/sub", "proj"));
-        assert_eq!(
-            refused("https://gitlab.com/grp/other/proj", &s),
-            LinkRefusal::Unbound
-        );
-        let t = vec![src("t", ForgeKind::Gitea, "git.example.org", "own")];
-        ok("https://git.example.org/own/r", &t);
-        assert_eq!(
-            refused("https://git.example.org/own/r/x", &t),
-            LinkRefusal::Unbound
-        );
-    }
-
-    #[test]
-    fn only_client_code_sources_bind() {
-        let mut ours = src("o", ForgeKind::Github, "github.com", "acme");
-        ours.role = Role::Ours;
-        ours.engagement = None;
-        assert_eq!(
-            refused("https://github.com/acme/r", &[ours.clone()]),
-            LinkRefusal::Unbound
-        );
-        let other = {
-            let mut s = src("x", ForgeKind::Github, "github.com", "acme");
-            s.engagement = Some("o/other".to_owned());
-            s
-        };
-        let cfg = HubConfig {
-            sources: vec![
-                ours,
-                other,
-                src("c", ForgeKind::Github, "github.com", "acme"),
-            ],
-            ..HubConfig::default()
-        };
-        let bound = bound_sources(&cfg, "o/eng");
-        assert_eq!(bound.len(), 1);
-        assert_eq!(ok_with(&bound, "https://github.com/acme/r").source_id, "c");
-        assert!(bound_sources(&cfg, "none").is_empty());
-    }
-
-    fn ok_with(bound: &[&Source], url: &str) -> CodeLink {
-        validate_marker_link(url, bound).unwrap()
+    fn any_owner_is_accepted_without_a_source() {
+        // Source-free: the shape alone decides; consent is per binding.
+        for url in [
+            "https://github.com/other/repo",
+            "https://gitlab.com/acme/repo",
+            "https://bitbucket.org/acme/repo",
+        ] {
+            ok(url);
+        }
     }
 }
