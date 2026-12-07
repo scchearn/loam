@@ -586,6 +586,12 @@ fn live_engagement(entry: &super::registry::Entry) -> bool {
     entry.tier == Tier::Engagement && entry.state != State::Revoked
 }
 
+/// An engagement hub revoked (in 1.3.x or since) and not yet pruned: its
+/// `code/.tmp-*` would block `--prune` as nested clones.
+fn revoked_engagement(entry: &super::registry::Entry) -> bool {
+    entry.tier == Tier::Engagement && entry.state == State::Revoked
+}
+
 /// A real directory (not a symlink).
 fn real_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
@@ -669,6 +675,12 @@ pub fn migrate_map(clone_root: &Path, registry: &Registry, map: &mut CloneMap) -
             }
         }
         if !live_engagement(entry) {
+            if revoked_engagement(entry)
+                && code.is_some()
+                && !super::revoke::code_tmp_dirs(Path::new(&entry.path)).is_empty()
+            {
+                found_legacy = true;
+            }
             continue;
         }
         let hub = map.hubs.entry(entry.collection.clone()).or_default();
@@ -770,6 +782,17 @@ pub fn migrate(
             }
         }
         hub.migrated = true;
+    }
+    // A hub already revoked keeps no clone-map hub entry (so no marker), but
+    // its leftover `code/.tmp-*` would make `--prune` refuse it as a nested
+    // clone forever: remove them each run (idempotent, guarded the same way).
+    for entry in registry.entries.iter().filter(|e| revoked_engagement(e)) {
+        if entry.path_is_under(clone_root) {
+            let (removed, failed) = super::revoke::remove_code_tmp(Path::new(&entry.path));
+            let text = |p: PathBuf| p.to_string_lossy().into_owned();
+            out.tmp_removed.extend(removed.into_iter().map(text));
+            out.tmp_failed.extend(failed.into_iter().map(text));
+        }
     }
     if *map != before {
         map.save(lock, map_path, now).map_err(MigrationError::Map)?;

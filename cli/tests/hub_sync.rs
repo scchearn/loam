@@ -5194,6 +5194,54 @@ fn migration_waits_for_a_readable_clone_map_and_keeps_revoked_records() {
     assert!(text.contains("\"code_links\":[{"), "{text}");
 }
 
+#[test]
+fn migration_clears_tmp_from_a_hub_revoked_before_the_upgrade() {
+    // A 1.3.x hub revoked and awaiting `--prune`: its `code/.tmp-*` would
+    // block the prune as a nested clone forever, so it goes too; its
+    // `code/<dir>` clones stay byte-identical and are never reported.
+    let l = legacy_world();
+    let hubs = l.w.root.join("config/hubs");
+    let reg_path = hubs.join("registry.json");
+    let map_path = hubs.join(clones::FILE_NAME);
+    let mut reg = Registry::load(&reg_path).unwrap();
+    reg.entries[0].state = State::Revoked;
+    let mut map = CloneMap::load(&map_path).unwrap();
+    let (app_before, old_before) = (snapshot(&l.app), snapshot(&l.old));
+    let lock = SyncLock::acquire(&hubs, now()).unwrap();
+    let m = engagement::migrate(
+        &l.w.root.join("clones"),
+        &lock,
+        &mut reg,
+        &reg_path,
+        &mut map,
+        &map_path,
+        now(),
+    )
+    .unwrap();
+    assert!(!l.tmp.exists());
+    assert_eq!(m.tmp_removed.len(), 1);
+    assert!(m.tmp_failed.is_empty());
+    assert!(m.legacy.is_empty());
+    assert!(m.runtime_repoint);
+    assert_eq!(snapshot(&l.app), app_before);
+    assert_eq!(snapshot(&l.old), old_before);
+    assert!(!map.hubs.contains_key(&l.col));
+    let back = Registry::load(&reg_path).unwrap();
+    assert!(back.entries[0].pending_links.is_empty() && back.entries[0].code_links.is_empty());
+    // Idempotent: a second pass finds nothing to do.
+    let again = engagement::migrate(
+        &l.w.root.join("clones"),
+        &lock,
+        &mut reg,
+        &reg_path,
+        &mut map,
+        &map_path,
+        now(),
+    )
+    .unwrap();
+    assert_eq!(again, engagement::Migration::default());
+}
+
 #[cfg(unix)]
 #[test]
 fn migration_never_deletes_through_a_symlink() {
