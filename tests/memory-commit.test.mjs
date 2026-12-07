@@ -447,6 +447,22 @@ test('isHubWorkspace: bound and candidate engagement clones count, released ones
     assert.equal(await isEngagementClone(ws.root, { env, platform: 'linux' }), ws.root.toUpperCase() === ws.root);
     await writeCloneMap(configDir, { records: [[spelled, 'bound']] });
     assert.equal(await isEngagementClone(ws.root, { env, platform: 'linux' }), true);
+    // Windows verbatim spellings fold to the plain drive and UNC forms.
+    for (const [stored, top] of [['\\\\?\\C:\\Work\\App', 'C:/work/app'], ['\\\\?\\UNC\\srv\\share\\app', '\\\\srv\\share\\app']]) {
+      await writeCloneMap(configDir, { records: [[stored, 'bound']] });
+      assert.equal(await isEngagementClone(top, { env, platform: 'win32' }), true, stored);
+    }
+    // A nested repo inside a clone is inside the client's tree; a sibling with a shared prefix is not.
+    await writeCloneMap(configDir, { records: [[ws.root, 'bound']] });
+    assert.equal(await isEngagementClone(join(ws.root, 'vendor', 'lib'), { env }), true, 'nested repo');
+    assert.equal(await isEngagementClone(`${ws.root}-sibling`, { env }), false, 'shared-prefix sibling');
+    // An unknown state (a later runtime's) or a malformed record fails closed.
+    await writeCloneMap(configDir, { records: [[ws.root, 'bound_missing']] });
+    assert.equal(await isHubWorkspace(ws.root, { env }), true, 'unknown state');
+    for (const records of [[null], [{ state: 'bound' }], [{ state: 'bound', path: '' }]]) {
+      await writeCloneMap(configDir, { text: JSON.stringify({ schema: '1', records }) });
+      assert.equal(await isEngagementClone(join(ws.root, '..', 'elsewhere'), { env }), true, JSON.stringify(records));
+    }
   });
 });
 

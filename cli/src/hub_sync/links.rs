@@ -333,18 +333,23 @@ fn shape_of(host: String, segs: Vec<String>) -> Result<(String, Vec<String>, Sha
         .filter(|(_, s)| s.eq_ignore_ascii_case("_git"))
         .map(|(i, _)| i)
         .collect();
-    let ado_host = host == "dev.azure.com" || visualstudio_org(&host).is_some();
+    // Host classes ignore a non-default port: `github.com:8443` is still
+    // github.com to the shape rule (the key drops the port anyway).
+    let bare = host.split(':').next().unwrap_or_default();
+    let ado_host = bare == "dev.azure.com" || visualstudio_org(bare).is_some();
     if git_at.is_empty() {
         if ado_host {
             // Azure DevOps Services repos always carry `_git`.
             return malformed;
         }
-        let ok = if host == "github.com" {
+        let ok = if bare == "github.com" {
             segs.len() == 2
         } else {
             segs.len() >= 2
                 && !segs.iter().any(|s| s == "-")
-                && !segs[2..].iter().any(|s| BROWSE.contains(&s.as_str()))
+                && !segs[2..]
+                    .iter()
+                    .any(|s| BROWSE.iter().any(|b| s.eq_ignore_ascii_case(b)))
         };
         return if ok {
             Ok((host, segs, Shape::Path))
@@ -356,15 +361,15 @@ fn shape_of(host: String, segs: Vec<String>) -> Result<(String, Vec<String>, Sha
     if git_at.len() != 1 || segs[git_at[0]] != "_git" || git_at[0] + 2 != segs.len() {
         return malformed;
     }
-    if host == "dev.azure.com" {
+    if bare == "dev.azure.com" {
         // <org>/<project>/_git/<repo>
         return if segs.len() == 4 {
-            Ok((host, segs, Shape::Ado))
+            Ok(("dev.azure.com".to_owned(), segs, Shape::Ado))
         } else {
             malformed
         };
     }
-    if let Some(org) = visualstudio_org(&host) {
+    if let Some(org) = visualstudio_org(bare) {
         // [DefaultCollection/]<project>/_git/<repo>
         let mut rest = segs.clone();
         if rest.len() == 4 && rest[0].eq_ignore_ascii_case("DefaultCollection") {
@@ -376,7 +381,7 @@ fn shape_of(host: String, segs: Vec<String>) -> Result<(String, Vec<String>, Sha
         rest.insert(0, org.to_owned());
         return Ok(("dev.azure.com".to_owned(), rest, Shape::Ado));
     }
-    if host == "github.com" {
+    if bare == "github.com" {
         return malformed;
     }
     // Azure DevOps Server: <prefix…>/<collection>/<project>/_git/<repo>.
@@ -582,6 +587,19 @@ mod tests {
         assert_eq!(p.key.host, "ghe.example.com");
         // `tree` etc. as the first two segments are names, not browse paths.
         ok("https://gitlab.example.com/tree/src");
+        // Host classes ignore a port; browse segments compare case-insensitively.
+        for url in [
+            "https://github.com:8443/acme/app/extra",
+            "https://dev.azure.com:8443/o/r",
+            "https://o.visualstudio.com:8443/p/r",
+            "https://git.example.org/own/r/Tree/main",
+            "https://git.example.org/own/r/PULLS",
+        ] {
+            malformed(url);
+        }
+        let ado = ok("https://o.visualstudio.com:8443/p/_git/r");
+        assert_eq!(ado.key.host, "dev.azure.com");
+        assert_eq!(ado.key.path, "o/p/_git/r");
         for url in [
             "https://gitlab.com/grp",
             "https://gitlab.com/grp/app/-/tree/main",
