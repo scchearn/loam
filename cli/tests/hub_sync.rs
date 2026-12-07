@@ -5275,3 +5275,417 @@ fn migration_never_enters_a_symlinked_code_dir() {
         fs::Permissions::from_mode(0o755),
     );
 }
+
+// ------------------------------------------------------------- hub code
+
+/// `loam hub code ...` in process, against the World's pinned config dir.
+fn hub_code(argv: &[&str]) -> Ran {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code =
+        loam::hub_sync::code_cli::execute(argv.iter().map(|a| (*a).to_owned()), &mut out, &mut err);
+    Ran {
+        code,
+        out: String::from_utf8_lossy(&out).into_owned(),
+        err: String::from_utf8_lossy(&err).into_owned(),
+    }
+}
+
+fn path_arg(p: &std::path::Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+/// An engagement hub (`hub-e`, id 42) listing `urls`, synced once so the
+/// clone map carries its list; `extra` hubs list the same urls too.
+struct CodeWorld {
+    w: World,
+    q: FakeQmd,
+    col: String,
+    hub: PathBuf,
+    _remotes: Vec<Remote>,
+}
+
+fn code_world(urls: &[&str], extra: &[(u32, &str)]) -> CodeWorld {
+    let w = World::new();
+    cli_config(&w, &[ENG_SRC]);
+    let mut hubs = vec![(42, "hub-e")];
+    hubs.extend_from_slice(extra);
+    let remotes = cli_forge(&w, &hubs);
+    for r in &remotes {
+        r.commit(&[(".loam-hub.json", &marker_with(urls))]);
+    }
+    let q = FakeQmd::default();
+    let first = cli_with(&w, &q, &[]);
+    assert_eq!(first.code, 0, "{}{}", first.out, first.err);
+    let col = collection_of(&w, 42);
+    let reg = Registry::load(&w.root.join("config/hubs/registry.json")).unwrap();
+    let hub = PathBuf::from(
+        &reg.entries
+            .iter()
+            .find(|e| e.collection == col)
+            .unwrap()
+            .path,
+    );
+    CodeWorld {
+        w,
+        q,
+        col,
+        hub,
+        _remotes: remotes,
+    }
+}
+
+fn clone_map(w: &World) -> CloneMap {
+    CloneMap::load(&w.root.join("config/hubs").join(clones::FILE_NAME)).unwrap()
+}
+
+fn bound(w: &World) -> Vec<Record> {
+    clone_map(w)
+        .records
+        .into_iter()
+        .filter(|r| r.state == RecordState::Bound)
+        .collect()
+}
+
+#[test]
+fn hub_code_add_binds_an_exact_match_and_list_redacts_unless_verbose() {
+    let c = code_world(&[CLIENT_URL], &[]);
+    let app = user_clone(
+        &c.w,
+        "work/app",
+        "https://user:secret@github.com/clientorg/app.git",
+    );
+    // A subdirectory binds its toplevel.
+    fs::create_dir_all(app.join("src")).unwrap();
+    let r = hub_code(&["add", &path_arg(&app.join("src"))]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    let b = bound(&c.w);
+    assert_eq!(b.len(), 1, "{b:?}");
+    assert_eq!(b[0].path, clones::canonical_path(&app));
+    assert_eq!(b[0].collection, c.col);
+    assert_eq!(b[0].bound_by, BoundBy::Add);
+    assert_eq!(b[0].matched, MatchKind::Exact);
+    assert_eq!(b[0].remote_name, "origin");
+    assert!(chrono::DateTime::parse_from_rfc3339(&b[0].bound_at).is_ok());
+    assert_eq!(b[0].key, repo_key::canonicalize(CLIENT_URL).unwrap());
+    // Adding again is idempotent: still one record.
+    assert_eq!(hub_code(&["add", &path_arg(&app)]).code, 0);
+    assert_eq!(bound(&c.w).len(), 1);
+
+    let path = clones::canonical_path(&app);
+    let text = hub_code(&["list"]);
+    let json = hub_code(&["list", "--json"]);
+    for r in [&r, &text, &json] {
+        assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+        for leak in [
+            "clientorg",
+            "secret",
+            "work/app",
+            "work\\app",
+            path.as_str(),
+        ] {
+            assert!(!r.out.contains(leak), "{leak} leaked: {}", r.out);
+            assert!(!r.err.contains(leak), "{leak} leaked: {}", r.err);
+        }
+    }
+    assert!(text.out.contains("bound "), "{}", text.out);
+    assert!(text.out.contains("<restricted:"), "{}", text.out);
+    let doc = loam::json::parse(&json.out).unwrap();
+    assert_eq!(
+        doc.get("migration_pending"),
+        Some(&loam::json::Value::Bool(false))
+    );
+    let rows = doc.get("records").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get("state").and_then(|v| v.as_str()), Some("bound"));
+    assert_eq!(
+        rows[0].get("bound_by").and_then(|v| v.as_str()),
+        Some("add")
+    );
+    let loud = hub_code(&["list", "--verbose"]);
+    assert!(loud.out.contains(CLIENT_URL), "{}", loud.out);
+    assert!(loud.out.contains(path.as_str()), "{}", loud.out);
+    assert!(!loud.out.contains("secret"), "{}", loud.out);
+    let loud_json = hub_code(&["list", "--json", "--verbose"]);
+    assert!(loud_json.out.contains(CLIENT_URL), "{}", loud_json.out);
+    // The clone itself is untouched.
+    assert!(app.join(".git").is_dir() && app.join("README.md").is_file());
+}
+
+#[test]
+fn hub_code_add_refuses_non_git_loam_hub_tree_config_dir_and_no_match() {
+    let c = code_world(&[CLIENT_URL], &[]);
+    let plain = c.w.root.join("home/plain");
+    fs::create_dir_all(&plain).unwrap();
+    let r = hub_code(&["add", &path_arg(&plain)]);
+    assert_eq!(r.code, 1, "{}{}", r.out, r.err);
+    assert!(r.err.contains("code_clone_not_git"), "{}", r.err);
+
+    let loamy = user_clone(&c.w, "work/loamy", CLIENT_URL);
+    fs::create_dir_all(loamy.join("wiki")).unwrap();
+    fs::write(loamy.join("wiki/index.md"), "# Index\n").unwrap();
+    let r = hub_code(&["add", &path_arg(&loamy)]);
+    assert_eq!(r.code, 1, "{}{}", r.out, r.err);
+    assert!(r.err.contains("code_clone_is_loam"), "{}", r.err);
+
+    for p in [c.hub.clone(), c.hub.join("wiki"), c.w.root.join("config")] {
+        let r = hub_code(&["add", &path_arg(&p)]);
+        assert_eq!(r.code, 1, "{}: {}{}", p.display(), r.out, r.err);
+        assert!(r.err.contains("code_clone_path_refused"), "{}", r.err);
+    }
+
+    let other = user_clone(&c.w, "work/other", "https://github.com/clientorg/other");
+    let r = hub_code(&["add", &path_arg(&other)]);
+    assert_eq!(r.code, 3, "{}{}", r.out, r.err);
+    assert!(r.err.contains("code_clone_no_match"), "{}", r.err);
+    // A `--link` no live engagement hub lists binds nothing either.
+    let r = hub_code(&[
+        "add",
+        &path_arg(&other),
+        "--link",
+        "https://github.com/clientorg/other",
+    ]);
+    assert_eq!(r.code, 3, "{}{}", r.out, r.err);
+    assert!(r.err.contains("code_clone_no_match"), "{}", r.err);
+    // A malformed `--link` is refused by the marker link shape rule.
+    let r = hub_code(&[
+        "add",
+        &path_arg(&other),
+        "--link",
+        "https://github.com/clientorg/app/tree/main",
+    ]);
+    assert_eq!(r.code, 1, "{}{}", r.out, r.err);
+    assert!(r.err.contains("code_link_malformed"), "{}", r.err);
+    assert!(!r.err.contains("clientorg"), "{}", r.err);
+    assert!(clone_map(&c.w)
+        .records
+        .iter()
+        .all(|r| r.state != RecordState::Bound));
+}
+
+#[test]
+fn hub_code_add_accepts_hub_code_dir_one_level_deep() {
+    let c = code_world(&[CLIENT_URL], &[]);
+    let code = c.hub.join("code");
+    fs::create_dir_all(&code).unwrap();
+    let app = legacy_clone(&c.w, &code, "app", CLIENT_URL);
+    let r = hub_code(&["add", &path_arg(&app)]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert_eq!(bound(&c.w)[0].path, clones::canonical_path(&app));
+    // Two levels deep is refused.
+    let deep = code.join("app/nested");
+    fs::create_dir_all(&deep).unwrap();
+    let nested = legacy_clone(&c.w, &deep, "x", CLIENT_URL);
+    let r = hub_code(&["add", &path_arg(&nested)]);
+    assert_eq!(r.code, 1, "{}{}", r.out, r.err);
+    assert!(r.err.contains("code_clone_path_refused"), "{}", r.err);
+}
+
+#[cfg(unix)]
+#[test]
+fn hub_code_add_refuses_a_symlinked_hub_code_dir() {
+    let c = code_world(&[CLIENT_URL], &[]);
+    let real = user_clone(&c.w, "work/app", CLIENT_URL);
+    let code = c.hub.join("code");
+    fs::create_dir_all(&code).unwrap();
+    let link = code.join("app");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let r = hub_code(&["add", &path_arg(&link)]);
+    assert_eq!(r.code, 1, "{}{}", r.out, r.err);
+    assert!(r.err.contains("code_clone_path_refused"), "{}", r.err);
+    assert!(bound(&c.w).is_empty());
+}
+
+#[test]
+fn hub_code_add_and_remove_exit_6_while_a_sync_holds_the_lock() {
+    let c = code_world(&[CLIENT_URL], &[]);
+    let app = user_clone(&c.w, "work/app", CLIENT_URL);
+    let before = fs::read_to_string(c.w.root.join("config/hubs").join(clones::FILE_NAME)).unwrap();
+    {
+        let _held = SyncLock::acquire(&c.w.root.join("config/hubs"), now()).unwrap();
+        let app = path_arg(&app);
+        for argv in [["add", app.as_str()], ["remove", app.as_str()]] {
+            let r = hub_code(&argv);
+            assert_eq!(r.code, 6, "{argv:?}: {}{}", r.out, r.err);
+            assert!(r.err.contains("hub_sync_lock_busy"), "{}", r.err);
+        }
+        // `list` is lock-free.
+        assert_eq!(hub_code(&["list"]).code, 0);
+    }
+    let after = fs::read_to_string(c.w.root.join("config/hubs").join(clones::FILE_NAME)).unwrap();
+    assert_eq!(before, after);
+}
+
+#[test]
+fn hub_code_ssh_alias_binds_path_only_or_through_link() {
+    let c = code_world(&[CLIENT_URL, API_URL], &[]);
+    // A per-account host alias with the listed path: a path-only match.
+    let app = user_clone(&c.w, "work/app", "git@github-work:clientorg/app.git");
+    let r = hub_code(&["add", &path_arg(&app)]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    // An alias whose path matches nothing listed needs `--link`.
+    let api = user_clone(&c.w, "work/api", "git@work-alias:mirror/api-fork.git");
+    let r = hub_code(&["add", &path_arg(&api)]);
+    assert_eq!(r.code, 3, "{}{}", r.out, r.err);
+    let r = hub_code(&["add", &path_arg(&api), "--link", API_URL]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    let b = bound(&c.w);
+    let of = |p: &std::path::Path| {
+        b.iter()
+            .find(|r| r.path == clones::canonical_path(p))
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(of(&app).matched, MatchKind::PathOnly);
+    assert_eq!(of(&app).key, repo_key::canonicalize(CLIENT_URL).unwrap());
+    assert_eq!(of(&api).matched, MatchKind::Link);
+    assert_eq!(of(&api).remote_name, "");
+    assert_eq!(of(&api).key, repo_key::canonicalize(API_URL).unwrap());
+}
+
+#[test]
+fn hub_code_two_listing_hubs_are_ambiguous_until_hub_pins_one() {
+    let c = code_world(&[CLIENT_URL], &[(43, "hub-f")]);
+    let other = collection_of(&c.w, 43);
+    let app = user_clone(&c.w, "work/app", CLIENT_URL);
+    let r = hub_code(&["add", &path_arg(&app)]);
+    assert_eq!(r.code, 3, "{}{}", r.out, r.err);
+    assert!(r.err.contains("code_clone_ambiguous"), "{}", r.err);
+    assert!(
+        r.err.contains(&c.col) && r.err.contains(&other),
+        "{}",
+        r.err
+    );
+    assert!(bound(&c.w).is_empty());
+    let r = hub_code(&["add", &path_arg(&app), "--hub", "hub-nope"]);
+    assert_eq!(r.code, 3, "{}{}", r.out, r.err);
+    assert!(r.err.contains("code_clone_no_match"), "{}", r.err);
+    let r = hub_code(&["add", &path_arg(&app), "--hub", &other]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    let b = bound(&c.w);
+    assert_eq!(b.len(), 1);
+    assert_eq!(b[0].collection, other);
+}
+
+#[test]
+fn hub_code_remove_deletes_only_the_record() {
+    let c = code_world(&[CLIENT_URL], &[]);
+    let app = user_clone(&c.w, "work/app", CLIENT_URL);
+    assert_eq!(hub_code(&["add", &path_arg(&app)]).code, 0);
+    assert_eq!(bound(&c.w).len(), 1);
+    let r = hub_code(&["remove", &path_arg(&app)]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(clone_map(&c.w).records.is_empty());
+    assert!(app.join(".git").is_dir() && app.join("README.md").is_file());
+    // The listed repos survive; a second remove finds nothing.
+    assert!(!clone_map(&c.w).hubs[&c.col].listed.is_empty());
+    let r = hub_code(&["remove", &path_arg(&app)]);
+    assert_eq!(r.code, 1, "{}{}", r.out, r.err);
+    assert!(r.err.contains("code_clone_not_recorded"), "{}", r.err);
+    // A record whose clone is gone is still removable by its path.
+    assert_eq!(hub_code(&["add", &path_arg(&app)]).code, 0);
+    fs::remove_dir_all(&app).unwrap();
+    assert_eq!(hub_code(&["remove", &path_arg(&app)]).code, 0);
+    assert!(clone_map(&c.w).records.is_empty());
+    // Sync never re-binds it.
+    assert_eq!(cli_with(&c.w, &c.q, &[]).code, 0);
+    assert!(bound(&c.w).is_empty());
+}
+
+#[test]
+fn hub_code_list_reports_migration_pending_and_add_remove_refuse() {
+    let l = legacy_world();
+    let hubs = l.w.root.join("config/hubs");
+    let map_before = fs::read_to_string(hubs.join(clones::FILE_NAME)).unwrap();
+    let reg_before = fs::read_to_string(hubs.join("registry.json")).unwrap();
+    let list = hub_code(&["list"]);
+    assert_eq!(list.code, 0, "{}{}", list.out, list.err);
+    assert!(
+        list.out.contains("migration_pending: run hub sync"),
+        "{}",
+        list.out
+    );
+    let json = hub_code(&["list", "--json"]);
+    let doc = loam::json::parse(&json.out).unwrap();
+    assert_eq!(
+        doc.get("migration_pending"),
+        Some(&loam::json::Value::Bool(true))
+    );
+    let other = user_clone(&l.w, "work/app2", CLIENT_URL);
+    for argv in [["add", &path_arg(&other)], ["remove", &path_arg(&l.mine)]] {
+        let r = hub_code(&argv);
+        assert_eq!(r.code, 3, "{argv:?}: {}{}", r.out, r.err);
+        assert!(
+            r.err.contains("migration_pending: run hub sync"),
+            "{}",
+            r.err
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(hubs.join(clones::FILE_NAME)).unwrap(),
+        map_before
+    );
+    assert_eq!(
+        fs::read_to_string(hubs.join("registry.json")).unwrap(),
+        reg_before
+    );
+    assert!(l.tmp.exists());
+    // After the sync migrates, add works.
+    assert_eq!(cli_with(&l.w, &l.q, &[]).code, 0);
+    let r = hub_code(&["add", &path_arg(&other)]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+}
+
+#[test]
+fn hub_code_usage_errors_exit_1() {
+    let _c = code_world(&[CLIENT_URL], &[]);
+    for argv in [
+        &[][..],
+        &["frob"][..],
+        &["add"][..],
+        &["add", "a", "b"][..],
+        &["add", "a", "--link"][..],
+        &["remove"][..],
+        &["list", "--bogus"][..],
+        &["list", "extra"][..],
+    ] {
+        let r = hub_code(argv);
+        assert_eq!(r.code, 1, "{argv:?}: {}{}", r.out, r.err);
+        assert!(r.err.contains("Usage: loam hub code"), "{}", r.err);
+    }
+}
+
+#[test]
+fn hub_code_binary_dispatches_through_loam_hub_code() {
+    let c = code_world(&[CLIENT_URL], &[]);
+    let app = user_clone(&c.w, "work/app", CLIENT_URL);
+    let out = loam_bin(&c.w, &["hub", "code", "add", &path_arg(&app)]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = loam_bin(&c.w, &["hub", "code", "list", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("\"state\":\"bound\""), "{text}");
+    assert!(!text.contains("clientorg"), "{text}");
+}
+
+#[cfg(windows)]
+#[test]
+fn hub_code_add_stores_a_verbatim_path_in_dos_compatible_form() {
+    let c = code_world(&[CLIENT_URL], &[]);
+    let app = user_clone(&c.w, "work/app", CLIENT_URL);
+    let verbatim = fs::canonicalize(&app).unwrap();
+    assert!(verbatim.to_string_lossy().starts_with(r"\\?\"));
+    let r = hub_code(&["add", &path_arg(&verbatim)]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    let b = bound(&c.w);
+    assert!(!b[0].path.starts_with(r"\\?\"), "{}", b[0].path);
+    assert_eq!(b[0].path, clones::canonical_path(&app));
+    // Removing by the plain spelling finds the same record.
+    let r = hub_code(&["remove", &path_arg(&app)]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(clone_map(&c.w).records.is_empty());
+}

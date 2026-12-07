@@ -2666,9 +2666,11 @@ mod tests {
             "hub_check.rs",
             // Read-only pass over the wiki tree and seal store for the hub gate.
             "hub_lint.rs",
-            // Hub sync: writes `<configRoot>/hubs/code-clones.json` only; reads
-            // a code clone's `.git` file, `commondir` and `config`, never
-            // writing into the clone.
+            // Hub sync and `hub code` (`code_cli.rs`, which writes only
+            // through this module, under the sync lock): writes
+            // `<configRoot>/hubs/code-clones.json` only; reads a code clone's
+            // `.git` file, `commondir` and `config`, never writing into the
+            // clone.
             "hub_sync/clones.rs",
             // Hub sync: reads `config.json`, canonicalizes clone-root paths;
             // never touches a clone's working tree.

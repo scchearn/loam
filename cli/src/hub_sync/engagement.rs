@@ -582,7 +582,7 @@ impl std::fmt::Display for MigrationError {
 }
 
 /// A live engagement hub: the only kind whose `code/` the migration scans.
-fn live_engagement(entry: &super::registry::Entry) -> bool {
+pub(crate) fn live_engagement(entry: &super::registry::Entry) -> bool {
     entry.tier == Tier::Engagement && entry.state != State::Revoked
 }
 

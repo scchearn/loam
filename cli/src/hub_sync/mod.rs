@@ -3,6 +3,7 @@
 //! `<configRoot>/hubs/`. Nothing here writes into a clone's working tree.
 pub mod cli;
 pub mod clones;
+pub mod code_cli;
 pub mod config;
 pub mod engagement;
 pub mod engine;

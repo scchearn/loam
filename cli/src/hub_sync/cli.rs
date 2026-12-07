@@ -137,13 +137,13 @@ pub struct Deps<'a, R: ForgeRunner, Q: QmdRunner> {
 // ---------------------------------------------------------------------------
 
 /// Hands out `<restricted:N>` tags, one stable number per distinct value.
-struct Redactor {
+pub(super) struct Redactor {
     verbose: bool,
     seen: BTreeMap<String, usize>,
 }
 
 impl Redactor {
-    fn new(verbose: bool) -> Self {
+    pub(super) fn new(verbose: bool) -> Self {
         Self {
             verbose,
             seen: BTreeMap::new(),
@@ -151,7 +151,7 @@ impl Redactor {
     }
 
     /// `value` under `--verbose`, else a stable tag for `key`.
-    fn hide(&mut self, key: &str, value: &str) -> String {
+    pub(super) fn hide(&mut self, key: &str, value: &str) -> String {
         if self.verbose {
             return value.to_owned();
         }

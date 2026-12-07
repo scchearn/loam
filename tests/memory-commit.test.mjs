@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile, appendFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -464,6 +467,58 @@ test('isHubWorkspace: bound and candidate engagement clones count, released ones
       assert.equal(await isEngagementClone(join(ws.root, '..', 'elsewhere'), { env }), true, JSON.stringify(records));
     }
   });
+});
+
+// Real writer → real reader: the native `hub code add` writes the map this reader parses.
+const repoRoot = join(import.meta.dirname, '..');
+const runtime = ['target/release/loam', 'target/debug/loam', 'target/release/loam.exe', 'target/debug/loam.exe']
+  .map((p) => join(repoRoot, p)).find((p) => existsSync(p));
+test('isHubWorkspace: reads the clone map `loam hub code add` writes and forgets it after remove', { skip: runtime ? false : 'no built runtime' }, async () => {
+  const { isHubWorkspace } = await import('../integration/hub.mjs');
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'loam-code-rt-')));
+  try {
+    const configDir = join(base, 'config');
+    const hubs = join(configDir, 'hubs');
+    await mkdir(hubs, { recursive: true });
+    const hubPath = join(base, 'clones', 'hub-e');
+    const repoId = 'github:github.com:42';
+    const collection = `hub-${createHash('sha256').update(repoId).digest('hex').slice(0, 8)}`;
+    await writeFile(join(hubs, 'registry.json'), `${JSON.stringify({
+      schema: '1',
+      entries: [{
+        sources: ['s-eng'], forge_repo_id: repoId, remote_digest: '', tier: 'engagement',
+        path: hubPath, wiki_root: join(hubPath, 'wiki'), collection, state: 'live',
+        pending_links: [], refusals: 0,
+        progress: { cloned: true, indexed_add: false, indexed_update: false, indexed_embed: false },
+      }],
+    })}\n`);
+    await writeFile(join(hubs, 'code-clones.json'), `${JSON.stringify({
+      schema: '1',
+      hubs: { [collection]: { listed: [{ key: { host: 'github.com', path: 'acme/app' }, url: 'https://github.com/acme/app', shape: 'path' }], legacy_notes_shown: [], migrated: true } },
+      records: [],
+      notes_shown: [],
+    })}\n`);
+    const clone = join(base, 'work', 'app');
+    await mkdir(clone, { recursive: true });
+    const git = (args) => spawnSync('git', args, { cwd: clone, encoding: 'utf8' });
+    assert.equal(git(['init', '-q']).status, 0);
+    assert.equal(git(['remote', 'add', 'origin', 'git@github.com:acme/app.git']).status, 0);
+    const env = { ...process.env, LOAM_CONFIG_DIR: configDir, LOAM_WORKSPACES: 'off' };
+    const loam = (args) => spawnSync(runtime, ['hub', 'code', ...args], { env, encoding: 'utf8' });
+    assert.equal(await isHubWorkspace(clone, { env }), false, 'unbound clone');
+    const added = loam(['add', clone]);
+    assert.equal(added.status, 0, `${added.stdout}${added.stderr}`);
+    const map = JSON.parse(await readFile(join(hubs, 'code-clones.json'), 'utf8'));
+    assert.equal(map.records[0].state, 'bound');
+    assert.match(map.updated_at, /[+-]\d\d:\d\d$|Z$/);
+    assert.equal(await isHubWorkspace(clone, { env }), true, 'bound clone');
+    assert.equal(await isHubWorkspace(join(base, 'work'), { env }), false, 'outside the clone');
+    const removed = loam(['remove', clone]);
+    assert.equal(removed.status, 0, `${removed.stdout}${removed.stderr}`);
+    assert.equal(await isHubWorkspace(clone, { env }), false, 'removed');
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
 });
 
 test('memory_commit: a bound engagement clone never receives a commit', async () => {
