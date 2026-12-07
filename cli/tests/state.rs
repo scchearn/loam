@@ -840,7 +840,9 @@ mod engagement {
         world.write();
         let state = world.state(&world.clone.join("src"));
         let hub = state.get("engagement_hub").expect("engagement_hub");
-        let dir = world.hub_dir("acme");
+        // State reports the hub path as the registry holds it (Windows: not
+        // the verbatim `\\?\` form `fs::canonicalize` returns).
+        let dir = PathBuf::from(&world.registry.entries[0].path);
         assert_eq!(s(hub, "path"), dir.to_string_lossy());
         assert_eq!(s(hub, "wiki_root"), dir.join("wiki").to_string_lossy());
         assert_eq!(s(hub, "collection"), collection);
