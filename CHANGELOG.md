@@ -6,6 +6,11 @@ All notable changes to loam are documented here. This file follows
 
 ## [Unreleased]
 
+## [1.3.1]
+
+Plugin 1.3.1 and runtime 1.3.1 ship together. This release fixes HUB003 on
+working hub clones.
+
 ### Fixed
 
 - **HUB003 no longer flags git-ignored checkpoints.** `lint --only hub` on a
