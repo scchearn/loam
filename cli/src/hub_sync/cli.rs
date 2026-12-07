@@ -2,7 +2,7 @@
 //! the redacted report.
 //!
 //! Run order, all under one [`SyncLock`]: list every source, engine sync,
-//! engagement code clones, revocation (and `--prune`), then qmd indexing; the
+//! engagement code repo lists, revocation (and `--prune`), then qmd indexing; the
 //! registry is saved under the lock. A `--dry-run` takes no lock, writes
 //! nothing (no registry, no last-run summary), clones and fetches nothing, and
 //! never calls qmd; it only reads the forges' listings.
@@ -14,9 +14,9 @@
 //! | code | meaning                                                       |
 //! | ---- | ------------------------------------------------------------- |
 //! | 0    | ok (a missing qmd degrades the run but still exits 0)         |
-//! | 1    | usage, config or registry error                               |
+//! | 1    | usage (incl. a bare `--accept`), config or registry error     |
 //! | 2    | a source or a hub was unreachable (listing, clone or fetch)   |
-//! | 3    | held, pending, diverged or refused-accept: awaiting the user  |
+//! | 3    | held, pending or diverged hub: awaiting the user             |
 //! | 4    | index partial: a qmd step failed (qmd present)                |
 //! | 5    | revocation cap tripped: `--accept-revocations <source>` needed |
 //! | 6    | another sync holds the lock                                   |
@@ -47,7 +47,7 @@ pub const EXIT_AWAITING: i32 = 3;
 pub const EXIT_INDEX_PARTIAL: i32 = 4;
 pub const EXIT_REVOKE_CAPPED: i32 = 5;
 
-const USAGE: &str = "Usage: loam hub sync [--dry-run] [--accept <collection-or-repo-id>@<full-oid> | <hub> | <hub>:<url>]... [--accept-revocations <source>]... [--prune] [--verbose] [--json]";
+const USAGE: &str = "Usage: loam hub sync [--dry-run] [--accept <collection-or-repo-id>@<full-oid>]... [--accept-revocations <source>]... [--prune] [--verbose] [--json]";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Args {
@@ -207,7 +207,6 @@ struct View {
     unchanged: usize,
     accepting: Vec<AcceptRow>,
     code: Vec<LinkRow>,
-    pending: Vec<PendingRow>,
     revocation: Vec<LinkRow>,
     index: Vec<IndexRow>,
     qmd_available: bool,
@@ -258,12 +257,6 @@ struct LinkRow {
     detail: String,
 }
 
-struct PendingRow {
-    hub: String,
-    collection: String,
-    links: Vec<String>,
-}
-
 struct IndexRow {
     hub: String,
     collection: String,
@@ -279,7 +272,6 @@ struct Outputs<'a> {
     revoke: &'a RevokeReport,
     index: Option<&'a IndexReport>,
     pre_notes: &'a [String],
-    accepting: &'a [(String, String)],
     /// `(collection, oid)` of the holds `--accept` is taking.
     taking: &'a [(String, String)],
     dry_run: bool,
@@ -340,6 +332,13 @@ fn redact_revoke_detail(red: &mut Redactor, repo: &str, detail: &str) -> String 
     let parts: Vec<String> = detail
         .split("; ")
         .map(|part| {
+            if let Some(rel) = part
+                .strip_prefix(revoke::NESTED_CLONE)
+                .and_then(|r| r.strip_prefix(": "))
+            {
+                let tag = red.hide(&format!("path:{rel}"), rel);
+                return format!("{}: {tag}", revoke::NESTED_CLONE);
+            }
             if let Some(rest) = part.strip_prefix("code/") {
                 let (name, why) = rest.split_once(": ").unwrap_or((rest, ""));
                 let tag = red.hide(&format!("key:{name}"), name);
@@ -531,15 +530,6 @@ fn build(o: &Outputs<'_>, verbose: bool) -> View {
         });
     }
     // Engagement code.
-    for (hub_id, url) in o.accepting {
-        let (hub, collection, _) = hub_label(&mut red, hub_id);
-        let link = red.hide(&format!("link:{url}"), url);
-        view.accepting.push(AcceptRow {
-            hub,
-            collection,
-            what: format!("clone link {link}"),
-        });
-    }
     for c in &o.code.outcomes {
         let (hub, collection, _) = hub_label(&mut red, &c.hub);
         let link = red.hide(&format!("link:{}", c.link), &c.link);
@@ -556,22 +546,6 @@ fn build(o: &Outputs<'_>, verbose: bool) -> View {
             detail,
         });
     }
-    for e in &o.registry.entries {
-        if !e.pending_links.is_empty() {
-            let (hub, collection, _) = hub_label(&mut red, &e.forge_repo_id);
-            let links = e
-                .pending_links
-                .iter()
-                .map(|u| red.hide(&format!("link:{u}"), u))
-                .collect();
-            view.pending.push(PendingRow {
-                hub,
-                collection,
-                links,
-            });
-        }
-    }
-
     // Revocation and prune.
     for r in &o.revoke.outcomes {
         let (hub, collection, _) = hub_label(&mut red, &r.repo);
@@ -647,11 +621,7 @@ fn exit_reasons(o: &Outputs<'_>) -> Vec<&'static str> {
         || o.report
             .outcomes
             .iter()
-            .any(|x| matches!(x.status, "clone_failed" | "fetch_failed"))
-        || o.code
-            .outcomes
-            .iter()
-            .any(|c| c.status == "source_unavailable");
+            .any(|x| matches!(x.status, "clone_failed" | "fetch_failed"));
     if unreachable {
         reasons.push("source_unavailable");
     }
@@ -662,18 +632,15 @@ fn exit_reasons(o: &Outputs<'_>) -> Vec<&'static str> {
     {
         reasons.push("revocation_capped");
     }
-    let awaiting = o.registry.entries.iter().any(|e| {
-        matches!(e.state, State::Held | State::Pending | State::Diverged)
-            || !e.pending_links.is_empty()
-    }) || o
-        .report
-        .outcomes
+    let awaiting = o
+        .registry
+        .entries
         .iter()
-        .any(|x| matches!(x.status, "held" | "diverged" | "accept_refused"))
-        || o.code
+        .any(|e| matches!(e.state, State::Held | State::Pending | State::Diverged))
+        || o.report
             .outcomes
             .iter()
-            .any(|c| matches!(c.status, "pending" | "would_pend"));
+            .any(|x| matches!(x.status, "held" | "diverged" | "accept_refused"));
     if awaiting {
         reasons.push("awaiting_user");
     }
@@ -771,28 +738,6 @@ fn to_json(v: &View, at: &str) -> String {
                 .collect(),
         )
     };
-    let accepting = v
-        .accepting
-        .iter()
-        .map(|x| {
-            Value::Object(vec![
-                ("hub".to_owned(), s(&x.hub)),
-                ("collection".to_owned(), s(&x.collection)),
-                ("takes".to_owned(), s(&x.what)),
-            ])
-        })
-        .collect();
-    let pending = v
-        .pending
-        .iter()
-        .map(|x| {
-            Value::Object(vec![
-                ("hub".to_owned(), s(&x.hub)),
-                ("collection".to_owned(), s(&x.collection)),
-                ("links".to_owned(), strings(&x.links)),
-            ])
-        })
-        .collect();
     let index = v
         .index
         .iter()
@@ -820,9 +765,7 @@ fn to_json(v: &View, at: &str) -> String {
             "unchanged".to_owned(),
             Value::Number(v.unchanged.to_string()),
         ),
-        ("accepting".to_owned(), Value::Array(accepting)),
         ("code".to_owned(), links(&v.code)),
-        ("pending_links".to_owned(), Value::Array(pending)),
         ("revocation".to_owned(), links(&v.revocation)),
         (
             "index".to_owned(),
@@ -920,15 +863,6 @@ fn to_text(v: &View) -> String {
             x.hub, x.collection, x.link, x.status
         ));
     }
-    for x in &v.pending {
-        line(format!(
-            "pending links for {} [{}]: {} (accept with: --accept {})",
-            x.hub,
-            x.collection,
-            x.links.join(", "),
-            x.collection
-        ));
-    }
     for x in &v.revocation {
         let link = if x.link.is_empty() {
             String::new()
@@ -985,21 +919,23 @@ fn split_oid(arg: &str) -> Option<(&str, &str)> {
         .then_some((base, oid))
 }
 
-/// What `--accept` resolved to: the hold list and the link list the engine
-/// and engagement see, and the `(collection, oid)` holds being taken.
+/// What `--accept` resolved to: the hold list the engine sees and the
+/// `(collection, oid)` holds being taken.
 struct Accepts {
     holds: Vec<String>,
-    links: Vec<String>,
     taking: Vec<(String, String)>,
 }
 
-/// Resolves `--accept` arguments. The two kinds never mix:
-/// - `<repo>@<full held_oid>` takes only that hold (never the hub's links);
-///   a mismatch takes nothing (`accept_oid_mismatch`).
-/// - A bare `<hub>` takes only the hub's pending client links, even when the
-///   hub is held: the hold stays and `accept_needs_oid` lists the held oids.
-/// - `<hub>:<url>` takes one link.
-fn resolve_accepts(args: &[String], registry: &Registry, notes: &mut Vec<String>) -> Accepts {
+/// Resolves `--accept` arguments. Only `<repo>@<full held_oid>` is accepted:
+/// it takes exactly that hold; a mismatch takes nothing
+/// (`accept_oid_mismatch`). A bare argument is a usage error (exit 1): one
+/// naming a held hub says `accept_needs_oid`, any other (the retired 1.3.x
+/// `<hub>` and `<hub>:<url>` link accepts) points at `hub code add`.
+fn resolve_accepts(
+    args: &[String],
+    registry: &Registry,
+    notes: &mut Vec<String>,
+) -> Result<Accepts, String> {
     let holds: Vec<&registry::Entry> = registry
         .entries
         .iter()
@@ -1007,7 +943,6 @@ fn resolve_accepts(args: &[String], registry: &Registry, notes: &mut Vec<String>
         .collect();
     let mut out = Accepts {
         holds: Vec::new(),
-        links: Vec::new(),
         taking: Vec::new(),
     };
     for arg in args {
@@ -1026,14 +961,21 @@ fn resolve_accepts(args: &[String], registry: &Registry, notes: &mut Vec<String>
             }
         }
         if let Some(e) = holds.iter().find(|e| engine::accepts(arg, e)) {
-            notes.push(format!(
-                "accept_needs_oid {}: a hold is taken only by naming its commit; use {}@{}",
+            return Err(format!(
+                "accept_needs_oid {}: a hold is taken only by naming its commit; use --accept {}@{}",
                 e.collection, e.collection, e.held_oid
             ));
         }
-        out.links.push(arg.clone());
+        if split_oid(arg).is_none() {
+            return Err(
+                "accept_link_retired: --accept takes only <collection-or-repo-id>@<full-oid>; \
+                 hub sync no longer clones client code. Bind your own clone of a listed repo \
+                 with: loam hub code add <path>"
+                    .to_owned(),
+            );
+        }
     }
-    out
+    Ok(out)
 }
 
 fn emit<W: Write>(out: &mut W, text: &str) {
@@ -1137,14 +1079,16 @@ pub fn execute<R: ForgeRunner, Q: QmdRunner, W: Write, E: Write>(
         Ok(r) => r,
         Err(e) => return fail_recorded(err, recorded, &at, e.code(), e.to_string()),
     };
-    let accepts = resolve_accepts(&args.accept, &registry, &mut pre_notes);
+    let accepts = match resolve_accepts(&args.accept, &registry, &mut pre_notes) {
+        Ok(a) => a,
+        Err(why) => return fail(err, why),
+    };
 
     let (listings, cache): (Vec<SourceListing>, MarkerCache) =
         engine::list_all(deps.forge, &config, &registry.marker_cache);
     let mut opts = Options::new(now);
     opts.dry_run = args.dry_run;
     opts.accept_holds = accepts.holds.clone();
-    opts.accept_links = accepts.links.clone();
     opts.accept_revocations = args.accept_revocations.clone();
     opts.prune = args.prune;
     opts.git = deps.git;
@@ -1166,15 +1110,7 @@ pub fn execute<R: ForgeRunner, Q: QmdRunner, W: Write, E: Write>(
         Ok(r) => r,
         Err(e) => return fail_recorded(err, recorded, &at, engine_code(&e), e.to_string()),
     };
-    let code = match engagement::sync_code(
-        deps.forge,
-        &env,
-        lock_ref,
-        &mut registry,
-        &config,
-        &listings,
-        &opts,
-    ) {
+    let code = match engagement::sync_code(&env, lock_ref, &registry, &config, &listings, &opts) {
         Ok(r) => r,
         Err(e) => return fail_recorded(err, recorded, &at, engine_code(&e), e.to_string()),
     };
@@ -1185,7 +1121,6 @@ pub fn execute<R: ForgeRunner, Q: QmdRunner, W: Write, E: Write>(
         lock_ref,
         &mut registry,
         &listings,
-        &code,
         &opts,
     ) {
         Ok(r) => r,
@@ -1252,7 +1187,6 @@ pub fn execute<R: ForgeRunner, Q: QmdRunner, W: Write, E: Write>(
         revoke: &revoked,
         index: indexed.as_ref(),
         pre_notes: &pre_notes,
-        accepting: &code.accepting,
         taking: &taking,
         dry_run: args.dry_run,
     };

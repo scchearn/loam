@@ -67,9 +67,6 @@ pub struct Options {
     /// Repos to confirm: a `forge_repo_id` or collection name. Only a repo
     /// already `held` is accepted.
     pub accept_holds: Vec<String>,
-    /// `--accept <hub>` / `<hub>:<url>`: pending client code links only
-    /// (see `engagement`); never confirms a hold.
-    pub accept_links: Vec<String>,
     /// Hubs `loam hub check` has verified; `AGENTS.md` is not held for them.
     verified_hubs: BTreeSet<String>,
     /// Bytes of git output kept per call (a longer `diff-tree` is held).
@@ -78,7 +75,7 @@ pub struct Options {
     /// Per git call.
     pub git_timeout: Duration,
     pub now: chrono::DateTime<chrono::FixedOffset>,
-    /// `--prune`: delete revoked hub clones and kept dirty client clones.
+    /// `--prune`: delete revoked hub clones (never a client code clone).
     pub prune: bool,
     /// `--accept-revocations <source>`: lets a capped run revoke for these
     /// source ids.
@@ -112,7 +109,6 @@ impl Options {
         Self {
             dry_run: false,
             accept_holds: Vec::new(),
-            accept_links: Vec::new(),
             verified_hubs: BTreeSet::new(),
             capture_cap: MAX_GIT_CAPTURE,
             git: GitPolicy::production(),
@@ -908,7 +904,7 @@ impl<R: ForgeRunner> Engine<'_, R> {
         let mut out: BTreeMap<String, Desired> = BTreeMap::new();
         for input in inputs {
             if input.source.role == Role::ClientCode {
-                // Client code is cloned only from engagement markers (T7).
+                // Client code is never cloned; markers list it by URL only.
                 continue;
             }
             match &input.listing {

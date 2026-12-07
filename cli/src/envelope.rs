@@ -2666,11 +2666,15 @@ mod tests {
             "hub_check.rs",
             // Read-only pass over the wiki tree and seal store for the hub gate.
             "hub_lint.rs",
+            // Hub sync: writes `<configRoot>/hubs/code-clones.json` only; reads
+            // a code clone's `.git` file, `commondir` and `config`, never
+            // writing into the clone.
+            "hub_sync/clones.rs",
             // Hub sync: reads `config.json`, canonicalizes clone-root paths;
             // never touches a clone's working tree.
             "hub_sync/config.rs",
-            // Hub sync: client code clones under an engagement hub's ignored
-            // `code/` (and its `.git/info/exclude`); never inside a client clone.
+            // Hub sync: reads engagement markers from committed hub objects;
+            // writes nothing and never touches a client code repo.
             "hub_sync/engagement.rs",
             // Hub sync: clones into the clone root; the only writer of a
             // clone's working tree (a fast-forward merge), guarded by
@@ -2678,8 +2682,10 @@ mod tests {
             "hub_sync/engine.rs",
             // Hub sync: the registry and sync lock under `<configRoot>/hubs/`.
             "hub_sync/registry.rs",
-            // Hub sync: the only code that deletes clones (`--prune`, clean
-            // client code), guarded by `path_is_under` and a canonical re-check.
+            // Hub sync: the only code that deletes hub clones (`--prune`),
+            // guarded by `path_is_under` and a canonical re-check; refuses
+            // while any nested clone sits under the hub; never deletes client
+            // code.
             "hub_sync/revoke.rs",
             "hooks.rs",
             "ipc/unix.rs",
