@@ -442,7 +442,12 @@ pub fn refresh_clones(
         let Some((key, matched, remote_name)) = match_clone(&top, &keys) else {
             continue;
         };
-        if map.records.iter().any(|r| r.key == key && r.path == path) {
+        // A path the user bound (to any repo or hub) is never re-proposed.
+        if map
+            .records
+            .iter()
+            .any(|r| r.path == path && (r.key == key || r.state == RecordState::Bound))
+        {
             continue;
         }
         for collection in by_key.get(&key).into_iter().flatten() {

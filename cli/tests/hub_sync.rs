@@ -5689,3 +5689,57 @@ fn hub_code_add_stores_a_verbatim_path_in_dos_compatible_form() {
     assert_eq!(r.code, 0, "{}{}", r.out, r.err);
     assert!(clone_map(&c.w).records.is_empty());
 }
+
+#[test]
+fn hub_code_add_repins_a_clone_instead_of_binding_it_twice() {
+    let c = code_world(&[CLIENT_URL], &[(43, "hub-f")]);
+    let other = collection_of(&c.w, 43);
+    let app = user_clone(&c.w, "work/app", CLIENT_URL);
+    assert_eq!(hub_code(&["add", &path_arg(&app), "--hub", &other]).code, 0);
+    // Re-pinning to the other hub replaces the binding: one clone, one target.
+    let r = hub_code(&["add", &path_arg(&app), "--hub", &c.col]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(r.out.contains("replaced 1"), "{}", r.out);
+    let all = clone_map(&c.w).records;
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0].collection, c.col);
+    assert_eq!(all[0].state, RecordState::Bound);
+}
+
+#[test]
+fn hub_code_remove_of_a_deleted_nested_clone_keeps_the_enclosing_record() {
+    let c = code_world(&[CLIENT_URL, API_URL], &[]);
+    let outer = user_clone(&c.w, "work/outer", CLIENT_URL);
+    let inner = user_clone(&c.w, "work/outer/inner", API_URL);
+    assert_eq!(hub_code(&["add", &path_arg(&outer)]).code, 0);
+    assert_eq!(hub_code(&["add", &path_arg(&inner)]).code, 0);
+    assert_eq!(bound(&c.w).len(), 2);
+    fs::remove_dir_all(&inner).unwrap();
+    let r = hub_code(&["remove", &path_arg(&inner)]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    let left = bound(&c.w);
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].path, clones::canonical_path(&outer));
+}
+
+#[test]
+fn hub_code_a_bound_clone_is_never_reproposed_for_another_listed_repo() {
+    let c = code_world(&[CLIENT_URL, API_URL], &[]);
+    // `origin` matches one listed repo, `upstream` another: the user binds
+    // the second one by `--link`.
+    let app = user_clone(&c.w, "work/app", CLIENT_URL);
+    git_in(&app, &["remote", "add", "upstream", API_URL]);
+    let r = hub_code(&["add", &path_arg(&app)]);
+    assert_eq!(r.code, 3, "{}{}", r.out, r.err);
+    assert!(r.err.contains("code_clone_ambiguous"), "{}", r.err);
+    assert_eq!(
+        hub_code(&["add", &path_arg(&app), "--link", API_URL]).code,
+        0
+    );
+    seed_ledger(&c.w, &[&app]);
+    assert_eq!(cli_with(&c.w, &c.q, &[]).code, 0);
+    let all = clone_map(&c.w).records;
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0].state, RecordState::Bound);
+    assert_eq!(all[0].key, repo_key::canonicalize(API_URL).unwrap());
+}

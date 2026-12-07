@@ -318,8 +318,14 @@ fn add(path: &str, link: Option<&str>, hub: Option<&str>) -> Result<String, Refu
     };
     let canonical = clones::canonical_path(&top);
     let now = chrono::Local::now().fixed_offset();
+    // One clone, one memory target: the binding replaces every record on the
+    // same path (a candidate or binding for another hub, an earlier
+    // `--link`), so `add --hub <other>` re-pins instead of adding a second
+    // binding that would leave the clone ambiguous.
+    let before = map.records.len();
     map.records
-        .retain(|r| !(r.key == key && r.path == canonical && r.collection == collection));
+        .retain(|r| !same_path(Path::new(&r.path), Path::new(&canonical)));
+    let replaced = before - map.records.len();
     map.records.push(Record {
         state: RecordState::Bound,
         key,
@@ -333,8 +339,12 @@ fn add(path: &str, link: Option<&str>, hub: Option<&str>) -> Result<String, Refu
     });
     map.save(&lock, &map_path, now)
         .map_err(|e| refuse(EXIT_USAGE, e.to_string()))?;
+    let note = match replaced {
+        0 => String::new(),
+        n => format!("; replaced {n} earlier record(s) for this clone"),
+    };
     Ok(format!(
-        "bound to {collection} (match={})\n",
+        "bound to {collection} (match={}){note}\n",
         matched.name()
     ))
 }
@@ -353,8 +363,13 @@ fn remove(path: &str) -> Result<String, Refusal> {
     }
     let given = absolute(path)?;
     let mut wanted = vec![PathBuf::from(clones::canonical_path(&given))];
-    if let Some(top) = clones::toplevel(&given) {
-        wanted.push(PathBuf::from(clones::canonical_path(&top)));
+    // A path inside an existing clone also names its toplevel. A path that
+    // no longer exists names only itself: walking up from a deleted clone
+    // would reach an enclosing repo and drop that repo's record too.
+    if given.exists() {
+        if let Some(top) = clones::toplevel(&given) {
+            wanted.push(PathBuf::from(clones::canonical_path(&top)));
+        }
     }
     let before = map.records.len();
     map.records
