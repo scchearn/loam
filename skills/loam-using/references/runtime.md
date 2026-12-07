@@ -120,27 +120,63 @@ Skill-relevant subcommands (all run through `<native-runtime-command>`):
   1 usage. Restricted names print as `<restricted:N>` unless `--verbose`; never
   paste verbose output into public text.
 
-- `hub sync [--dry-run] [--accept <collection-or-repo-id>@<full-oid> | <hub> | <hub>:<url>]... [--accept-revocations <source>]... [--prune] [--verbose] [--json]`
+- `hub sync [--dry-run] [--accept <collection-or-repo-id>@<full-oid>]... [--accept-revocations <source>]... [--prune] [--verbose] [--json]`
   — gives this machine the hubs its forge accounts can read: lists each
-  `hub.sources` entry, clones or fast-forwards, indexes in qmd under opaque
-  `hub-xxxxxxxx` names, and revokes when access ends. Never runs at session
-  start; `state` reports `hub_tier` (and a `hub_not_indexed` hint) for a
-  workspace inside a synced hub. `--dry-run` only reads listings. Accepts:
-  `<collection-or-repo-id>@<full-oid>` takes one held update (a prefix or a
-  bare collection takes no hold), a bare `<hub>` takes only its pending client
-  links, `<hub>:<url>` one link. Exit codes, first match of 2>5>3>4: 0 ok (a
-  missing qmd also exits 0), 1 usage/config, 2 unreachable, 5 revocation cap
-  (`--accept-revocations`), 3 awaiting you (held, pending, diverged, refused
-  accept), 4 qmd step failed, 6 another sync running. Non-org hubs, client
-  links, accounts and hosts print as `<restricted:N>` unless `--verbose`, as
-  does `--json`; `<config dir>/hubs/last-run.json` is always redacted. Never
-  paste verbose output into public text. Revocation marks the registry entry
-  revoked and drops the qmd index. Clean client code clones are deleted at
-  revocation; hub clones stay until `--prune`, which deletes only hubs an
-  earlier run revoked. A dirty client clone (uncommitted or unpushed work) is
-  never deleted, not even by `--prune`: it is refused and reported, and the
-  user removes it by hand. Revoked content already cloned cannot be clawed
-  back.
+  `hub.sources` entry, clones or fast-forwards the hubs, indexes them in qmd
+  under opaque `hub-xxxxxxxx` names, and revokes when access ends. Never runs
+  at session start; `state` reports `hub_tier` (and a `hub_not_indexed` hint)
+  for a workspace inside a synced hub. `--dry-run` only reads listings. A held
+  update is taken only by naming its full oid
+  (`<collection-or-repo-id>@<full-oid>`); a bare `--accept` exits 1, printing
+  `accept_needs_oid` with the exact flag for a held hub, else pointing at
+  `hub code add`. Client code repos are never cloned, fetched, written or
+  deleted: sync reports each repo an engagement hub lists as `bound`,
+  `bound_missing`, `candidate`, `not_on_this_machine`, `released`,
+  `ambiguous` or `refused <code>`, records candidates from earlier sessions
+  without binding them, and releases a binding when no live engagement hub
+  lists the repo any more (one-time `code_repo_released` note; the clone is
+  untouched). Code-repo status never moves the exit code. Exit codes, first
+  match of 2>5>3>4: 0 ok (a missing qmd also exits 0), 1 usage/config (bare
+  `--accept` included), 2 unreachable, 5 revocation cap
+  (`--accept-revocations`), 3 awaiting you (held, pending, diverged), 4 qmd
+  step failed, 6 another sync running. Non-org hubs, client links, local
+  clone paths, accounts and hosts print as `<restricted:N>` unless
+  `--verbose`, as does `--json`; `<config dir>/hubs/last-run.json` is always
+  redacted. Never paste verbose output into public text. Revocation marks the
+  registry entry revoked and drops the qmd index; hub clones stay until
+  `--prune`, which deletes only hubs an earlier run revoked, refuses a hub
+  clone with uncommitted or unpushed work (`prune_refused`), and refuses a hub
+  while any git clone sits under it (`code_clone_inside`): move or remove that
+  clone by hand. Revoked content already cloned cannot be clawed back. The
+  first 1.4.0 sync migrates 1.3.x client code state: it binds nothing,
+  deletes only loam-made `code/.tmp-*` partial clones, and reports each old
+  `<hub>/code/<dir>` clone once as `legacy_clone`.
+
+- `hub code add <path> [--link <url>] [--hub <collection>] | remove <path> |
+  list [--json] [--verbose]` — the clone map
+  (`<config dir>/hubs/code-clones.json`, machine-local, never shared). `add`
+  binds the user's own clone of a repo a live engagement hub lists; run it
+  only after the user agrees. It matches the clone's remotes (or a validated
+  `--link`), needs `--hub` when several hubs list the repo, and refuses a
+  non-git path, a loam workspace, the hub's tracked tree and anything nested
+  deeper than `<hub>/code/<dir>`. `remove` forgets a binding and never
+  touches the clone. `list` redacts links and paths unless `--verbose`. Exits
+  0 ok, 1 usage or refused path, 3 no match, ambiguous or `migration_pending`
+  (run `hub sync` first), 6 lock busy. It never clones, fetches or runs git in
+  the clone.
+
+  State fields from the clone map (one file read, no subprocess, no write):
+  in an engagement hub, `code_repos: [{url, status, paths}]` (`bound`,
+  `missing`, `candidate`, `not_cloned`), rendered as at most ten `Code repo:`
+  lines plus `+N more: <native-runtime-command> hub code list`; in a bound
+  clone, `engagement_hub: {path, wiki_root, collection, tier}`, rendered as
+  `Engagement hub: <path> · <collection> · memory goes to the hub, never into
+  this repo` and a `Hub tier:` line; in an unbound clone that matches a
+  listed repo, `engagement_candidate: {url, collections, toplevel}` or
+  `engagement_ambiguous: {urls, collections, toplevel}`, rendered as a
+  `Possible engagement repo` line with the confirm command. These replace the
+  `memory_missing` hint there. Routing rules: `references/hubs.md`
+  `## Engagement repos`.
 
   Unattended runs: schedule `<native-runtime-command> hub sync --json`. The
   runtime is never on PATH, and its path is version-specific
@@ -156,7 +192,10 @@ Skill-relevant subcommands (all run through `<native-runtime-command>`):
   `StartInterval`; launchd's PATH is short, so set `EnvironmentVariables`
   `PATH` for the same tools. Windows: Task Scheduler as the user, "run only
   when user is logged on". Check `last-run.json` and the exit code for
-  failures.
+  failures. After upgrading from 1.3.x, re-point any scheduled sync at the
+  1.4.0 runtime before it runs again (the one-time `runtime_repoint` note
+  says so): a 1.3.x binary on migrated state re-pends client links and can
+  still prune clean `code/*` clones.
 
 `hooks`, `hook`, and `check versions` are adapter, setup, and release
 surfaces — not skill-callable state sources.
@@ -267,7 +306,7 @@ This makes the integration state a closed loop: native state signals, the skill
 acts, and the next-most-pressing signal surfaces to the user instead of dying
 in JSON.
 
-## Hub lint domain (HUB001-HUB008)
+## Hub lint domain (HUB001-HUB009)
 
 `<native-runtime-command> lint --only hub [--changed-from <ref>] "$WORKSPACE_ROOT"` is the promotion gate for a shared hub wiki. It runs only when asked for: a bare `lint` never emits `HUB*` findings. Findings report domain `hub`. Every rule is an error except HUB005(c), which is a warning; a warning still exits 2, so it blocks CI like an error does.
 
@@ -283,6 +322,9 @@ in JSON.
 | HUB006 | A seal or update record, or a capture, still carries text its page no longer holds: the sealed text or the locator prefix/suffix is missing from the page, superseded chain members included. A record whose page is gone and that HUB005(a) did not report (retracted or superseded) is reported here, so retracting never hides a deleted page's text. |
 | HUB007 | Bidirectional controls, zero-width space or non-joiner, an HTML comment that is not a valid loam marker or the exact memory-map pair (outside code), `data:<mime>;base64,` URIs, base64 runs of 128+ characters, or any symlink under the wiki. U+200D and U+200E/U+200F are not flagged. |
 | HUB008 | A wiki page is missing from `index.md` (hidden directories such as `.obsidian` are skipped). |
+| HUB009 | A wiki page carries a home-directory path: `/home/<user>`, `/Users/<user>`, `C:\Users\<user>` (any mix of `/`, `\` or JSON-doubled `\\`) or `~/<dir>`, in prose, front matter, code blocks or comments, on every hub tier; `wiki/code/` is not exempt, `wiki/checkpoints/` and `wiki/.seals/` are not scanned. Exempt: placeholders (`<user>`, `$USER`, `%USERNAME%`, `{user}`), the words `user`, `username` and `example`, shared system folders (`Shared`, `Public`, `Default`, `Default User`, `All Users`), CI and service account homes (`runner`, `runneradmin`, `node`, `ubuntu`, `vscode`, `codespace`, `gitpod`, `ec2-user`, `linuxbrew`), `~/.<dir>` and `~/Library`, and URLs other than `file://`. The finding names the line and kind only, never the path. Fix it by writing `<user>` or `<path>`. |
+
+`<native-runtime-command> hub scan-paths <file>...` runs the HUB009 check over any text file (the promote scan uses it for PR text, branch names and commit messages). It prints `HUB009 <file>:<line> <kind>` per hit, never the path, and exits 0 clean, 1 finding, 2 usage or unreadable file. Only exit 2 prints `Usage:`; a runtime older than 1.4.0 answers `Usage:` with exit 1, so treat `Usage:` as a refused command (`npx @scchearn/loam setup`), not a finding.
 
 Stamp grammar: front matter `provenance:` is a list of flat entries with exactly `origin`, `revision`, `actor`, `promoted_at`, `trust_tier_at_promotion`; one entry is appended per promotion or amend. A trailing ` # comment` is allowed; quotes must pair.
 

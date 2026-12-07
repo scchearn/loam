@@ -3,7 +3,7 @@ name: loam::syncing-code-graph
 description: "Reconcile the code graph in memory (wiki substrate) against the actual codebase. In --touched mode, re-summarizes only files a completed plan touched (cheap, post-plan gate). In --sweep mode, walks the whole repo and patches drift from out-of-band edits. Drift is accepted between gates; this skill is the only place the code graph is reconciled to the repo tree."
 allowed-tools: Read Glob Grep Write Edit Bash
 metadata:
-  version: "1.8.0"
+  version: "1.9.0"
   author: scchearn
   argument-hint: <codebase root> [--touched <plan-path> | --sweep] [--ref <commit>]
 ---
@@ -34,11 +34,11 @@ If both flags are given, error and stop.
 
 ## Step 0 — Engagement hub guard
 
-When the wiki root sits in an engagement hub (its repository root holds `.loam-hub.json`) and the codebase is a client clone, apply `/loam::ingesting-codebase` Step 0 before anything else, in both modes:
+When the codebase is a client clone (state carries `engagement_hub`, or the clone sits under a repository whose root holds `.loam-hub.json`), apply `/loam::ingesting-codebase` Step 0 before anything else, in both modes, and route memory per `loam-using/references/hubs.md` `## Engagement repos`. Never write into the clone. A candidate clone (`engagement_candidate`/`engagement_ambiguous`) is synced only after the user confirms the binding.
 
-- `git -C <hub> check-ignore -q code/` must succeed before any sync.
+- When the clone sits under the hub, `git -C <hub> check-ignore -q code/` must succeed before any sync.
 - Read `derived_summaries` in `.loam-hub.json`; absent or not `allowed: true` means output goes to the local-only wiki under `<configRoot>/hubs/local-code/<collection>/`, never a synced folder. Never write that field.
-- Pages live under `<wiki root>/code/<repo>/` (create it first; later `code/<slug>.md` means `code/<repo>/<slug>.md`; see ingestion Step 0 for name mapping and unmigrated flat pages); `<native-runtime-command> codegraph diff` keeps bodies out of the clone (`--body-store <dir>` overrides the location).
+- Pages live under `<wiki root>/code/<repo>/` (create it first; later `code/<slug>.md` means `code/<repo>/<slug>.md`). For a bound clone `<repo>` comes from the listed link, not the folder; see ingestion Step 0 for the name rule and unmigrated flat pages. Pass the wiki root explicitly: the runtime refuses to auto-resolve one from a client clone. `<native-runtime-command> codegraph diff` keeps bodies out of the clone (`--body-store <dir>` overrides the location).
 - Before committing, run `bash "${LOAM_SKILL_DIR:-${CLAUDE_SKILL_DIR}}/../loam-ingesting-codebase/scripts/scan-code-pages.sh"` (Windows: the `.ps1` twin through `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File`) over new and changed code pages. A missing gitleaks or any finding blocks the commit.
 
 ---

@@ -95,7 +95,16 @@ test('both skills carry the hub code-page guards and ship no private paths', asy
     assert.match(text, /<native-runtime-command>/);
     assert.doesNotMatch(text, /\b(plans|specs|goals)\//);
   }
+  for (const name of ['loam-ingesting-codebase', 'loam-syncing-code-graph']) {
+    const text = await read(`${SKILLS}/${name}/SKILL.md`);
+    assert.match(text, /`engagement_hub`/, `${name}: bound clones anywhere on disk`);
+    assert.match(text, /`## Engagement repos`/, `${name}: routes through hubs.md`);
+    assert.match(text, /Never write into the clone|Never write into the client clone/);
+    assert.match(text, /Pass the wiki root explicitly|the wiki root explicitly/);
+  }
   const ingest = await read(`${SKILLS}/loam-ingesting-codebase/SKILL.md`);
+  assert.match(ingest, /listed link's repo segment, not the folder name/);
+  assert.match(ingest, /`<name>--`|append `--` and the first 8 hex/);
   assert.match(ingest, /hubs\/local-code\//);
   assert.match(ingest, /--body-store/);
 });

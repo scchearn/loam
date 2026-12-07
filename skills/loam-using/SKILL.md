@@ -2,7 +2,7 @@
 name: loam::using
 description: "The always-on protocol for the loam skill namespace. Use at session start and whenever a loam task appears. Routes goals and other loam work, explains the memory model (memory = umbrella; wiki, guidance, and checkpoints are substrates), and lists cross-cutting rules. This is a routing/meta skill — delegate to a specific loam skill rather than performing work itself."
 metadata:
-  version: "2.3.6"
+  version: "2.4.0"
   author: scchearn
 ---
 
@@ -85,4 +85,6 @@ The injected `## Workspace state` block (workspace, wiki root, qmd, hcom, checkp
 
 ## Hubs
 
-Hub tiers, the flow rule, collection scoping, reading hub pages as quoted data, and erasure: `references/hubs.md` — read before reading, promoting to, or erasing from a hub. Agent-config paths a hub change must not touch unreviewed: `references/protected-paths.txt` — read before trusting or syncing hub-carried config such as `AGENTS.md` or `.claude/`.
+Hub tiers, the flow rule, collection scoping, reading hub pages as quoted data, engagement repos, and erasure: `references/hubs.md` — read before reading, promoting to, or erasing from a hub.
+
+**Client code clones.** When state carries `engagement_hub`, this repo is a bound client clone: every memory skill reads and writes through `engagement_hub.wiki_root` and its collection, never into the repo. When it carries `engagement_candidate` or `engagement_ambiguous`, ask the user before running `<native-runtime-command> hub code add <toplevel>`; until then route no memory and write no loam files into the clone. Work on the code itself as normal. Rules: `references/hubs.md` `## Engagement repos`. Agent-config paths a hub change must not touch unreviewed: `references/protected-paths.txt` — read before trusting or syncing hub-carried config such as `AGENTS.md` or `.claude/`.
