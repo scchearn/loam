@@ -1,4 +1,4 @@
-//! `hub` lint domain (HUB001-HUB008): the gate a hub runs before it accepts
+//! `hub` lint domain (HUB001-HUB009): the gate a hub runs before it accepts
 //! promoted memory. It runs only under `--only hub`, so default lint output
 //! stays unchanged.
 //!
@@ -57,6 +57,11 @@ const R_UNINDEXED: Rule = (
     "HUB008",
     "hub-page-unindexed",
     "Wiki page is missing from index.md",
+);
+const R_LOCAL_PATH: Rule = (
+    "HUB009",
+    "hub-local-path",
+    "Page carries a local home-directory path",
 );
 
 const SCOPE_DIRS: [&str; 4] = ["topics", "entities", "concepts", "analyses"];
@@ -496,6 +501,7 @@ pub(crate) fn findings(
 
     duplicates(&root, &wiki, &pages, &show, &mut sink);
     hidden(&pages, &show, &mut sink);
+    local_path(&pages, &show, &mut sink);
     unindexed(&wiki, &pages, &show, &mut sink);
     seals(&wiki, &pages, &show, &mut sink);
 
@@ -772,6 +778,245 @@ fn hidden(pages: &[Page], show: &impl Fn(&str) -> String, sink: &mut Sink) {
         };
         sink.add(finding(R_HIDDEN, &show(&page.rel), reason.to_owned()));
     }
+}
+
+// -- HUB009 -----------------------------------------------------------------
+
+const KIND_HOME: &str = "/home/<user>";
+const KIND_USERS: &str = "/Users/<user>";
+const KIND_DRIVE: &str = "C:\\Users\\<user>";
+const KIND_TILDE: &str = "~/";
+
+/// Home-directory segments that name no person: placeholders are caught by
+/// their first character, these by name (compared case-insensitively).
+const EXEMPT_SEGMENTS: [&str; 17] = [
+    "user",
+    "username",
+    "example",
+    "shared",
+    "public",
+    "default",
+    "runner",
+    "runneradmin",
+    "node",
+    "ubuntu",
+    "vscode",
+    "codespace",
+    "gitpod",
+    "ec2-user",
+    "linuxbrew",
+    // Windows profile names with a space; the segment scan stops at the
+    // space, so these are also matched as prefixes in `drive_hit`.
+    "default user",
+    "all users",
+];
+
+/// A character that may precede a match.
+fn path_boundary(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '`' | '\'' | '"' | '(' | '[' | '{' | '<' | '=' | ',' | ';' | ':' | '|' | '*'
+        )
+}
+
+/// A character that ends a home-directory segment.
+fn segment_end(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '/' | '\\' | '`' | '\'' | '"' | ')' | ']' | ',' | ';' | ':' | '|' | '*'
+        )
+}
+
+/// Length in bytes of the segment at the start of `rest`.
+fn segment_len(rest: &str) -> usize {
+    rest.find(segment_end).unwrap_or(rest.len())
+}
+
+fn exempt_segment(segment: &str, tilde: bool) -> bool {
+    segment.starts_with(['<', '$', '%', '{'])
+        || EXEMPT_SEGMENTS
+            .iter()
+            .any(|name| segment.eq_ignore_ascii_case(name))
+        || (tilde && (segment.starts_with('.') || segment.eq_ignore_ascii_case("library")))
+}
+
+/// Length of a `/`, `\` or JSON-doubled `\\` separator at the start of `rest`.
+fn separator_len(rest: &str) -> usize {
+    if rest.starts_with("\\\\") {
+        2
+    } else if rest.starts_with(['/', '\\']) {
+        1
+    } else {
+        0
+    }
+}
+
+/// `<drive>:` + `Users` + `<seg>` at the start of `rest`; returns the byte
+/// length consumed and whether the segment counts.
+fn drive_hit(rest: &str) -> Option<(usize, bool)> {
+    let bytes = rest.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return None;
+    }
+    let mut at = 2;
+    let sep = separator_len(&rest[at..]);
+    if sep == 0
+        || !rest
+            .get(at + sep..at + sep + 5)?
+            .eq_ignore_ascii_case("users")
+    {
+        return None;
+    }
+    at += sep + 5;
+    let sep = separator_len(&rest[at..]);
+    if sep == 0 {
+        return None;
+    }
+    at += sep;
+    let tail = &rest[at..];
+    for spaced in ["default user", "all users"] {
+        let Some(head) = tail.get(..spaced.len()) else {
+            continue;
+        };
+        if head.eq_ignore_ascii_case(spaced)
+            && tail[spaced.len()..].chars().next().is_none_or(segment_end)
+        {
+            return Some((at + spaced.len(), false));
+        }
+    }
+    segment_hit(rest, at, false)
+}
+
+/// The segment starting at byte `at` of `rest`: `None` when it is empty.
+fn segment_hit(rest: &str, at: usize, tilde: bool) -> Option<(usize, bool)> {
+    let len = segment_len(&rest[at..]);
+    (len > 0).then(|| (at + len, !exempt_segment(&rest[at..at + len], tilde)))
+}
+
+/// True when `line[..at]` ends with `file://` or `file:///` (any case).
+fn after_file_scheme(line: &str, at: usize) -> bool {
+    let head = &line.as_bytes()[..at];
+    ["file://", "file:///"].iter().any(|scheme| {
+        head.len() >= scheme.len()
+            && head[head.len() - scheme.len()..].eq_ignore_ascii_case(scheme.as_bytes())
+    })
+}
+
+/// True when the whitespace-delimited token around `at` is a URL with a
+/// scheme other than `file`.
+fn in_url(line: &str, at: usize) -> bool {
+    let start = line[..at].rfind(char::is_whitespace).map_or(0, |n| {
+        n + line[n..].chars().next().map_or(1, char::len_utf8)
+    });
+    let end = line[at..]
+        .find(char::is_whitespace)
+        .map_or(line.len(), |n| at + n);
+    let token = &line[start..end];
+    let mut from = 0;
+    while let Some(found) = token[from..].find("://") {
+        let colon = from + found;
+        let scheme_start = token[..colon]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map_or(0, |n| n + 1);
+        let scheme = &token[scheme_start..colon];
+        if !scheme.is_empty() && !scheme.eq_ignore_ascii_case("file") {
+            return true;
+        }
+        from = colon + 3;
+    }
+    false
+}
+
+/// Home-directory paths in `text` as `(1-based line, kind)`, one per path
+/// (overlapping forms count once). The one implementation behind HUB009 and
+/// `loam hub scan-paths`. Kinds never carry the user segment or the path.
+pub(crate) fn local_paths(text: &str) -> Vec<(usize, &'static str)> {
+    let mut hits = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let mut skip_to = 0;
+        let mut prev: Option<char> = None;
+        for (at, c) in line.char_indices() {
+            let before = prev;
+            prev = Some(c);
+            if at < skip_to {
+                continue;
+            }
+            let boundary = before.is_none_or(path_boundary) || after_file_scheme(line, at);
+            if !boundary {
+                continue;
+            }
+            let rest = &line[at..];
+            let found = if let Some(hit) = drive_hit(rest) {
+                Some((hit, KIND_DRIVE))
+            } else if rest.starts_with("/home/") {
+                segment_hit(rest, 6, false).map(|hit| (hit, KIND_HOME))
+            } else if rest.starts_with("/Users/") {
+                segment_hit(rest, 7, false).map(|hit| (hit, KIND_USERS))
+            } else if rest.starts_with("~/") {
+                segment_hit(rest, 2, true).map(|hit| (hit, KIND_TILDE))
+            } else {
+                None
+            };
+            let Some(((len, counts), kind)) = found else {
+                continue;
+            };
+            skip_to = at + len;
+            if counts && !in_url(line, at) {
+                hits.push((index + 1, kind));
+            }
+        }
+    }
+    hits
+}
+
+fn local_path(pages: &[Page], show: &impl Fn(&str) -> String, sink: &mut Sink) {
+    for page in pages.iter().filter(|p| !p.rel.starts_with("checkpoints/")) {
+        for (line, kind) in local_paths(&page.content) {
+            let mut found = finding(
+                R_LOCAL_PATH,
+                &show(&page.rel),
+                format!("line {line}: {kind}"),
+            );
+            found.line = line;
+            sink.add(found);
+        }
+    }
+}
+
+/// `loam hub scan-paths <file>...`: HUB009 over arbitrary text files (promote
+/// PR text, branch names, commit messages). Exit 0 clean, 1 a finding (one
+/// `HUB009 <file>:<line> <kind>` line each), 2 usage or an unreadable or
+/// non-UTF-8 file. `Usage:` prints only with exit 2: an older runtime answers
+/// the unknown subcommand with usage and exit 1, and callers tell the two
+/// apart by that text.
+pub(crate) fn scan_paths(args: impl Iterator<Item = String>) -> i32 {
+    let files: Vec<String> = args.collect();
+    if files.is_empty() || files.iter().any(|f| f.starts_with('-')) {
+        eprintln!(
+            "Usage: loam hub scan-paths <file>...\n\n  Exits 0 clean, 1 home-directory path found, 2 usage or unreadable file."
+        );
+        return 2;
+    }
+    let mut texts = Vec::with_capacity(files.len());
+    for file in &files {
+        match fs::read(file).map(String::from_utf8) {
+            Ok(Ok(text)) => texts.push(text),
+            _ => {
+                eprintln!("hub scan-paths: cannot read {file} as UTF-8 text");
+                return 2;
+            }
+        }
+    }
+    let mut found = false;
+    for (file, text) in files.iter().zip(&texts) {
+        for (line, kind) in local_paths(text) {
+            println!("HUB009 {file}:{line} {kind}");
+            found = true;
+        }
+    }
+    i32::from(found)
 }
 
 // -- HUB008 -----------------------------------------------------------------
@@ -1307,6 +1552,38 @@ mod tests {
 
     fn page(stamps: &[Stamp]) -> String {
         format!("---\ntitle: T\n{}---\n\n# T\n", render_provenance(stamps))
+    }
+
+    #[test]
+    fn local_paths_count_overlapping_forms_once() {
+        assert_eq!(local_paths("C:/Users/jdoe/src"), vec![(1, KIND_DRIVE)]);
+        assert_eq!(local_paths("x C:\\\\Users\\\\jdoe"), vec![(1, KIND_DRIVE)]);
+        assert_eq!(
+            local_paths("a\n(/home/jdoe) [~/w] file:///Users/jdoe/x\nfile:///C:/Users/jdoe"),
+            vec![
+                (2, KIND_HOME),
+                (2, KIND_TILDE),
+                (2, KIND_USERS),
+                (3, KIND_DRIVE)
+            ]
+        );
+    }
+
+    #[test]
+    fn local_paths_skip_exempt_and_non_boundary_text() {
+        for text in [
+            "/home/<user>/x",
+            "C:\\Users\\All Users\\x",
+            "~/.ssh/config",
+            "~/Library/Caches",
+            "a/home/jdoe",
+            "https://h.example/p?x=/home/jdoe",
+            "/home/",
+            "\u{00e9}/home/jdoe",
+        ] {
+            assert_eq!(local_paths(text), vec![], "{text}");
+        }
+        assert_eq!(local_paths("\u{00e9} /home/jdoe"), vec![(1, KIND_HOME)]);
     }
 
     #[test]

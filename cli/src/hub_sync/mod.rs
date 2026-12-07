@@ -9,4 +9,5 @@ pub mod forge;
 pub mod index;
 pub mod links;
 pub mod registry;
+pub mod repo_key;
 pub mod revoke;
