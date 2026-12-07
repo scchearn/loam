@@ -73,7 +73,7 @@ export async function harvestTick({
   const config = await readHarvestConfig(globalRoot, env);
   if (!config.enabled || harvestRecursion(payload, env)) return { action: 'skip', reason: 'disabled' };
   const workspace = await canonicalWorkspace(payload.cwd || payload.directory || payload.workspace?.root || process.cwd());
-  if (await isHubWorkspace(workspace)) return { action: 'skip', reason: HUB_SKIP_REASON, workspace };
+  if (await isHubWorkspace(workspace, { env })) return { action: 'skip', reason: HUB_SKIP_REASON, workspace };
   const sessionId = typeof payload.session_id === 'string' && payload.session_id ? payload.session_id : null;
   if (!sessionId) return { action: 'skip', reason: 'session_unknown' };
   const state = await readHarvestState(globalRoot, workspace, sessionId);
@@ -207,7 +207,7 @@ export async function runHarvest({
   const root = join(resolve(globalRoot), 'run', hash(canonical).slice(0, 16));
   await mkdir(root, { recursive: true, mode: 0o700 });
   await mkdir(join(root, 'harvest'), { recursive: true, mode: 0o700 });
-  if (await isHubWorkspace(canonical)) {
+  if (await isHubWorkspace(canonical, { env })) {
     // Public reason reaches finishHookWorker (recorded as skipped); the typed reason stays in last-run and detail.
     await atomicJson(harvestLastRunPath(globalRoot, canonical), {
       schema: 1, completed_at: Date.now(), status: 'skipped', reason: HUB_SKIP_REASON,

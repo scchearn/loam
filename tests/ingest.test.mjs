@@ -9,6 +9,7 @@ import { test } from 'node:test';
 
 import { fingerprintActionable } from '../integration/ingest-fingerprint.mjs';
 import { createGitWorkspace } from './fixtures/git-workspace.mjs';
+import { writeCloneMap } from './fixtures/clone-map.mjs';
 import {
   bindNativeAgent, claudeSessionName, dispatchBoundary, finalizeNativeAgentRun,
   finalizeWorkerRun, gate, ingestStatus, inspectIntent, prepareNativeAgentRun, prepareWorkerRun,
@@ -139,6 +140,32 @@ test('boundary gate skips a hub workspace even when background ingest is opted i
     assert.equal(result.action, 'skip');
     assert.equal(result.reason, 'nothing_to_do');
     assert.equal(result.detail, 'hub_workspace');
+  } finally {
+    await ws.cleanup();
+  }
+});
+
+test('boundary gate skips bound and candidate engagement clones, not released ones, and fails closed on a bad map', async () => {
+  const ws = await createGitWorkspace();
+  const globalRoot = join(await ws.tempDir('global-parent'), 'global');
+  const configDir = await ws.tempDir('config');
+  const env = { ...ON, LOAM_CONFIG_DIR: configDir };
+  try {
+    for (const state of ['bound', 'candidate']) {
+      await writeCloneMap(configDir, { records: [[ws.root, state]] });
+      const result = await gate({ harness: 'claude', payload: { cwd: join(ws.root, 'src') }, globalRoot, env });
+      assert.equal(result.action, 'skip', state);
+      assert.equal(result.reason, 'nothing_to_do', state);
+      assert.equal(result.detail, 'hub_workspace', state);
+    }
+    for (const text of ['{not json', '{"schema":"2","records":[]}\n']) {
+      await writeCloneMap(configDir, { text });
+      const result = await gate({ harness: 'claude', payload: { cwd: ws.root }, globalRoot, env });
+      assert.equal(result.detail, 'hub_workspace', text);
+    }
+    await writeCloneMap(configDir, { records: [[ws.root, 'released']] });
+    const released = await gate({ harness: 'claude', payload: { cwd: ws.root }, globalRoot, env });
+    assert.notEqual(released.detail, 'hub_workspace');
   } finally {
     await ws.cleanup();
   }

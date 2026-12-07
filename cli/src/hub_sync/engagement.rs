@@ -1,98 +1,101 @@
-//! Engagement code clones. An engagement hub's marker (`.loam-hub.json`)
-//! lists client code repos; each link that passes the one link validator and
-//! binds to a `client-code` source for this engagement is cloned under the
-//! hub's git-ignored `code/` with that source's account.
+//! Engagement code repo lists and the clone map. An engagement hub's marker
+//! (`.loam-hub.json`) lists client code repos by URL; [`sync_code`] reads
+//! those lists from the hubs' committed objects, and [`refresh_clones`]
+//! brings the machine-local clone map in line with them: it re-verifies
+//! bindings and candidates by reading git config files, records candidates
+//! found among hook-ledger session directories, releases repos no active
+//! engagement lists, and reports each listed repo. Nothing here clones,
+//! fetches, pulls, checks out, writes into or deletes a client repo, creates
+//! the hub's `code/`, runs git in a code repo or mints a token for client
+//! code; the only git it runs reads a hub's own objects.
 //!
 //! Rules the code below keeps:
-//! - Only links `followable` returns are cloned: the source tier and the
+//! - Only links `followable` returns are listed: the source tier and the
 //!   effective tier (marker narrowing applied) must both be engagement.
 //! - The marker is read from the committed object database at `HEAD`, capped
 //!   at `MAX_MARKER_BYTES`, never from the working tree.
-//! - A client-code source binds to a hub as `<ours-source-id>/<repo-name>`;
-//!   when two listed hubs resolve to the same binding nothing is followed.
-//! - A new link waits in `pending_links`; `--accept` takes only a link a
-//!   previous run already reported pending.
-//! - `code/` must be ignored by the hub (`.git/info/exclude` is the fallback,
-//!   outside the working tree) or nothing is cloned.
-//! - The one hardened git runner is reused: https only (a user `insteadOf`
-//!   rewrite to another protocol becomes a refusal), token scoped to the
-//!   clone URL, no hooks, submodules or LFS.
-//! - Nothing is ever written into a client clone, and client clones are not
-//!   indexed.
-//! - A link whose bound source is unavailable or no longer lists the repo is
-//!   not cloned and causes no token request.
+//! - Links are validated by shape alone (`links::validate_marker_link`);
+//!   `role: client-code` sources play no part.
+//! - Links are deduplicated on their repo key (`repo_key`).
+//! - Only `hub code add` binds. A candidate is a proposal; a released record
+//!   returns to `bound` only if `hub code add` made it.
+//! - A hub whose list could not be read this run (source unavailable, marker
+//!   invalid) keeps the list the map already holds; one revoked, gone or no
+//!   longer engagement-tier drops its list, which releases its bindings.
+//! - The 1.3.x migration ([`migrate`]) runs first, under the lock: it binds
+//!   no loam-made `<hub>/code/<dir>` clone (each is reported once), turns
+//!   revoked `code_links` into released records, removes only
+//!   `<hub>/code/.tmp-*` (through `revoke.rs`), and saves the clone map
+//!   before it rewrites the registry.
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::config::{normalize, HubConfig, Role, Source};
+use super::clones::{self, CloneMap, HubRepos, Listed, MatchKind, Record, RecordState};
+use super::config::{normalize, Role, Source};
 use super::engine::{
-    accepts, clone_url_ok, exists, is_clone_dir, mint_token, read_marker, Auth, EngineError, Env,
-    Git, MarkerState, Options, SourceListing,
+    is_clone_dir, read_marker, EngineError, Env, Git, MarkerState, Options, SourceListing,
 };
-use super::forge::{ForgeRunner, ListedRepo};
-use super::links::{bound_sources, effective_tier, followable, CodeLink};
-use super::registry::{normalize_repo_id, Entry, Registry, State, SyncLock};
+use super::forge::ListedRepo;
+use super::links::{effective_tier, followable, CodeLink};
+use super::registry::{normalize_repo_id, Registry, State, SyncLock};
+use super::repo_key::{self, RepoKey};
 use crate::hub_check::Tier;
 
-/// The directory under an engagement hub that holds client code clones.
+/// The directory under an engagement hub where 1.3.x cloned client code.
+/// Kept as a name: the hold, the skeleton ignore rule and the qmd mask still
+/// protect it, and prune refuses while clones sit there.
 pub const CODE_DIR: &str = "code";
 
-/// What happened to one code link.
+/// What one listed code repo (or one released record) is on this machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodeOutcome {
-    /// The engagement hub's registry id.
+    /// The engagement hub's registry id; empty when the hub is gone.
     pub hub: String,
-    /// The canonical clone URL (no credentials).
+    /// The hub's collection.
+    pub collection: String,
+    /// The canonical link URL (no credentials); empty for a refused link.
     pub link: String,
-    /// `pending`, `would_pend`, `cloned`, `would_clone`, `present`,
-    /// `clone_failed`, `clone_dir_occupied`, `not_visible`,
-    /// `source_unavailable`, `code_dir_refused`.
+    /// `bound`, `bound_missing`, `candidate`, `not_on_this_machine`,
+    /// `released`, `ambiguous` or `refused`.
     pub status: &'static str,
-    /// A redacted reason or the refusal code.
+    /// The refusal code, `count=<n>` for candidates, or empty.
     pub detail: String,
-    /// Whether the bound source's listing still shows the repo (feeds
-    /// revocation); `None` when that listing was unavailable. `revoke`
-    /// counts refused fetches for a clone that is no longer visible.
-    pub visible: Option<bool>,
-    /// The clone's directory name under `<hub>/code/`.
-    pub key: String,
-    /// The client-code source that accepted the link.
-    pub source_id: String,
+    /// Local paths (bindings, candidates, a released record). Output hides
+    /// them unless `--verbose`.
+    pub paths: Vec<String>,
+}
+
+/// A hub's committed repo list, as read this run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubList {
+    pub hub: String,
+    pub collection: String,
+    /// Valid links, deduplicated on their repo key, in marker order.
+    pub links: Vec<CodeLink>,
+}
+
+/// A record that became (or still is) released and whose one-time
+/// `code_repo_released` note is due.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Released {
+    pub collection: String,
+    pub link: String,
+    pub path: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CodeReport {
     pub outcomes: Vec<CodeOutcome>,
-    /// `(hub id, canonical url)` of validated `client_shared` links, for the
-    /// indexing step; this module neither clones nor indexes them.
+    /// `(hub id, canonical url)` of validated `client_shared` links; this
+    /// module neither clones nor indexes them.
     pub client_shared: Vec<(String, String)>,
-    /// `(hub id, canonical url)` of pending links an accept is taking now,
-    /// for the CLI to print before the clones run.
-    pub accepting: Vec<(String, String)>,
-    /// Run-level notes: `code_link_refused <code>`, `marker_invalid <reason>`,
-    /// `hub_not_listed`, ...
+    /// Run-level notes: `marker_invalid <reason>`, `hub_not_listed`,
+    /// `code_candidate_forgotten`, ...
     pub notes: Vec<String>,
-}
-
-/// The listing's view of a link: compares the canonical URL with the forge's
-/// clone URL, ignoring case, userinfo, a trailing `.git` and a trailing `/`.
-fn same_repo_url(a: &str, b: &str) -> bool {
-    fn norm(url: &str) -> String {
-        let lower = url.to_ascii_lowercase();
-        let (scheme, rest) = lower.split_once("://").unwrap_or(("", &lower));
-        let rest = match rest.split_once('/') {
-            Some((authority, path)) => {
-                let host = authority.rsplit('@').next().unwrap_or(authority);
-                format!("{host}/{path}")
-            }
-            None => rest.to_owned(),
-        };
-        let rest = rest.trim_end_matches('/');
-        let rest = rest.strip_suffix(".git").unwrap_or(rest);
-        format!("{scheme}://{rest}")
-    }
-    norm(a) == norm(b)
+    /// The lists read this run, one per engagement hub whose marker was read.
+    pub lists: Vec<HubList>,
+    /// One-time `code_repo_released` notes due this run.
+    pub released: Vec<Released>,
 }
 
 /// The hub clone's tier before its marker narrows it: the narrowest tier any
@@ -106,26 +109,20 @@ fn source_tier(sources: &[&Source]) -> Tier {
         .unwrap_or(Tier::Restricted)
 }
 
-struct Runner<'a, R: ForgeRunner> {
-    runner: &'a R,
+struct Runner {
     git: Git,
     clone_root: PathBuf,
-    registry_path: PathBuf,
-    lock: Option<&'a SyncLock>,
-    opts: &'a Options,
-    tokens: BTreeMap<String, Result<Auth, String>>,
     report: CodeReport,
 }
 
-/// Runs the engagement pass over every registered engagement hub. Call it
-/// after `engine::sync`. `lock` is required unless `opts.dry_run`; a dry run
-/// writes nothing and makes no network call.
-pub fn sync_code<R: ForgeRunner>(
-    runner: &R,
+/// Reads every registered engagement hub's committed repo list. Call it
+/// after `engine::sync`, then [`refresh_clones`] once revocation has run.
+/// `lock` is required unless `opts.dry_run`. The pass writes nothing and
+/// makes no network call; it only reads committed markers.
+pub fn sync_code(
     env: &Env,
     lock: Option<&SyncLock>,
-    registry: &mut Registry,
-    config: &HubConfig,
+    registry: &Registry,
     inputs: &[SourceListing],
     opts: &Options,
 ) -> Result<CodeReport, EngineError> {
@@ -135,26 +132,16 @@ pub fn sync_code<R: ForgeRunner>(
     let clone_root = normalize(&env.clone_root);
     let hooks = clone_root.join(".nohooks");
     let mut pass = Runner {
-        runner,
         git: Git::new(opts.git, hooks, opts.git_timeout, opts.capture_cap),
         clone_root,
-        registry_path: env.registry_path.clone(),
-        lock,
-        opts,
-        tokens: BTreeMap::new(),
         report: CodeReport::default(),
     };
-    pass.run(registry, config, inputs)?;
+    pass.run(registry, inputs);
     Ok(pass.report)
 }
 
-impl<R: ForgeRunner> Runner<'_, R> {
-    fn run(
-        &mut self,
-        registry: &mut Registry,
-        config: &HubConfig,
-        inputs: &[SourceListing],
-    ) -> Result<(), EngineError> {
+impl Runner {
+    fn run(&mut self, registry: &Registry, inputs: &[SourceListing]) {
         // Hubs we list and the sources that grant each.
         let mut listed: BTreeMap<String, (ListedRepo, Vec<&Source>)> = BTreeMap::new();
         for input in inputs {
@@ -172,401 +159,657 @@ impl<R: ForgeRunner> Runner<'_, R> {
                 }
             }
         }
-        // Hub ids per binding, over every listed hub: a binding two hubs
-        // share is ambiguous and binds nothing.
-        let mut claims: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (id, (repo, sources)) in &listed {
-            for s in sources {
-                claims
-                    .entry(format!("{}/{}", s.id, repo.name))
-                    .or_default()
-                    .insert(id.clone());
-            }
-        }
-        for idx in 0..registry.entries.len() {
-            let entry = &registry.entries[idx];
+        for entry in &registry.entries {
             if entry.tier != Tier::Engagement || !matches!(entry.state, State::Live | State::Held) {
                 continue;
             }
-            let Some((repo, sources)) = listed.get(&entry.forge_repo_id) else {
+            let Some((_, sources)) = listed.get(&entry.forge_repo_id) else {
                 self.report.notes.push("hub_not_listed".to_owned());
                 continue;
             };
             let tier = source_tier(sources);
-            let bindings: Vec<String> = sources
-                .iter()
-                .map(|s| format!("{}/{}", s.id, repo.name))
-                .collect();
-            if bindings
-                .iter()
-                .any(|b| claims.get(b).is_some_and(|hubs| hubs.len() > 1))
-            {
-                self.report
-                    .notes
-                    .push("engagement_binding_ambiguous".to_owned());
-                continue;
-            }
-            self.hub(registry, idx, config, inputs, &bindings, tier)?;
+            self.hub(entry, tier);
         }
-        Ok(())
     }
 
-    fn persist(&self, registry: &mut Registry) -> Result<(), EngineError> {
-        if self.opts.dry_run {
-            return Ok(());
-        }
-        let lock = self.lock.ok_or(EngineError::LockRequired)?;
-        registry.save(lock, &self.registry_path, self.opts.now)?;
-        Ok(())
-    }
-
-    fn push(&mut self, hub: &str, link: &CodeLink, status: &'static str, detail: &str) {
-        self.report.outcomes.push(CodeOutcome {
-            hub: hub.to_owned(),
-            link: link.url.clone(),
-            status,
-            detail: detail.to_owned(),
-            visible: None,
-            key: link.repo.to_ascii_lowercase(),
-            source_id: link.source_id.clone(),
-        });
-    }
-
-    fn hub(
-        &mut self,
-        registry: &mut Registry,
-        idx: usize,
-        config: &HubConfig,
-        inputs: &[SourceListing],
-        bindings: &[String],
-        source_tier: Tier,
-    ) -> Result<(), EngineError> {
-        let entry = registry.entries[idx].clone();
-        // Write-or-delete guard, before anything touches the hub.
+    fn hub(&mut self, entry: &super::registry::Entry, source_tier: Tier) {
         let hub_dir = PathBuf::from(&entry.path);
         if !entry.path_is_under(&self.clone_root) || !is_clone_dir(&hub_dir) {
             self.report.notes.push("hub_path_refused".to_owned());
-            return Ok(());
+            return;
         }
         let marker = match read_marker(&self.git, &hub_dir, "HEAD") {
             MarkerState::Valid(m) => m,
             MarkerState::Absent => Default::default(),
             MarkerState::Invalid(why) => {
-                // Fail closed: nothing followed, pending links kept as they were.
+                // Fail closed: nothing new is followed; the map keeps the
+                // list it already holds for this hub.
                 self.report.notes.push(format!("marker_invalid {why}"));
-                return Ok(());
+                return;
             }
         };
         let (effective, _) = effective_tier(source_tier, marker.tier);
-        let mut bound: Vec<&Source> = Vec::new();
-        for binding in bindings {
-            for s in bound_sources(config, binding) {
-                if !bound.iter().any(|b| b.id == s.id) {
-                    bound.push(s);
-                }
-            }
-        }
-        let follow = followable(source_tier, effective, &marker, &bound);
+        let follow = followable(source_tier, effective, &marker);
         for why in &follow.refused {
-            self.report
-                .notes
-                .push(format!("code_link_refused {}", why.code()));
+            self.report.outcomes.push(CodeOutcome {
+                hub: entry.forge_repo_id.clone(),
+                collection: entry.collection.clone(),
+                link: String::new(),
+                status: "refused",
+                detail: why.code().to_owned(),
+                paths: Vec::new(),
+            });
         }
         for link in &follow.client_shared {
             self.report
                 .client_shared
                 .push((entry.forge_repo_id.clone(), link.url.clone()));
         }
-        // Dedupe on the case-folded URL, then on the case-folded clone dir
-        // (case-insensitive filesystems).
-        let mut seen_url = BTreeSet::new();
-        let mut seen_dir: BTreeMap<String, String> = BTreeMap::new();
-        let mut links: Vec<(CodeLink, String)> = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut links = Vec::new();
         for link in &follow.code {
-            if !seen_url.insert(link.url.to_ascii_lowercase()) {
-                continue;
-            }
-            let key = link.repo.to_ascii_lowercase();
-            if !super::registry::is_code_dir_name(&key) {
-                self.push(
-                    &entry.forge_repo_id,
-                    link,
-                    "clone_dir_occupied",
-                    "bad_dir_name",
-                );
-                continue;
-            }
-            if seen_dir.contains_key(&key) {
-                self.push(
-                    &entry.forge_repo_id,
-                    link,
-                    "clone_dir_occupied",
-                    "dir_collision",
-                );
-                continue;
-            }
-            seen_dir.insert(key.clone(), link.url.clone());
-            links.push((link.clone(), key));
-        }
-        // Pending links the marker no longer carries are dropped.
-        let wanted: BTreeSet<String> = links.iter().map(|(l, _)| l.url.clone()).collect();
-        let mut pending = entry.pending_links.clone();
-        pending.retain(|p| wanted.contains(p));
-        let mut guard: Option<Result<(), &'static str>> = None;
-        // A hub that already holds clones is re-checked every run: the ignore
-        // rule must still hold, or clones would show as untracked changes.
-        if !self.opts.dry_run && has_clones(&hub_dir.join(CODE_DIR)) {
-            let checked = self.ensure_code_ignored(&hub_dir);
-            if let Err(why) = checked {
-                self.report.notes.push(why.to_owned());
-            }
-            guard = Some(checked);
-        }
-        for (link, key) in &links {
-            let hub = entry.forge_repo_id.clone();
-            let Some(input) = inputs.iter().find(|i| i.source.id == link.source_id) else {
-                self.push(&hub, link, "source_unavailable", "not_in_run");
-                continue;
-            };
-            // The client-code listing is used only to see the repo is still
-            // visible; an unavailable listing is no reason to clone or revoke.
-            let visible = match &input.listing {
-                Err(_) => None,
-                Ok(l) => Some(
-                    l.repos
-                        .iter()
-                        .any(|r| same_repo_url(&r.clone_url, &link.url)),
-                ),
-            };
-            let (status, detail) = self.decide(
-                &hub_dir,
-                &entry,
-                &bound,
-                link,
-                key,
-                visible,
-                &mut pending,
-                &mut guard,
-            );
-            self.report.outcomes.push(CodeOutcome {
-                hub,
-                link: link.url.clone(),
-                status,
-                detail,
-                visible,
-                key: key.clone(),
-                source_id: link.source_id.clone(),
-            });
-        }
-        if pending != entry.pending_links {
-            registry.entries[idx].pending_links = pending;
-            self.persist(registry)?;
-        }
-        Ok(())
-    }
-
-    /// What to do with one visible-or-not link; performs the clone when it
-    /// is confirmed.
-    #[allow(clippy::too_many_arguments)]
-    fn decide(
-        &mut self,
-        hub_dir: &Path,
-        entry: &Entry,
-        bound: &[&Source],
-        link: &CodeLink,
-        key: &str,
-        visible: Option<bool>,
-        pending: &mut Vec<String>,
-        guard: &mut Option<Result<(), &'static str>>,
-    ) -> (&'static str, String) {
-        match visible {
-            None => return ("source_unavailable", "listing_unavailable".to_owned()),
-            Some(false) => return ("not_visible", String::new()),
-            Some(true) => {}
-        }
-        // The hub's own code pages are `wiki/code/`; the root `code/` is for
-        // client clones, which needs the `wiki/` layout.
-        if entry.wiki_root == entry.path {
-            return ("code_dir_refused", "engagement_layout".to_owned());
-        }
-        let target = hub_dir.join(CODE_DIR).join(key);
-        if exists(&target) {
-            if is_clone_dir(&target) && self.origin_is(&target, &link.url) {
-                pending.retain(|p| p != &link.url);
-                return ("present", String::new());
-            }
-            return ("clone_dir_occupied", "not_this_clone".to_owned());
-        }
-        let confirmed = pending.contains(&link.url) && self.accepts_link(entry, &link.url);
-        if !confirmed {
-            if self.opts.dry_run {
-                return ("would_pend", String::new());
-            }
-            if !pending.contains(&link.url) {
-                pending.push(link.url.clone());
-            }
-            return ("pending", String::new());
-        }
-        if self.opts.dry_run {
-            return ("would_clone", String::new());
-        }
-        self.report
-            .accepting
-            .push((entry.forge_repo_id.clone(), link.url.clone()));
-        if !clone_url_ok(&link.url, self.opts.git) {
-            return ("clone_failed", "clone_url_refused".to_owned());
-        }
-        let ready = *guard.get_or_insert_with(|| self.ensure_code_ignored(hub_dir));
-        if let Err(why) = ready {
-            return ("code_dir_refused", why.to_owned());
-        }
-        let Some(source) = bound.iter().find(|s| s.id == link.source_id) else {
-            return ("source_unavailable", "not_bound".to_owned());
-        };
-        match self.clone_link(hub_dir, source, link, key) {
-            Ok(()) => {
-                pending.retain(|p| p != &link.url);
-                ("cloned", String::new())
-            }
-            Err(detail) => ("clone_failed", detail),
-        }
-    }
-
-    /// `--accept <hub>` (id or collection) takes every pending link of that
-    /// hub; `--accept <hub>:<url>` takes one. A bare URL is ambiguous (it
-    /// names no hub) and takes nothing.
-    fn accepts_link(&mut self, entry: &Entry, url: &str) -> bool {
-        let mut taken = false;
-        for arg in &self.opts.accept_links {
-            let hub_prefixed = [entry.forge_repo_id.as_str(), entry.collection.as_str()]
-                .iter()
-                .any(|h| {
-                    arg.len() > h.len() + 1
-                        && arg.as_bytes()[h.len()] == b':'
-                        && arg[..h.len()].eq_ignore_ascii_case(h)
-                        && arg[h.len() + 1..].eq_ignore_ascii_case(url)
-                });
-            if accepts(arg, entry) || hub_prefixed {
-                taken = true;
-            } else if arg.eq_ignore_ascii_case(url) {
-                let note = "accept_ambiguous_url".to_owned();
-                if !self.report.notes.contains(&note) {
-                    self.report.notes.push(note);
-                }
+            if seen.insert(link.key.clone()) {
+                links.push(link.clone());
             }
         }
-        taken
-    }
-
-    fn origin_is(&self, dir: &Path, url: &str) -> bool {
-        self.git
-            .ok_text(dir, &["config", "--get", "remote.origin.url"])
-            .is_some_and(|o| o.eq_ignore_ascii_case(url))
-    }
-
-    /// `code/` must be a real directory (or absent), hold no tracked file and
-    /// be ignored by the hub; `.git/info/exclude` is added when it is not.
-    fn ensure_code_ignored(&self, hub_dir: &Path) -> Result<(), &'static str> {
-        let code = hub_dir.join(CODE_DIR);
-        match fs::symlink_metadata(&code) {
-            Ok(m) if !m.is_dir() => return Err("code_not_a_directory"),
-            _ => {}
-        }
-        let tracked = self.git.run(
-            Some(hub_dir),
-            None,
-            &["ls-files", "-z", "--", ":(icase)code"],
-        );
-        if !tracked.ok || !tracked.stdout.is_empty() {
-            return Err("code_dir_tracked");
-        }
-        let ignored = |git: &Git| {
-            git.run(Some(hub_dir), None, &["check-ignore", "-q", "code/"])
-                .code
-                == Some(0)
-        };
-        if !ignored(&self.git) {
-            let info = hub_dir.join(".git").join("info");
-            let exclude = info.join("exclude");
-            if fs::symlink_metadata(&info).is_ok_and(|m| m.file_type().is_symlink())
-                || fs::symlink_metadata(&exclude).is_ok_and(|m| !m.is_file())
-            {
-                return Err("code_dir_not_ignored");
-            }
-            fs::create_dir_all(&info).map_err(|_| "code_dir_not_ignored")?;
-            let mut text = fs::read_to_string(&exclude).unwrap_or_default();
-            if !text.is_empty() && !text.ends_with('\n') {
-                text.push('\n');
-            }
-            text.push_str("code/\n");
-            fs::write(&exclude, text).map_err(|_| "code_dir_not_ignored")?;
-            if !ignored(&self.git) {
-                return Err("code_dir_not_ignored");
-            }
-        }
-        Ok(())
-    }
-
-    fn auth_for(&mut self, source: &Source) -> Result<Auth, String> {
-        let runner = self.runner;
-        self.tokens
-            .entry(source.id.clone())
-            .or_insert_with(|| mint_token(runner, source))
-            .clone()
-    }
-
-    /// Clone into `code/.tmp-<key>` then rename into place.
-    fn clone_link(
-        &mut self,
-        hub_dir: &Path,
-        source: &Source,
-        link: &CodeLink,
-        key: &str,
-    ) -> Result<(), String> {
-        let code = hub_dir.join(CODE_DIR);
-        fs::create_dir_all(&code).map_err(|_| "code_dir_unwritable".to_owned())?;
-        let (real_hub, real_code) = (normalize(hub_dir), normalize(&code));
-        if real_code != real_hub.join(CODE_DIR) || !real_code.is_dir() {
-            return Err("code_dir_outside_hub".to_owned());
-        }
-        let final_dir = real_code.join(key);
-        let tmp = real_code.join(format!(".tmp-{key}"));
-        if exists(&tmp) {
-            let _ = fs::remove_dir_all(&tmp);
-        }
-        let auth = self.auth_for(source)?;
-        let tmp_text = tmp.to_string_lossy().into_owned();
-        let out = self.git.run(
-            Some(&real_code),
-            Some((&link.url, &auth)),
-            &[
-                "clone",
-                "--quiet",
-                "--no-recurse-submodules",
-                "--single-branch",
-                "--no-tags",
-                "--",
-                &link.url,
-                &tmp_text,
-            ],
-        );
-        if !out.ok {
-            let _ = fs::remove_dir_all(&tmp);
-            return Err(out.stderr);
-        }
-        if exists(&final_dir) || fs::rename(&tmp, &final_dir).is_err() {
-            let _ = fs::remove_dir_all(&tmp);
-            return Err("rename_failed".to_owned());
-        }
-        Ok(())
+        self.report.lists.push(HubList {
+            hub: entry.forge_repo_id.clone(),
+            collection: entry.collection.clone(),
+            links,
+        });
     }
 }
 
-/// Whether `code/` holds at least one client clone.
-fn has_clones(code: &Path) -> bool {
-    fs::read_dir(code).is_ok_and(|rd| {
-        rd.flatten().any(|e| {
-            !e.file_name().to_string_lossy().starts_with(".tmp-") && is_clone_dir(&e.path())
+// ---------------------------------------------------------------------------
+// The clone map pass
+// ---------------------------------------------------------------------------
+
+/// The hook ledger's session directories (`hook_run.workspace`), read-only.
+/// A missing ledger has none; rows that are not UTF-8 or not absolute are
+/// skipped. The ledger is resolved as `loam workspaces import` resolves it.
+pub fn ledger_cwds() -> Result<Vec<PathBuf>, String> {
+    let ledger = crate::harness::HookPaths::from_env()
+        .global_root
+        .join(crate::hooks::DATABASE_NAME);
+    Ok(crate::hooks::ledger_workspaces(&ledger)?
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .collect())
+}
+
+/// The best match between a work tree's remotes and `listed`: an exact key
+/// on any remote wins over a path-only match. `None` when the clone cannot
+/// be read or no remote matches.
+fn match_clone(toplevel: &Path, listed: &[RepoKey]) -> Option<(RepoKey, MatchKind, String)> {
+    let remotes = clones::remotes(toplevel).ok()?;
+    let mut path_only = None;
+    for remote in &remotes {
+        for url in &remote.urls {
+            match repo_key::matches_url(listed, url) {
+                repo_key::Match::Exact(i) => {
+                    return Some((listed[i].clone(), MatchKind::Exact, remote.name.clone()))
+                }
+                repo_key::Match::PathOnly(i) if path_only.is_none() => {
+                    path_only = Some((listed[i].clone(), MatchKind::PathOnly, remote.name.clone()));
+                }
+                _ => {}
+            }
+        }
+    }
+    path_only
+}
+
+/// Whether any remote of the work tree at `toplevel` matches `key` among
+/// `listed` (exactly, or path-only by the same rule [`match_clone`] uses).
+/// Unlike [`match_clone`] it does not stop at the first matching remote, so a
+/// clone whose remotes match two listed repos keeps a candidate for each.
+fn clone_matches_key(toplevel: &Path, listed: &[RepoKey], key: &RepoKey) -> bool {
+    let Ok(remotes) = clones::remotes(toplevel) else {
+        return false;
+    };
+    remotes
+        .iter()
+        .flat_map(|r| &r.urls)
+        .any(|url| match repo_key::matches_url(listed, url) {
+            repo_key::Match::Exact(i) | repo_key::Match::PathOnly(i) => &listed[i] == key,
+            repo_key::Match::None => false,
         })
+}
+
+/// A recorded path that is still a work tree root on this machine.
+fn present(path: &str) -> bool {
+    clones::is_work_tree(Path::new(path))
+}
+
+/// Brings `map` in line with the lists `report` read and the registry as
+/// revocation left it, records ledger candidates, and appends one outcome
+/// per listed repo and per released record to `report`. Reads git config
+/// files and stats paths; runs no process and writes nothing (the caller
+/// saves the map under the sync lock).
+pub fn refresh_clones(
+    report: &mut CodeReport,
+    map: &mut CloneMap,
+    registry: &Registry,
+    ledger: &[PathBuf],
+) {
+    // Display URLs for keys that leave the lists this run.
+    let mut urls: BTreeMap<(String, RepoKey), String> = BTreeMap::new();
+    for (collection, hub) in &map.hubs {
+        for l in &hub.listed {
+            urls.insert((collection.clone(), l.key.clone()), l.url.clone());
+        }
+    }
+
+    // 1. Each engagement hub's list: fresh when read, else the one held.
+    let fresh: BTreeMap<&str, &HubList> = report
+        .lists
+        .iter()
+        .map(|l| (l.collection.as_str(), l))
+        .collect();
+    let mut hubs: BTreeMap<String, HubRepos> = BTreeMap::new();
+    for entry in &registry.entries {
+        if entry.tier != Tier::Engagement || entry.state == State::Revoked {
+            continue;
+        }
+        let old = map.hubs.get(&entry.collection);
+        let listed = match fresh.get(entry.collection.as_str()) {
+            Some(list) => list
+                .links
+                .iter()
+                .map(|l| Listed {
+                    key: l.key.clone(),
+                    url: l.url.clone(),
+                    shape: l.shape,
+                })
+                .collect(),
+            None => match old {
+                Some(old) => old.listed.clone(),
+                None => continue,
+            },
+        };
+        hubs.insert(
+            entry.collection.clone(),
+            HubRepos {
+                listed,
+                legacy_notes_shown: old
+                    .map(|h| h.legacy_notes_shown.clone())
+                    .unwrap_or_default(),
+                // The migration runs first and adds every hub it knew;
+                // one new this run has no 1.3.x state to migrate.
+                migrated: old.is_none_or(|h| h.migrated),
+            },
+        );
+    }
+    map.hubs = hubs;
+    for (collection, hub) in &map.hubs {
+        for l in &hub.listed {
+            urls.insert((collection.clone(), l.key.clone()), l.url.clone());
+        }
+    }
+    let listed_here = |map: &CloneMap, collection: &str, key: &RepoKey| -> bool {
+        map.hubs
+            .get(collection)
+            .is_some_and(|h| h.listed.iter().any(|l| &l.key == key))
+    };
+    let mut by_key: BTreeMap<RepoKey, Vec<String>> = BTreeMap::new();
+    for (collection, hub) in &map.hubs {
+        for l in &hub.listed {
+            by_key
+                .entry(l.key.clone())
+                .or_default()
+                .push(collection.clone());
+        }
+    }
+    let keys: Vec<RepoKey> = by_key.keys().cloned().collect();
+
+    // 2. Re-verify every record.
+    let mut forgotten = false;
+    let mut kept: Vec<Record> = Vec::new();
+    for mut r in std::mem::take(&mut map.records) {
+        let listed = listed_here(map, &r.collection, &r.key);
+        match r.state {
+            RecordState::Bound if !listed => r.state = RecordState::Released,
+            RecordState::Released if listed && r.bound_by == clones::BoundBy::Add => {
+                r.state = RecordState::Bound;
+                r.released_note_shown = false;
+            }
+            RecordState::Candidate => {
+                if !listed {
+                    continue;
+                }
+                // Still a non-loam work tree the path rule allows, whose
+                // remotes still match the record's key.
+                let path = Path::new(&r.path);
+                let still = present(&r.path)
+                    && crate::state::resolve_wiki_root(path).is_none()
+                    && clones::path_allowed(path, registry).is_ok()
+                    && clone_matches_key(path, &keys, &r.key);
+                if !still {
+                    forgotten = true;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        if r.state == RecordState::Released && !r.released_note_shown {
+            r.released_note_shown = true;
+            let link = urls
+                .get(&(r.collection.clone(), r.key.clone()))
+                .cloned()
+                .unwrap_or_else(|| format!("https://{}/{}", r.key.host, r.key.path));
+            report.released.push(Released {
+                collection: r.collection.clone(),
+                link,
+                path: r.path.clone(),
+            });
+        }
+        kept.push(r);
+    }
+    map.records = kept;
+    if forgotten {
+        report.notes.push("code_candidate_forgotten".to_owned());
+    }
+
+    // 3. Ledger candidates: never bound, never a walk of the home directory.
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for cwd in ledger {
+        if keys.is_empty() {
+            break;
+        }
+        if !cwd.is_absolute() || !cwd.is_dir() {
+            continue;
+        }
+        let Some(top) = clones::toplevel(cwd) else {
+            continue;
+        };
+        if crate::state::resolve_wiki_root(cwd).is_some()
+            || crate::state::resolve_wiki_root(&top).is_some()
+            || clones::path_allowed(&top, registry).is_err()
+        {
+            continue;
+        }
+        let path = clones::canonical_path(&top);
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let Some((key, matched, remote_name)) = match_clone(&top, &keys) else {
+            continue;
+        };
+        // A path the user bound (to any repo or hub) is never re-proposed.
+        if map
+            .records
+            .iter()
+            .any(|r| r.path == path && (r.key == key || r.state == RecordState::Bound))
+        {
+            continue;
+        }
+        for collection in by_key.get(&key).into_iter().flatten() {
+            map.records.push(Record {
+                state: RecordState::Candidate,
+                key: key.clone(),
+                path: path.clone(),
+                collection: collection.clone(),
+                remote_name: remote_name.clone(),
+                matched,
+                bound_by: clones::BoundBy::None,
+                bound_at: String::new(),
+                released_note_shown: false,
+            });
+        }
+    }
+
+    // 4. One outcome per listed repo, then one per released record.
+    let hub_id = |collection: &str| -> String {
+        registry
+            .entries
+            .iter()
+            .find(|e| e.collection == collection)
+            .map(|e| e.forge_repo_id.clone())
+            .unwrap_or_default()
+    };
+    for (collection, hub) in &map.hubs {
+        let id = hub_id(collection);
+        for l in &hub.listed {
+            let of = |state: RecordState| -> Vec<&Record> {
+                map.records
+                    .iter()
+                    .filter(|r| r.state == state && r.key == l.key && &r.collection == collection)
+                    .collect()
+            };
+            let bound = of(RecordState::Bound);
+            let candidates = of(RecordState::Candidate);
+            let (status, detail, paths): (&'static str, String, Vec<String>) = if !bound.is_empty()
+            {
+                let paths = bound.iter().map(|r| r.path.clone()).collect();
+                if bound.iter().any(|r| present(&r.path)) {
+                    ("bound", String::new(), paths)
+                } else {
+                    ("bound_missing", String::new(), paths)
+                }
+            } else if by_key.get(&l.key).is_some_and(|c| c.len() > 1) {
+                ("ambiguous", String::new(), Vec::new())
+            } else if !candidates.is_empty() {
+                (
+                    "candidate",
+                    format!("count={}", candidates.len()),
+                    candidates.iter().map(|r| r.path.clone()).collect(),
+                )
+            } else {
+                ("not_on_this_machine", String::new(), Vec::new())
+            };
+            report.outcomes.push(CodeOutcome {
+                hub: id.clone(),
+                collection: collection.clone(),
+                link: l.url.clone(),
+                status,
+                detail,
+                paths,
+            });
+        }
+    }
+    for r in map
+        .records
+        .iter()
+        .filter(|r| r.state == RecordState::Released)
+    {
+        let link = urls
+            .get(&(r.collection.clone(), r.key.clone()))
+            .cloned()
+            .unwrap_or_else(|| format!("https://{}/{}", r.key.host, r.key.path));
+        report.outcomes.push(CodeOutcome {
+            hub: hub_id(&r.collection),
+            collection: r.collection.clone(),
+            link,
+            status: "released",
+            detail: String::new(),
+            paths: vec![r.path.clone()],
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1.3.x migration
+// ---------------------------------------------------------------------------
+
+/// A 1.3.x loam-made clone under `<hub>/code/<dir>`, reported once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LegacyClone {
+    /// Canonical local path (output hides it unless `--verbose`).
+    pub path: String,
+    /// Its config shows `--single-branch` or `--no-tags`.
+    pub limited: bool,
+}
+
+/// What one migration pass did; every list is empty on a migrated install.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Migration {
+    /// Legacy clones whose one-time note is due this run.
+    pub legacy: Vec<LegacyClone>,
+    /// Revoked `code_links` records turned into released records this run.
+    pub released: usize,
+    /// `code/.tmp-*` directories removed, and ones that could not be.
+    pub tmp_removed: Vec<String>,
+    pub tmp_failed: Vec<String>,
+    /// The one-time `runtime_repoint` note is due this run.
+    pub runtime_repoint: bool,
+}
+
+/// Why the migration could not save.
+#[derive(Debug)]
+pub enum MigrationError {
+    Map(clones::CloneMapError),
+    Registry(super::registry::RegistryError),
+}
+
+impl MigrationError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Map(e) => e.code(),
+            Self::Registry(e) => e.code(),
+        }
+    }
+}
+
+impl std::fmt::Display for MigrationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Map(e) => e.fmt(f),
+            Self::Registry(e) => e.fmt(f),
+        }
+    }
+}
+
+/// A live engagement hub: the only kind whose `code/` the migration scans.
+pub(crate) fn live_engagement(entry: &super::registry::Entry) -> bool {
+    entry.tier == Tier::Engagement && entry.state != State::Revoked
+}
+
+/// An engagement hub revoked (in 1.3.x or since) and not yet pruned: its
+/// `code/.tmp-*` would block `--prune` as nested clones.
+fn revoked_engagement(entry: &super::registry::Entry) -> bool {
+    entry.tier == Tier::Engagement && entry.state == State::Revoked
+}
+
+/// A real directory (not a symlink).
+fn real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+}
+
+/// `<hub>/code` when the hub sits under the clone root and `code` is a real
+/// directory; the migration reads and deletes nowhere else.
+fn legacy_code_dir(clone_root: &Path, entry: &super::registry::Entry) -> Option<PathBuf> {
+    let code = Path::new(&entry.path).join(CODE_DIR);
+    (entry.path_is_under(clone_root) && real_dir(&code)).then_some(code)
+}
+
+/// The registry or map still needs the 1.3.x migration: an entry carries
+/// `pending_links` or `code_links`, or a live engagement hub lacks the map's
+/// `migrated` marker. `hub sync` runs the migration; `hub code list` only
+/// reports this.
+pub fn migration_pending(registry: &Registry, map: &CloneMap) -> bool {
+    registry.entries.iter().any(|e| {
+        !e.pending_links.is_empty()
+            || !e.code_links.is_empty()
+            || (live_engagement(e) && !map.hubs.get(&e.collection).is_some_and(|h| h.migrated))
     })
+}
+
+/// Migration step 1, in memory: turns each revoked 1.3.x `code_links`
+/// record whose clone still exists into a `released` record (never a
+/// candidate or a legacy clone), marks each other `<hub>/code/<dir>` clone
+/// of a not-yet-migrated live engagement hub as shown and returns its
+/// one-time note, and marks `runtime_repoint` shown when any 1.3.x client
+/// code state exists. Binds nothing; reads directory entries and git config
+/// files only. Idempotent: notes already marked shown are not returned again.
+pub fn migrate_map(clone_root: &Path, registry: &Registry, map: &mut CloneMap) -> Migration {
+    let mut out = Migration::default();
+    let mut found_legacy = false;
+    for entry in &registry.entries {
+        if !entry.pending_links.is_empty() || !entry.code_links.is_empty() {
+            found_legacy = true;
+        }
+        let code = legacy_code_dir(clone_root, entry);
+        let mut released_dirs: BTreeSet<&str> = BTreeSet::new();
+        for rec in entry.code_links.iter().filter(|r| r.revoked) {
+            let Some(code) = &code else { continue };
+            let dir = code.join(&rec.dir);
+            // A record whose link no longer canonicalizes falls through to
+            // a legacy clone note: it is still a loam-made copy on disk.
+            let Ok(key) = repo_key::canonicalize(&rec.url) else {
+                continue;
+            };
+            if !real_dir(&dir) {
+                continue;
+            }
+            released_dirs.insert(rec.dir.as_str());
+            let path = clones::canonical_path(&dir);
+            let released = Record {
+                state: RecordState::Released,
+                key,
+                path,
+                collection: entry.collection.clone(),
+                remote_name: String::new(),
+                matched: MatchKind::Link,
+                bound_by: clones::BoundBy::Migration,
+                bound_at: String::new(),
+                released_note_shown: false,
+            };
+            match map.records.iter_mut().find(|r| {
+                r.key == released.key
+                    && r.path == released.path
+                    && r.collection == released.collection
+            }) {
+                // A candidate proposed before the migration ran: revoked
+                // copies are never proposed.
+                Some(r) if r.state == RecordState::Candidate => {
+                    *r = released;
+                    out.released += 1;
+                }
+                Some(_) => {}
+                None => {
+                    map.records.push(released);
+                    out.released += 1;
+                }
+            }
+        }
+        if !live_engagement(entry) {
+            if revoked_engagement(entry)
+                && code.is_some()
+                && !super::revoke::code_tmp_dirs(Path::new(&entry.path)).is_empty()
+            {
+                found_legacy = true;
+            }
+            continue;
+        }
+        let hub = map.hubs.entry(entry.collection.clone()).or_default();
+        if hub.migrated {
+            continue;
+        }
+        let Some(code) = &code else { continue };
+        if !super::revoke::code_tmp_dirs(Path::new(&entry.path)).is_empty() {
+            found_legacy = true;
+        }
+        let Ok(rd) = std::fs::read_dir(code) else {
+            continue;
+        };
+        let mut dirs: Vec<(String, PathBuf)> = rd
+            .flatten()
+            .filter_map(|item| Some((item.file_name().into_string().ok()?, item.path())))
+            .filter(|(name, path)| {
+                super::registry::is_code_dir_name(name)
+                    && !released_dirs.contains(name.as_str())
+                    && real_dir(path)
+                    && std::fs::symlink_metadata(path.join(".git")).is_ok()
+            })
+            .collect();
+        dirs.sort();
+        for (name, path) in dirs {
+            found_legacy = true;
+            if hub.legacy_notes_shown.contains(&name) {
+                continue;
+            }
+            hub.legacy_notes_shown.push(name);
+            out.legacy.push(LegacyClone {
+                path: clones::canonical_path(&path),
+                limited: limited_clone(&path),
+            });
+        }
+    }
+    const REPOINT: &str = "runtime_repoint";
+    if found_legacy && !map.notes_shown.iter().any(|n| n == REPOINT) {
+        map.notes_shown.push(REPOINT.to_owned());
+        out.runtime_repoint = true;
+    }
+    out
+}
+
+/// The clone was made `--single-branch` (its `origin` fetches one named
+/// branch, no `*` refspec) or `--no-tags`.
+fn limited_clone(path: &Path) -> bool {
+    let Ok(remotes) = clones::remotes(path) else {
+        return false;
+    };
+    let Some(origin) = remotes
+        .iter()
+        .find(|r| r.name == "origin")
+        .or(remotes.first())
+    else {
+        return false;
+    };
+    let single = !origin.fetch.is_empty() && origin.fetch.iter().all(|f| !f.contains('*'));
+    single || origin.tag_opt.as_deref() == Some("--no-tags")
+}
+
+/// Runs the 1.3.x migration under the sync lock, before anything else in
+/// the run can save the registry: step 1 ([`migrate_map`]) is saved to the
+/// clone map, step 2 removes each not-yet-migrated hub's `code/.tmp-*`
+/// through the guarded remover and marks it migrated (saved again), step 3
+/// rewrites the registry with `pending_links: []` and no `code_links`. Each
+/// step finds its own work, so a run killed between any two is completed
+/// by the next. A hub whose `.tmp-*` could not all be removed stays
+/// unmigrated and is retried next run.
+pub fn migrate(
+    clone_root: &Path,
+    lock: &SyncLock,
+    registry: &mut Registry,
+    registry_path: &Path,
+    map: &mut CloneMap,
+    map_path: &Path,
+    now: chrono::DateTime<chrono::FixedOffset>,
+) -> Result<Migration, MigrationError> {
+    let before = map.clone();
+    let mut out = migrate_map(clone_root, registry, map);
+    if *map != before {
+        map.save(lock, map_path, now).map_err(MigrationError::Map)?;
+    }
+    let before = map.clone();
+    for entry in registry.entries.iter().filter(|e| live_engagement(e)) {
+        let Some(hub) = map.hubs.get_mut(&entry.collection) else {
+            continue;
+        };
+        if hub.migrated {
+            continue;
+        }
+        if entry.path_is_under(clone_root) {
+            let (removed, failed) = super::revoke::remove_code_tmp(Path::new(&entry.path));
+            let text = |p: PathBuf| p.to_string_lossy().into_owned();
+            out.tmp_removed.extend(removed.into_iter().map(text));
+            if !failed.is_empty() {
+                out.tmp_failed.extend(failed.into_iter().map(text));
+                continue;
+            }
+        }
+        hub.migrated = true;
+    }
+    // A hub already revoked keeps no clone-map hub entry (so no marker), but
+    // its leftover `code/.tmp-*` would make `--prune` refuse it as a nested
+    // clone forever: remove them each run (idempotent, guarded the same way).
+    for entry in registry.entries.iter().filter(|e| revoked_engagement(e)) {
+        if entry.path_is_under(clone_root) {
+            let (removed, failed) = super::revoke::remove_code_tmp(Path::new(&entry.path));
+            let text = |p: PathBuf| p.to_string_lossy().into_owned();
+            out.tmp_removed.extend(removed.into_iter().map(text));
+            out.tmp_failed.extend(failed.into_iter().map(text));
+        }
+    }
+    if *map != before {
+        map.save(lock, map_path, now).map_err(MigrationError::Map)?;
+    }
+    let legacy = registry
+        .entries
+        .iter()
+        .any(|e| !e.pending_links.is_empty() || !e.code_links.is_empty());
+    if legacy {
+        for e in &mut registry.entries {
+            e.pending_links.clear();
+            e.code_links.clear();
+        }
+        registry
+            .save(lock, registry_path, now)
+            .map_err(MigrationError::Registry)?;
+    }
+    Ok(out)
 }

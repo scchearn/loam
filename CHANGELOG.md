@@ -6,6 +6,88 @@ All notable changes to loam are documented here. This file follows
 
 ## [Unreleased]
 
+## [1.4.0]
+
+Plugin 1.4.0 and runtime 1.4.0 ship together. Hub sync no longer clones
+client code: engagement repos live wherever you keep your own clone, and a
+machine-local clone map ties each clone to its engagement hub. This release
+also adds the HUB009 local-path gate rule.
+
+### Breaking
+
+- **`hub sync` no longer clones, fetches or deletes client code.** It only
+  reports on the repos engagement hubs list. Bind your own clone with
+  `loam hub code add <path>` instead.
+- **`hub sync --accept <hub>` and `--accept <hub>:<url>` are removed.**
+  `--accept` now takes only `<collection>@<oid>`. A bare form exits 1: one
+  that names a held hub prints `accept_needs_oid` with the exact
+  `--accept <hub>@<oid>` to run; any other names `hub code add`.
+- **`hub sync --json` changes shape.** The `accepting` and `pending_links`
+  keys are removed. `code` no longer carries pending or cloned link rows: a
+  `code_repos` array reports each listed repo as `bound`, `bound_missing`,
+  `candidate`, `not_on_this_machine`, `released`, `ambiguous` or
+  `refused <code>`, and code links lose `forge` and `source_id`. Code-repo
+  status never changes the exit code.
+- **New gate rule HUB009 can fail hub pull requests** (see Added). Hub owners
+  should run one unscoped `lint --only hub` on their hub clone and clean every
+  hit, above all in `wiki/index.md` and `wiki/log.md` (every promotion changes
+  them, so a hit there blocks all promotions under `--changed-from`), before
+  re-pinning their gate to runtime 1.4.0.
+- **Do not mix runtimes after upgrading.** Never `--accept` links or run
+  `--prune` with a 1.3.x binary on migrated state: it re-pends links and can
+  still prune clean `code/*` clones. Re-point any scheduled `hub sync` at the
+  1.4.0 runtime (the one-time `runtime_repoint` note says so).
+
+### Added
+
+- **`loam hub code add|remove|list`.** `add <path>` binds your own clone of
+  a repo a live engagement hub lists, matching its remotes (or a validated
+  `--link`) and picking the hub with `--hub` when several list it. It runs
+  under the sync lock and refuses non-git paths, loam workspaces and
+  unmatched or ambiguous repos. `remove` forgets the binding and never
+  touches the clone; `list` redacts links and paths unless `--verbose`.
+- **Engagement context at SessionStart.** A session in a bound clone gets
+  `Engagement hub:` and `Hub tier:` lines and `engagement_hub` in state. An
+  unbound clone whose remote one engagement hub lists gets a
+  `Possible engagement repo` line and `engagement_candidate`, with the
+  `hub code add` command to confirm it; nothing is bound without you. A hub
+  session lists up to ten `Code repo:` lines (`code_repos` in state). No git
+  subprocess runs and nothing is written for this.
+- **HUB009 `hub-local-path`.** `lint --only hub` reports home-directory paths
+  (`/home/<user>`, `/Users/<user>`, `C:\Users\<user>`, `~/`) in any
+  non-checkpoint hub wiki page on any tier, code blocks and front matter
+  included. Placeholders, shared system folders and CI/service account homes
+  are exempt; the finding names the line and kind only, never the path.
+  `loam hub scan-paths <file>...` runs the same check over any text file
+  (exit 0 clean, 1 finding, 2 usage or unreadable file). Promotions through a
+  1.4.0 runtime enforce it at once; hub CI enforces it only after the gate is
+  re-pinned to 1.4.0.
+
+### Changed
+
+- **1.3.x client code state migrates on the first 1.4.0 sync**, under the
+  sync lock. Nothing is bound and no clone is deleted: each loam-made
+  `<hub>/code/<dir>` clone is reported once as `legacy_clone` (plus
+  `legacy_clone_limited` for single-branch clones, with the commands to widen
+  it); work in your own clone or bind that one with `hub code add`. Only
+  `code/.tmp-*` partial clones are removed. Revoked code records become
+  released records, and the registry stays loadable by 1.3.1.
+- **Unlisting or revocation releases a binding.** When no active engagement
+  lists a bound repo, sync prints a one-time `code_repo_released` note,
+  injects nothing more for it and leaves the clone untouched.
+- **`role: client-code` sources are inert.** They still load and print
+  `client_code_source_unused`. `code` and `client_shared` links are checked
+  by shape alone (https, no userinfo, forge-specific path rules) and are
+  never followed from non-engagement hubs.
+- **Remote matching is canonical.** Ports, userinfo, Azure DevOps aliases and
+  scp forms unify to one repo key; SSH host aliases match by path only.
+- **A held marker change lists the links it adds and removes.**
+- **Hub prune refuses while any nested clone sits under the hub.**
+- **Background writers skip bound and candidate clones.** Harvest, opt-in
+  ingest and memory commits never write loam artifacts into a client repo.
+- **Codegraph** refuses wiki auto-resolution for a bound clone anywhere on
+  disk and names its pages from the bound repo key.
+
 ## [1.3.1]
 
 Plugin 1.3.1 and runtime 1.3.1 ship together. This release fixes HUB003 on

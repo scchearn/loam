@@ -837,3 +837,371 @@ fn workspaces_unwritable_config_root_keeps_stdout_and_marks_the_ledger() {
         "ledger detail names the workspaces store failure: {listing}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Engagement repos at SessionStart: proposed, confirmed, listed
+// ---------------------------------------------------------------------------
+
+mod engagement {
+    use super::{body_of, installation, json_path, run_hook_full, temp_root};
+    use loam::hub_check::Tier;
+    use loam::hub_sync::clones::{CloneMap, HubRepos, Listed, RecordState, Shape};
+    use loam::hub_sync::registry::{Entry, Registry, State};
+    use loam::hub_sync::repo_key::canonicalize;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    const CURSOR: &str = r#"{"id":"cursor","key":"additional_context"}"#;
+
+    /// `~` joined with `rel`'s `/`-separated segments, as the renderer spells
+    /// it on this platform (`~\work\app` on Windows).
+    fn tilde(rel: &str) -> String {
+        rel.split('/')
+            .fold(PathBuf::from("~"), |p, s| p.join(s))
+            .display()
+            .to_string()
+    }
+
+    /// A machine with one live engagement hub at `<root>/hubs/acme` and a
+    /// user's clone at `<root>/work/app` (`origin` an scp remote). `HOME` is
+    /// the root, so injected paths read `~/…`.
+    struct Machine {
+        root: PathBuf,
+        config: PathBuf,
+        hub: PathBuf,
+        clone: PathBuf,
+        global_root: PathBuf,
+        skills_root: PathBuf,
+        collection: String,
+    }
+
+    impl Drop for Machine {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+            let _ = fs::remove_dir_all(&self.global_root);
+        }
+    }
+
+    fn listed(url: &str) -> Listed {
+        Listed {
+            key: canonicalize(url).unwrap(),
+            url: url.to_owned(),
+            shape: Shape::Path,
+        }
+    }
+
+    impl Machine {
+        fn new(label: &str, urls: &[&str]) -> Machine {
+            let root = fs::canonicalize(temp_root(label)).unwrap();
+            let (global_root, skills_root) = installation(&format!("{label}-install"));
+            let config = root.join("config");
+            fs::create_dir_all(config.join("hubs")).unwrap();
+            let hub = root.join("hubs/acme");
+            fs::create_dir_all(hub.join("wiki")).unwrap();
+            fs::write(hub.join("wiki/index.md"), "# Index\n").unwrap();
+            let clone = root.join("work/app");
+            fs::create_dir_all(clone.join(".git")).unwrap();
+            fs::create_dir_all(clone.join("src")).unwrap();
+            fs::write(
+                clone.join(".git/config"),
+                "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = git@github.com:acme/app.git\n",
+            )
+            .unwrap();
+            fs::write(clone.join("src/main.rs"), "fn main() {}\n").unwrap();
+            let mut entry = Entry::new(
+                "acme-eng",
+                "github:github.com:r_acme",
+                "",
+                Tier::Engagement,
+                &hub,
+            )
+            .unwrap();
+            entry.state = State::Live;
+            let collection = entry.collection.clone();
+            let mut registry = Registry::default();
+            registry.upsert(entry).unwrap();
+            fs::write(config.join("hubs/registry.json"), registry.render()).unwrap();
+            let mut map = CloneMap::default();
+            map.hubs.insert(
+                collection.clone(),
+                HubRepos {
+                    listed: urls.iter().map(|u| listed(u)).collect(),
+                    legacy_notes_shown: Vec::new(),
+                    migrated: true,
+                },
+            );
+            fs::write(config.join("hubs/code-clones.json"), map.render()).unwrap();
+            Machine {
+                root,
+                config,
+                hub,
+                clone,
+                global_root,
+                skills_root,
+                collection,
+            }
+        }
+
+        fn map_bytes(&self) -> Vec<u8> {
+            fs::read(self.config.join("hubs/code-clones.json")).unwrap()
+        }
+
+        fn session(&self, cwd: &Path, path_env: Option<&str>) -> String {
+            let stdin = format!(r#"{{"cwd":"{}"}}"#, json_path(cwd));
+            let home = self.root.to_string_lossy().into_owned();
+            let mut env = vec![("HOME", home.as_str()), ("USERPROFILE", home.as_str())];
+            if let Some(path) = path_env {
+                env.push(("PATH", path));
+            }
+            let run = run_hook_full(
+                "cursor",
+                stdin.as_bytes(),
+                &self.global_root,
+                &self.skills_root,
+                Some(&self.config),
+                &env,
+            );
+            assert_eq!(run.status, 0, "{}", run.stderr);
+            body_of(&loam::json::parse(CURSOR).unwrap(), &run.stdout)
+        }
+
+        fn code_add(&self, path: &Path) {
+            let output = Command::new(super::binary())
+                .args(["hub", "code", "add"])
+                .arg(path)
+                .env("LOAM_CONFIG_DIR", &self.config)
+                .env("LOAM_HOME", &self.global_root)
+                .env("LOAM_WORKSPACES", "off")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "hub code add: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    type Snapshot = BTreeMap<String, Vec<u8>>;
+
+    /// Every file and directory under `root` (`.git` included) with its bytes.
+    fn snapshot(root: &Path) -> Snapshot {
+        fn walk(root: &Path, dir: &Path, out: &mut Snapshot) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                if path.is_dir() {
+                    out.insert(format!("{rel}/"), Vec::new());
+                    walk(root, &path, out);
+                } else {
+                    out.insert(rel, fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = Snapshot::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    /// A `git` first on `PATH` that only logs its cwd and argv. Unix only: on
+    /// Windows `Command::new("git")` resolves `git.exe` alone, so a script
+    /// shim is never picked; the byte-identical and unchanged-map assertions
+    /// cover it there.
+    #[cfg(unix)]
+    fn git_recorder(machine: &Machine) -> (String, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = machine.root.join("gitrec");
+        fs::create_dir_all(&dir).unwrap();
+        let log = machine.root.join("git-calls.log");
+        let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|d| d.join("git"))
+            .find(|p| p.is_file());
+        let exec = real
+            .map(|r| format!("exec '{}' \"$@\"\n", r.display()))
+            .unwrap_or_default();
+        fs::write(
+            dir.join("git"),
+            format!(
+                "#!/bin/sh\nprintf '%s\\t%s\\n' \"$(pwd -P)\" \"$*\" >> '{}'\n{exec}",
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(dir.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(dir).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        (path.to_string_lossy().into_owned(), log)
+    }
+
+    #[test]
+    fn a_clone_is_proposed_then_confirmed_without_git_or_writes_at_session_start() {
+        let machine = Machine::new("eng-propose", &["https://github.com/acme/app"]);
+        let before_clone = snapshot(&machine.clone);
+        let before_map = machine.map_bytes();
+        #[cfg(unix)]
+        let (path_env, log) = git_recorder(&machine);
+        #[cfg(unix)]
+        let path_env = Some(path_env.as_str());
+        #[cfg(not(unix))]
+        let path_env: Option<&str> = None;
+
+        let proposed = machine.session(&machine.clone.join("src"), path_env);
+        let shown = tilde("work/app");
+        assert!(
+            proposed.contains(&format!(
+                "Possible engagement repo https://github.com/acme/app listed by {}; ask the user, then confirm with <native-runtime-command> hub code add {shown}",
+                machine.collection
+            )),
+            "{proposed}"
+        );
+        assert!(proposed.contains("engagement_candidate"), "{proposed}");
+        assert!(!proposed.contains("memory_missing"), "{proposed}");
+        assert!(!proposed.contains("Engagement hub:"), "{proposed}");
+        assert_eq!(
+            machine.map_bytes(),
+            before_map,
+            "SessionStart wrote the clone map"
+        );
+        assert_eq!(
+            snapshot(&machine.clone),
+            before_clone,
+            "SessionStart wrote into the clone"
+        );
+
+        machine.code_add(&machine.clone);
+        let after_add = machine.map_bytes();
+        let confirmed = machine.session(&machine.clone.join("src"), path_env);
+        let hub = tilde("hubs/acme");
+        assert!(
+            confirmed.contains(&format!(
+                "Engagement hub: {hub} · {} · memory goes to the hub, never into this repo\nHub tier: engagement — ",
+                machine.collection
+            )),
+            "{confirmed}"
+        );
+        assert!(
+            !confirmed.contains("Possible engagement repo"),
+            "{confirmed}"
+        );
+        assert!(!confirmed.contains("Wiki: none"), "{confirmed}");
+        assert!(!confirmed.contains("memory_missing"), "{confirmed}");
+        assert_eq!(
+            machine.map_bytes(),
+            after_add,
+            "SessionStart wrote the clone map"
+        );
+        assert_eq!(snapshot(&machine.clone), before_clone, "the clone changed");
+
+        // Engagement detection runs no git at all. The one call allowed is
+        // the federation enrollment probe every git workspace already gets
+        // (`PhysicalWorkspace::resolve`), which only prints the toplevel.
+        #[cfg(unix)]
+        {
+            let calls = fs::read_to_string(&log).unwrap_or_default();
+            for call in calls.lines() {
+                assert!(
+                    call.ends_with(" rev-parse --show-toplevel"),
+                    "git ran at session start in a clone: {call}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_hub_session_lists_its_repos_capped_at_ten_lines() {
+        let urls: Vec<String> = (1..=12)
+            .map(|i| match i {
+                1 => "https://github.com/acme/app".to_owned(),
+                n => format!("https://github.com/acme/r{n}"),
+            })
+            .collect();
+        let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let machine = Machine::new("eng-hub", &refs);
+        machine.code_add(&machine.clone);
+        // A binding since deleted and a recorded candidate.
+        let mut map = CloneMap::parse(&String::from_utf8(machine.map_bytes()).unwrap()).unwrap();
+        let mut gone = map.records[0].clone();
+        gone.key = canonicalize(&urls[1]).unwrap();
+        gone.path = machine
+            .root
+            .join("work/gone")
+            .to_string_lossy()
+            .into_owned();
+        let mut cand = gone.clone();
+        cand.state = RecordState::Candidate;
+        cand.bound_by = loam::hub_sync::clones::BoundBy::None;
+        cand.bound_at = String::new();
+        cand.key = canonicalize(&urls[2]).unwrap();
+        cand.path = machine
+            .root
+            .join("work/cand")
+            .to_string_lossy()
+            .into_owned();
+        fs::create_dir_all(&cand.path).unwrap();
+        map.records.extend([gone, cand]);
+        fs::write(machine.config.join("hubs/code-clones.json"), map.render()).unwrap();
+        let before_clone = snapshot(&machine.clone);
+
+        #[cfg(unix)]
+        let (path_env, log) = git_recorder(&machine);
+        #[cfg(unix)]
+        let path_env = Some(path_env.as_str());
+        #[cfg(not(unix))]
+        let path_env: Option<&str> = None;
+        let body = machine.session(&machine.hub, path_env);
+        let lines: Vec<&str> = body
+            .lines()
+            .filter(|l| l.starts_with("Code repo: "))
+            .collect();
+        assert_eq!(lines.len(), 10, "{body}");
+        let w = tilde;
+        assert_eq!(
+            lines[0],
+            format!("Code repo: https://github.com/acme/app → {}", w("work/app"))
+        );
+        assert_eq!(
+            lines[1],
+            format!(
+                "Code repo: https://github.com/acme/r2 → {} (missing; run hub sync)",
+                w("work/gone")
+            )
+        );
+        assert_eq!(
+            lines[2],
+            format!(
+                "Code repo: https://github.com/acme/r3 → found at {0}, unconfirmed (ask the user, then: <native-runtime-command> hub code add {0})",
+                w("work/cand")
+            )
+        );
+        assert_eq!(
+            lines[3],
+            "Code repo: https://github.com/acme/r4 → not cloned here (git clone https://github.com/acme/r4 anywhere; confirm it from a session there)"
+        );
+        assert!(
+            body.contains("\n+2 more: <native-runtime-command> hub code list"),
+            "{body}"
+        );
+        assert_eq!(snapshot(&machine.clone), before_clone, "the clone changed");
+
+        // The hub session may run git on the hub itself, never on a code repo.
+        #[cfg(unix)]
+        {
+            let calls = fs::read_to_string(&log).unwrap_or_default();
+            let work = machine.root.join("work");
+            for call in calls.lines() {
+                assert!(
+                    !call.contains(&*work.to_string_lossy()),
+                    "git touched a code repo: {call}"
+                );
+            }
+        }
+    }
+}

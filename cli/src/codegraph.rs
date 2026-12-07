@@ -259,7 +259,7 @@ fn run_diff(mut args: impl Iterator<Item = String>) -> i32 {
         }
         None if under_hub(&codebase_root) => {
             eprintln!(
-                "Error: {} sits inside an engagement hub; the wiki cannot be auto-resolved from a client clone. Pass the wiki root explicitly: loam codegraph diff <codebase-root> <wiki-root>",
+                "Error: {} is a client code clone (inside an engagement hub or bound to one); the wiki cannot be auto-resolved from it. Pass the wiki root explicitly: loam codegraph diff <codebase-root> <wiki-root>",
                 codebase_root.display()
             );
             return 2;
@@ -370,13 +370,27 @@ fn resolve_store_root(
     )
 }
 
-/// True when a directory above `codebase_root` holds `.loam-hub.json`, i.e. the codebase is
-/// a client clone inside an engagement hub.
+/// True when `codebase_root` is a client clone: a directory above it holds `.loam-hub.json`
+/// (a clone inside an engagement hub), or the clone map binds it to an engagement hub
+/// wherever it sits on disk.
 fn under_hub(codebase_root: &Path) -> bool {
     let root = fs::canonicalize(codebase_root).unwrap_or_else(|_| codebase_root.to_path_buf());
     root.ancestors()
         .skip(1)
         .any(|dir| dir.join(".loam-hub.json").is_file())
+        || bound_clone_name(codebase_root).is_some()
+}
+
+/// The page and body-store name of a clone bound with `hub code add`: the bound link's repo
+/// segment, lowercased and safe-mapped, with a hash suffix on a same-hub collision. `None`
+/// when the clone map binds nothing at or above `codebase_root`, or cannot be read (a read
+/// only; codegraph never writes the map).
+fn bound_clone_name(codebase_root: &Path) -> Option<String> {
+    use crate::hub_sync::clones::{self, CloneMap};
+    let map = CloneMap::load(&CloneMap::default_path().ok()?).ok()?;
+    let canonical = clones::canonical_path(codebase_root);
+    let record = map.binding_for(Path::new(&canonical))?;
+    Some(map.page_name(&record.collection, &record.key))
 }
 
 fn is_inside(path: &Path, root: &Path) -> bool {
@@ -386,8 +400,13 @@ fn is_inside(path: &Path, root: &Path) -> bool {
     }
 }
 
-/// The repository directory name, restricted to characters safe in a path component.
+/// The repository's page and body-store directory name: for a bound clone, the name derived
+/// from its link (see `bound_clone_name`); otherwise the folder name, restricted to characters
+/// safe in a path component.
 fn repo_store_name(codebase_root: &Path) -> String {
+    if let Some(name) = bound_clone_name(codebase_root) {
+        return name;
+    }
     let name = fs::canonicalize(codebase_root)
         .ok()
         .and_then(|path| {

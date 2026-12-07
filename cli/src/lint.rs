@@ -182,7 +182,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> i32 {
 
 fn usage() {
     eprintln!(
-        "Usage: loam lint [--only guidance|hub|markdown|memory|seals|work] [--fix] [--changed-from <ref>] <workspace-root> [--now 'YYYY-MM-DD HH:MM ±HH:MM']\n\n  --only runs exactly one domain; the default runs all five.\n  The hub domain (HUB001-HUB008) runs only under --only hub.\n  --changed-from keeps findings on files changed since <ref>\n  (git diff --name-only <ref>...HEAD).\n  --fix regenerates the `loam:memory-map` region in AGENTS.md; it is the\n  only writing option and touches nothing outside the fenced markers.\n  --now overrides the clock for date-relative rules; it exists for\n  deterministic tests and replay, not for routine use."
+        "Usage: loam lint [--only guidance|hub|markdown|memory|seals|work] [--fix] [--changed-from <ref>] <workspace-root> [--now 'YYYY-MM-DD HH:MM ±HH:MM']\n\n  --only runs exactly one domain; the default runs all five.\n  The hub domain (HUB001-HUB009) runs only under --only hub.\n  --changed-from keeps findings on files changed since <ref>\n  (git diff --name-only <ref>...HEAD).\n  --fix regenerates the `loam:memory-map` region in AGENTS.md; it is the\n  only writing option and touches nothing outside the fenced markers.\n  --now overrides the clock for date-relative rules; it exists for\n  deterministic tests and replay, not for routine use."
     );
 }
 

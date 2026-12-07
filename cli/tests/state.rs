@@ -609,3 +609,349 @@ fn a_hub_registered_through_a_symlink_binds_when_opened_by_the_real_path() {
     );
     fs::remove_dir_all(&root).unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// Engagement repos: a user's own clone and the hub that lists it
+// ---------------------------------------------------------------------------
+
+mod engagement {
+    use super::temporary_workspace;
+    use loam::hub_check::Tier;
+    use loam::hub_sync::clones::{
+        BoundBy, CloneMap, HubRepos, Listed, MatchKind, Record, RecordState, Shape,
+    };
+    use loam::hub_sync::registry::{Entry, Registry, State};
+    use loam::hub_sync::repo_key::canonicalize;
+    use loam::json::Value;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    /// A config dir with a registry and a clone map, engagement hubs under
+    /// `hubs/`, and a user's clone at `work/app` whose `origin` is an scp remote.
+    pub(super) struct World {
+        pub root: PathBuf,
+        pub config: PathBuf,
+        pub clone: PathBuf,
+        pub registry: Registry,
+        pub map: CloneMap,
+    }
+
+    impl Drop for World {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    pub(super) fn listed(url: &str) -> Listed {
+        Listed {
+            key: canonicalize(url).unwrap(),
+            url: url.to_owned(),
+            shape: Shape::Path,
+        }
+    }
+
+    impl World {
+        pub fn new() -> World {
+            let root = temporary_workspace();
+            let config = root.join("config");
+            fs::create_dir_all(config.join("hubs")).unwrap();
+            let clone = root.join("work/app");
+            fs::create_dir_all(clone.join(".git")).unwrap();
+            fs::create_dir_all(clone.join("src")).unwrap();
+            fs::write(
+                clone.join(".git/config"),
+                "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = git@github.com:acme/app.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n",
+            )
+            .unwrap();
+            fs::write(clone.join("src/main.rs"), "fn main() {}\n").unwrap();
+            let mut world = World {
+                root,
+                config,
+                clone,
+                registry: Registry::default(),
+                map: CloneMap::default(),
+            };
+            world.hub("acme", &["https://github.com/acme/app"]);
+            world
+        }
+
+        /// Registers a live engagement hub at `hubs/<name>` listing `urls`;
+        /// returns its collection.
+        pub fn hub(&mut self, name: &str, urls: &[&str]) -> String {
+            let dir = self.root.join("hubs").join(name);
+            fs::create_dir_all(dir.join("wiki")).unwrap();
+            fs::write(dir.join("wiki/index.md"), "# Index\n").unwrap();
+            let mut entry = Entry::new(
+                "acme-eng",
+                &format!("github:github.com:r_{name}"),
+                "",
+                Tier::Engagement,
+                &dir,
+            )
+            .unwrap();
+            entry.state = State::Live;
+            let collection = entry.collection.clone();
+            self.registry.upsert(entry).unwrap();
+            self.map.hubs.insert(
+                collection.clone(),
+                HubRepos {
+                    listed: urls.iter().map(|u| listed(u)).collect(),
+                    legacy_notes_shown: Vec::new(),
+                    migrated: true,
+                },
+            );
+            collection
+        }
+
+        pub fn hub_dir(&self, name: &str) -> PathBuf {
+            fs::canonicalize(self.root.join("hubs").join(name)).unwrap()
+        }
+
+        pub fn record(&mut self, state: RecordState, url: &str, path: &Path, collection: &str) {
+            let bound = state == RecordState::Bound;
+            self.map.records.push(Record {
+                state,
+                key: canonicalize(url).unwrap(),
+                path: loam::hub_sync::clones::canonical_path(path),
+                collection: collection.to_owned(),
+                remote_name: "origin".to_owned(),
+                matched: MatchKind::Exact,
+                bound_by: if bound { BoundBy::Add } else { BoundBy::None },
+                bound_at: if bound {
+                    "2026-12-07T10:00:00+00:00".to_owned()
+                } else {
+                    String::new()
+                },
+                released_note_shown: false,
+            });
+        }
+
+        pub fn write(&self) {
+            fs::write(
+                self.config.join("hubs/registry.json"),
+                self.registry.render(),
+            )
+            .unwrap();
+            fs::write(self.config.join("hubs/code-clones.json"), self.map.render()).unwrap();
+        }
+
+        pub fn map_bytes(&self) -> Vec<u8> {
+            fs::read(self.config.join("hubs/code-clones.json")).unwrap()
+        }
+
+        pub fn state(&self, cwd: &Path) -> Value {
+            let binary = std::env::var("CARGO_BIN_EXE_loam").unwrap();
+            let output = Command::new(binary)
+                .args(["state", "--fast", cwd.to_str().unwrap()])
+                .env_remove("HCOM_TOOL")
+                .env_remove("HCOM_INSTALL_DIR")
+                .env("PATH", "")
+                .env("HOME", &self.root)
+                .env("USERPROFILE", &self.root)
+                .env("LOAM_CONFIG_DIR", &self.config)
+                .env("LOAM_WORKSPACES", "off")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            loam::json::parse(String::from_utf8(output.stdout).unwrap().trim()).unwrap()
+        }
+    }
+
+    pub(super) fn hint_kinds(state: &Value) -> Vec<String> {
+        state
+            .get("hints")
+            .and_then(Value::as_array)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|h| h.get("kind").and_then(Value::as_str).map(str::to_owned))
+            .collect()
+    }
+
+    fn s<'a>(value: &'a Value, key: &str) -> &'a str {
+        value.get(key).and_then(Value::as_str).unwrap_or("")
+    }
+
+    fn strings(value: &Value, key: &str) -> Vec<String> {
+        value
+            .get(key)
+            .and_then(Value::as_array)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn an_unbound_clone_matching_a_listed_repo_is_a_candidate_and_nothing_is_written() {
+        let world = World::new();
+        let collection = world.registry.entries[0].collection.clone();
+        world.write();
+        let before = world.map_bytes();
+        let state = world.state(&world.clone.join("src"));
+        let candidate = state.get("engagement_candidate").expect("candidate");
+        assert_eq!(s(candidate, "url"), "https://github.com/acme/app");
+        assert_eq!(strings(candidate, "collections"), vec![collection]);
+        assert_eq!(
+            s(candidate, "toplevel"),
+            loam::hub_sync::clones::canonical_path(&world.clone)
+        );
+        assert_eq!(hint_kinds(&state), vec!["engagement_candidate"]);
+        assert_eq!(s(&state, "wiki_root"), "");
+        assert!(state.get("engagement_hub").is_none());
+        assert_eq!(world.map_bytes(), before, "state wrote the clone map");
+    }
+
+    #[test]
+    fn an_https_remote_on_another_forge_is_never_proposed() {
+        let world = World::new();
+        world.write();
+        fs::write(
+            world.clone.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://gitlab.example.com/acme/app.git\n",
+        )
+        .unwrap();
+        let state = world.state(&world.clone);
+        assert!(state.get("engagement_candidate").is_none());
+        assert!(state.get("engagement_ambiguous").is_none());
+        assert_eq!(hint_kinds(&state), vec!["memory_missing"]);
+        // The same path behind an ssh host alias is still proposed.
+        fs::write(
+            world.clone.join(".git/config"),
+            "[remote \"origin\"]\n\turl = git@github-work:acme/app.git\n",
+        )
+        .unwrap();
+        let state = world.state(&world.clone);
+        assert!(state.get("engagement_candidate").is_some(), "{state:?}");
+    }
+
+    #[test]
+    fn a_bound_clone_names_its_hub_and_tier() {
+        let mut world = World::new();
+        let collection = world.registry.entries[0].collection.clone();
+        let clone = world.clone.clone();
+        world.record(
+            RecordState::Bound,
+            "https://github.com/acme/app",
+            &clone,
+            &collection,
+        );
+        world.write();
+        let state = world.state(&world.clone.join("src"));
+        let hub = state.get("engagement_hub").expect("engagement_hub");
+        // State reports the hub path as the registry holds it (Windows: not
+        // the verbatim `\\?\` form `fs::canonicalize` returns).
+        let dir = PathBuf::from(&world.registry.entries[0].path);
+        assert_eq!(s(hub, "path"), dir.to_string_lossy());
+        assert_eq!(s(hub, "wiki_root"), dir.join("wiki").to_string_lossy());
+        assert_eq!(s(hub, "collection"), collection);
+        assert_eq!(s(hub, "tier"), "engagement");
+        assert_eq!(hint_kinds(&state), vec!["engagement_hub"]);
+        assert!(state.get("engagement_candidate").is_none());
+    }
+
+    #[test]
+    fn a_repo_two_hubs_list_is_ambiguous_and_routes_nothing() {
+        let mut world = World::new();
+        let second = world.hub("beta", &["https://github.com/acme/app"]);
+        world.write();
+        let state = world.state(&world.clone);
+        let ambiguous = state.get("engagement_ambiguous").expect("ambiguous");
+        assert_eq!(
+            strings(ambiguous, "urls"),
+            vec!["https://github.com/acme/app"]
+        );
+        let collections = strings(ambiguous, "collections");
+        assert_eq!(collections.len(), 2);
+        assert!(collections.contains(&second));
+        assert_eq!(hint_kinds(&state), vec!["engagement_ambiguous"]);
+        assert!(state.get("engagement_candidate").is_none());
+    }
+
+    #[test]
+    fn a_binding_to_a_revoked_hub_or_a_loam_clone_falls_back_to_the_no_wiki_state() {
+        let mut world = World::new();
+        let collection = world.registry.entries[0].collection.clone();
+        let clone = world.clone.clone();
+        world.record(
+            RecordState::Bound,
+            "https://github.com/acme/app",
+            &clone,
+            &collection,
+        );
+        world.registry.entries[0].state = State::Revoked;
+        world.write();
+        let state = world.state(&world.clone);
+        assert!(state.get("engagement_hub").is_none());
+        assert_eq!(hint_kinds(&state), vec!["memory_missing"]);
+
+        // A clone with its own wiki is a loam: no engagement field at all.
+        world.registry.entries[0].state = State::Live;
+        world.write();
+        fs::create_dir_all(world.clone.join("wiki")).unwrap();
+        fs::write(world.clone.join("wiki/index.md"), "# Index\n").unwrap();
+        let state = world.state(&world.clone);
+        assert_ne!(s(&state, "wiki_root"), "");
+        for key in [
+            "engagement_hub",
+            "engagement_candidate",
+            "engagement_ambiguous",
+        ] {
+            assert!(state.get(key).is_none(), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_hub_session_reports_every_listed_repo_with_its_status() {
+        let mut world = World::new();
+        let urls: Vec<String> = (1..=12)
+            .map(|i| match i {
+                1 => "https://github.com/acme/app".to_owned(),
+                n => format!("https://github.com/acme/r{n}"),
+            })
+            .collect();
+        let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let collection = world.hub("big", &refs);
+        let clone = world.clone.clone();
+        let gone = world.root.join("work/gone");
+        let cand = world.root.join("work/cand");
+        fs::create_dir_all(&cand).unwrap();
+        let legacy = world.root.join("hubs/big/code/app");
+        fs::create_dir_all(&legacy).unwrap();
+        world.record(RecordState::Bound, &urls[0], &legacy, &collection);
+        world.record(RecordState::Bound, &urls[0], &clone, &collection);
+        world.record(RecordState::Bound, &urls[1], &gone, &collection);
+        world.record(RecordState::Candidate, &urls[2], &cand, &collection);
+        world.write();
+        let state = world.state(&world.hub_dir("big"));
+        let repos = state
+            .get("code_repos")
+            .and_then(Value::as_array)
+            .expect("code_repos");
+        assert_eq!(repos.len(), 12);
+        let statuses: Vec<&str> = repos.iter().map(|r| s(r, "status")).collect();
+        assert_eq!(
+            &statuses[..4],
+            ["bound", "missing", "candidate", "not_cloned"]
+        );
+        let first: Vec<&str> = repos[0]
+            .get("paths")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .map(|p| s(p, "path"))
+            .collect();
+        // The user's clone first; the loam-made `<hub>/code/` copy last.
+        let (own, made) = (
+            loam::hub_sync::clones::canonical_path(&clone),
+            loam::hub_sync::clones::canonical_path(&legacy),
+        );
+        assert_eq!(first, vec![own.as_str(), made.as_str()]);
+        // Another hub's repos never appear here; the `acme` hub lists its own.
+        let state = world.state(&world.hub_dir("acme"));
+        let repos = state.get("code_repos").and_then(Value::as_array).unwrap();
+        assert_eq!(repos.len(), 1);
+        assert_eq!(s(&repos[0], "status"), "not_cloned");
+    }
+}

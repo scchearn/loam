@@ -1,11 +1,18 @@
 //! `loam hub sync`: argument parsing, the run order under the sync lock and
 //! the redacted report.
 //!
-//! Run order, all under one [`SyncLock`]: list every source, engine sync,
-//! engagement code clones, revocation (and `--prune`), then qmd indexing; the
-//! registry is saved under the lock. A `--dry-run` takes no lock, writes
-//! nothing (no registry, no last-run summary), clones and fetches nothing, and
-//! never calls qmd; it only reads the forges' listings.
+//! Run order, all under one [`SyncLock`]: the 1.3.x migration
+//! (`engagement::migrate`, when the clone map is readable), list every
+//! source, engine sync,
+//! engagement code repo lists, revocation (and `--prune`), the clone map
+//! refresh, then qmd indexing; the clone map and then the registry are saved
+//! under the lock. A `--dry-run` takes no lock, writes nothing (no clone map,
+//! no registry, no last-run summary), clones and fetches nothing, and never
+//! calls qmd; it only reads the forges' listings, the hubs' committed
+//! markers, the clone map, the hook ledger and code clones' git config files.
+//!
+//! Client code repos are reported per listed repo (`code_repos`), never
+//! cloned, fetched or written; their status never changes the exit code.
 //!
 //! Exit codes. When several reasons apply the exit is the first of 2, 5, 3, 4
 //! (unavailable, then cap tripped, then awaiting the user, then index
@@ -14,21 +21,22 @@
 //! | code | meaning                                                       |
 //! | ---- | ------------------------------------------------------------- |
 //! | 0    | ok (a missing qmd degrades the run but still exits 0)         |
-//! | 1    | usage, config or registry error                               |
+//! | 1    | usage (incl. a bare `--accept`), config or registry error     |
 //! | 2    | a source or a hub was unreachable (listing, clone or fetch)   |
-//! | 3    | held, pending, diverged or refused-accept: awaiting the user  |
+//! | 3    | held, pending or diverged hub: awaiting the user             |
 //! | 4    | index partial: a qmd step failed (qmd present)                |
 //! | 5    | revocation cap tripped: `--accept-revocations <source>` needed |
 //! | 6    | another sync holds the lock                                   |
 //!
-//! Redaction: hubs that are not org-tier, client links and client repo names
-//! in kept-clone paths, restricted source ids, and every account and host
-//! print as `<restricted:N>` unless `--verbose`. Tokens never appear. The
+//! Redaction: hubs that are not org-tier, client links, local code clone
+//! paths, client repo names in kept-clone paths, restricted source ids, and
+//! every account and host print as `<restricted:N>` unless `--verbose`. Tokens never appear. The
 //! `--json` form carries the same redaction, and so does `last-run.json`
 //! (always the non-verbose form).
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
+use super::clones::{self, CloneMap};
 use super::config::{self, Role, Source};
 use super::engagement::{self, CodeReport};
 use super::engine::{self, EngineError, Env, GitPolicy, Options, Report, SourceListing};
@@ -47,7 +55,7 @@ pub const EXIT_AWAITING: i32 = 3;
 pub const EXIT_INDEX_PARTIAL: i32 = 4;
 pub const EXIT_REVOKE_CAPPED: i32 = 5;
 
-const USAGE: &str = "Usage: loam hub sync [--dry-run] [--accept <collection-or-repo-id>@<full-oid> | <hub> | <hub>:<url>]... [--accept-revocations <source>]... [--prune] [--verbose] [--json]";
+const USAGE: &str = "Usage: loam hub sync [--dry-run] [--accept <collection-or-repo-id>@<full-oid>]... [--accept-revocations <source>]... [--prune] [--verbose] [--json]";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Args {
@@ -129,13 +137,13 @@ pub struct Deps<'a, R: ForgeRunner, Q: QmdRunner> {
 // ---------------------------------------------------------------------------
 
 /// Hands out `<restricted:N>` tags, one stable number per distinct value.
-struct Redactor {
+pub(super) struct Redactor {
     verbose: bool,
     seen: BTreeMap<String, usize>,
 }
 
 impl Redactor {
-    fn new(verbose: bool) -> Self {
+    pub(super) fn new(verbose: bool) -> Self {
         Self {
             verbose,
             seen: BTreeMap::new(),
@@ -143,7 +151,7 @@ impl Redactor {
     }
 
     /// `value` under `--verbose`, else a stable tag for `key`.
-    fn hide(&mut self, key: &str, value: &str) -> String {
+    pub(super) fn hide(&mut self, key: &str, value: &str) -> String {
         if self.verbose {
             return value.to_owned();
         }
@@ -207,7 +215,6 @@ struct View {
     unchanged: usize,
     accepting: Vec<AcceptRow>,
     code: Vec<LinkRow>,
-    pending: Vec<PendingRow>,
     revocation: Vec<LinkRow>,
     index: Vec<IndexRow>,
     qmd_available: bool,
@@ -242,6 +249,9 @@ struct HubRow {
     paths_partial: bool,
     commits: Vec<String>,
     hint: String,
+    /// Marker links a held commit adds / removes (redacted).
+    links_added: Vec<String>,
+    links_removed: Vec<String>,
 }
 
 struct AcceptRow {
@@ -256,12 +266,8 @@ struct LinkRow {
     link: String,
     status: String,
     detail: String,
-}
-
-struct PendingRow {
-    hub: String,
-    collection: String,
-    links: Vec<String>,
+    /// Local clone paths (code rows only; redacted unless `--verbose`).
+    paths: Vec<String>,
 }
 
 struct IndexRow {
@@ -279,7 +285,10 @@ struct Outputs<'a> {
     revoke: &'a RevokeReport,
     index: Option<&'a IndexReport>,
     pre_notes: &'a [String],
-    accepting: &'a [(String, String)],
+    /// The 1.3.x migration's one-time notes.
+    migration: &'a engagement::Migration,
+    /// Configured `role: client-code` source ids (inert; one note each).
+    inert_sources: &'a [String],
     /// `(collection, oid)` of the holds `--accept` is taking.
     taking: &'a [(String, String)],
     dry_run: bool,
@@ -340,6 +349,13 @@ fn redact_revoke_detail(red: &mut Redactor, repo: &str, detail: &str) -> String 
     let parts: Vec<String> = detail
         .split("; ")
         .map(|part| {
+            if let Some(rel) = part
+                .strip_prefix(revoke::NESTED_CLONE)
+                .and_then(|r| r.strip_prefix(": "))
+            {
+                let tag = red.hide(&format!("path:{rel}"), rel);
+                return format!("{}: {tag}", revoke::NESTED_CLONE);
+            }
             if let Some(rest) = part.strip_prefix("code/") {
                 let (name, why) = rest.split_once(": ").unwrap_or((rest, ""));
                 let tag = red.hide(&format!("key:{name}"), name);
@@ -470,7 +486,20 @@ fn build(o: &Outputs<'_>, verbose: bool) -> View {
             paths_partial: false,
             commits: x.commits.clone(),
             hint: String::new(),
+            links_added: Vec::new(),
+            links_removed: Vec::new(),
         };
+        let mut shown = |links: &[String]| -> Vec<String> {
+            links
+                .iter()
+                .map(|l| match l.strip_prefix("refused:") {
+                    Some(code) => format!("refused {code}"),
+                    None => red.hide(&format!("link:{l}"), l),
+                })
+                .collect()
+        };
+        row.links_added = shown(&x.links_added);
+        row.links_removed = shown(&x.links_removed);
         if !is_code(&row.detail) {
             row.detail = red.hide(&format!("detail:{}:{}", x.repo, x.detail), &x.detail);
         }
@@ -518,6 +547,8 @@ fn build(o: &Outputs<'_>, verbose: bool) -> View {
                 paths_partial: false,
                 commits: Vec::new(),
                 hint: format!("accept with: --accept {collection}@{}", e.held_oid),
+                links_added: Vec::new(),
+                links_removed: Vec::new(),
             });
         }
     }
@@ -530,48 +561,44 @@ fn build(o: &Outputs<'_>, verbose: bool) -> View {
             what: format!("held commit {oid}"),
         });
     }
-    // Engagement code.
-    for (hub_id, url) in o.accepting {
-        let (hub, collection, _) = hub_label(&mut red, hub_id);
-        let link = red.hide(&format!("link:{url}"), url);
-        view.accepting.push(AcceptRow {
-            hub,
-            collection,
-            what: format!("clone link {link}"),
-        });
-    }
+    // Engagement code repos.
+    let hide_link = |red: &mut Redactor, link: &str| -> String {
+        if link.is_empty() {
+            String::new()
+        } else {
+            red.hide(&format!("link:{link}"), link)
+        }
+    };
     for c in &o.code.outcomes {
-        let (hub, collection, _) = hub_label(&mut red, &c.hub);
-        let link = red.hide(&format!("link:{}", c.link), &c.link);
-        let detail = if is_code(&c.detail) {
+        let (hub, collection) = if c.hub.is_empty() {
+            // A released record whose hub is gone: only its collection is
+            // known, and an engagement hub is never public.
+            let hub = red.hide(&format!("hub:{}", c.collection), &c.collection);
+            (hub, c.collection.clone())
+        } else {
+            let (hub, collection, _) = hub_label(&mut red, &c.hub);
+            (hub, collection)
+        };
+        let link = hide_link(&mut red, &c.link);
+        let detail = if is_code(&c.detail) || c.detail.is_empty() {
             c.detail.clone()
         } else {
             red.hide(&format!("detail:{}:{}", c.link, c.detail), &c.detail)
         };
+        let paths = c
+            .paths
+            .iter()
+            .map(|p| red.hide(&format!("path:{p}"), p))
+            .collect();
         view.code.push(LinkRow {
             hub,
             collection,
             link,
             status: c.status.to_owned(),
             detail,
+            paths,
         });
     }
-    for e in &o.registry.entries {
-        if !e.pending_links.is_empty() {
-            let (hub, collection, _) = hub_label(&mut red, &e.forge_repo_id);
-            let links = e
-                .pending_links
-                .iter()
-                .map(|u| red.hide(&format!("link:{u}"), u))
-                .collect();
-            view.pending.push(PendingRow {
-                hub,
-                collection,
-                links,
-            });
-        }
-    }
-
     // Revocation and prune.
     for r in &o.revoke.outcomes {
         let (hub, collection, _) = hub_label(&mut red, &r.repo);
@@ -587,6 +614,7 @@ fn build(o: &Outputs<'_>, verbose: bool) -> View {
             link,
             status: r.status.to_owned(),
             detail: relabel(&detail, &source_labels),
+            paths: Vec::new(),
         });
     }
 
@@ -628,6 +656,49 @@ fn build(o: &Outputs<'_>, verbose: bool) -> View {
             notes.push(n);
         }
     }
+    for id in o.inert_sources {
+        let label = source_labels
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| red.hide(&format!("source:{id}"), id));
+        let n = format!("client_code_source_unused {label}");
+        if !notes.contains(&n) {
+            notes.push(n);
+        }
+    }
+    for c in &o.migration.legacy {
+        let path = red.hide(&format!("path:{}", c.path), &c.path);
+        notes.push(format!(
+            "legacy_clone {path}: loam-made 1.3.x copy, not updated since it was cloned; \
+             work in your own clone, or bind this one with loam hub code add"
+        ));
+        if c.limited {
+            notes.push(format!(
+                "legacy_clone_limited {path}: cloned with --single-branch/--no-tags; \
+                 widen it with git remote set-branches origin '*', git fetch --tags, \
+                 git lfs pull and git submodule update --init"
+            ));
+        }
+    }
+    for p in &o.migration.tmp_failed {
+        let path = red.hide(&format!("path:{p}"), p);
+        notes.push(format!("code_tmp_remove_failed {path}"));
+    }
+    if o.migration.runtime_repoint {
+        notes.push(
+            "runtime_repoint: a scheduled hub sync pinned to an older runtime path must be \
+             re-pointed at this runtime"
+                .to_owned(),
+        );
+    }
+    for r in &o.code.released {
+        let link = hide_link(&mut red, &r.link);
+        let path = red.hide(&format!("path:{}", r.path), &r.path);
+        notes.push(format!(
+            "code_repo_released {link} at {path}: no active engagement lists it; \
+             delete your clone if the engagement has ended"
+        ));
+    }
     view.notes = notes;
     if let Some(n) = o.revoke.notice() {
         view.notices.push(n.to_owned());
@@ -647,11 +718,7 @@ fn exit_reasons(o: &Outputs<'_>) -> Vec<&'static str> {
         || o.report
             .outcomes
             .iter()
-            .any(|x| matches!(x.status, "clone_failed" | "fetch_failed"))
-        || o.code
-            .outcomes
-            .iter()
-            .any(|c| c.status == "source_unavailable");
+            .any(|x| matches!(x.status, "clone_failed" | "fetch_failed"));
     if unreachable {
         reasons.push("source_unavailable");
     }
@@ -662,18 +729,15 @@ fn exit_reasons(o: &Outputs<'_>) -> Vec<&'static str> {
     {
         reasons.push("revocation_capped");
     }
-    let awaiting = o.registry.entries.iter().any(|e| {
-        matches!(e.state, State::Held | State::Pending | State::Diverged)
-            || !e.pending_links.is_empty()
-    }) || o
-        .report
-        .outcomes
+    let awaiting = o
+        .registry
+        .entries
         .iter()
-        .any(|x| matches!(x.status, "held" | "diverged" | "accept_refused"))
-        || o.code
+        .any(|e| matches!(e.state, State::Held | State::Pending | State::Diverged))
+        || o.report
             .outcomes
             .iter()
-            .any(|c| matches!(c.status, "pending" | "would_pend"));
+            .any(|x| matches!(x.status, "held" | "diverged" | "accept_refused"));
     if awaiting {
         reasons.push("awaiting_user");
     }
@@ -753,46 +817,30 @@ fn to_json(v: &View, at: &str) -> String {
                 ("paths_partial".to_owned(), Value::Bool(x.paths_partial)),
                 ("commits".to_owned(), strings(&x.commits)),
                 ("hint".to_owned(), s(&x.hint)),
+                ("links_added".to_owned(), strings(&x.links_added)),
+                ("links_removed".to_owned(), strings(&x.links_removed)),
             ])
         })
         .collect();
-    let links = |rows: &[LinkRow]| {
+    let links = |rows: &[LinkRow], with_paths: bool| {
         Value::Array(
             rows.iter()
                 .map(|x| {
-                    Value::Object(vec![
+                    let mut f = vec![
                         ("hub".to_owned(), s(&x.hub)),
                         ("collection".to_owned(), s(&x.collection)),
                         ("link".to_owned(), s(&x.link)),
                         ("status".to_owned(), s(&x.status)),
                         ("detail".to_owned(), s(&x.detail)),
-                    ])
+                    ];
+                    if with_paths {
+                        f.push(("paths".to_owned(), strings(&x.paths)));
+                    }
+                    Value::Object(f)
                 })
                 .collect(),
         )
     };
-    let accepting = v
-        .accepting
-        .iter()
-        .map(|x| {
-            Value::Object(vec![
-                ("hub".to_owned(), s(&x.hub)),
-                ("collection".to_owned(), s(&x.collection)),
-                ("takes".to_owned(), s(&x.what)),
-            ])
-        })
-        .collect();
-    let pending = v
-        .pending
-        .iter()
-        .map(|x| {
-            Value::Object(vec![
-                ("hub".to_owned(), s(&x.hub)),
-                ("collection".to_owned(), s(&x.collection)),
-                ("links".to_owned(), strings(&x.links)),
-            ])
-        })
-        .collect();
     let index = v
         .index
         .iter()
@@ -820,10 +868,8 @@ fn to_json(v: &View, at: &str) -> String {
             "unchanged".to_owned(),
             Value::Number(v.unchanged.to_string()),
         ),
-        ("accepting".to_owned(), Value::Array(accepting)),
-        ("code".to_owned(), links(&v.code)),
-        ("pending_links".to_owned(), Value::Array(pending)),
-        ("revocation".to_owned(), links(&v.revocation)),
+        ("code_repos".to_owned(), links(&v.code, true)),
+        ("revocation".to_owned(), links(&v.revocation, false)),
         (
             "index".to_owned(),
             Value::Object(vec![
@@ -896,6 +942,12 @@ fn to_text(v: &View) -> String {
         if !x.commits.is_empty() {
             line(format!("  commits: {}", x.commits.join(", ")));
         }
+        if !x.links_added.is_empty() {
+            line(format!("  links added: {}", x.links_added.join(", ")));
+        }
+        if !x.links_removed.is_empty() {
+            line(format!("  links removed: {}", x.links_removed.join(", ")));
+        }
         if !x.hint.is_empty() {
             line(format!("  {}", x.hint));
         }
@@ -910,23 +962,24 @@ fn to_text(v: &View) -> String {
         ));
     }
     for x in &v.code {
+        let link = if x.link.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", x.link)
+        };
         let detail = if x.detail.is_empty() {
             String::new()
         } else {
             format!(" ({})", x.detail)
         };
+        let at = if x.paths.is_empty() {
+            String::new()
+        } else {
+            format!(" at {}", x.paths.join(", "))
+        };
         line(format!(
-            "code {} [{}] {}: {}{detail}",
-            x.hub, x.collection, x.link, x.status
-        ));
-    }
-    for x in &v.pending {
-        line(format!(
-            "pending links for {} [{}]: {} (accept with: --accept {})",
-            x.hub,
-            x.collection,
-            x.links.join(", "),
-            x.collection
+            "code {} [{}]{link}: {}{detail}{at}",
+            x.hub, x.collection, x.status
         ));
     }
     for x in &v.revocation {
@@ -985,21 +1038,23 @@ fn split_oid(arg: &str) -> Option<(&str, &str)> {
         .then_some((base, oid))
 }
 
-/// What `--accept` resolved to: the hold list and the link list the engine
-/// and engagement see, and the `(collection, oid)` holds being taken.
+/// What `--accept` resolved to: the hold list the engine sees and the
+/// `(collection, oid)` holds being taken.
 struct Accepts {
     holds: Vec<String>,
-    links: Vec<String>,
     taking: Vec<(String, String)>,
 }
 
-/// Resolves `--accept` arguments. The two kinds never mix:
-/// - `<repo>@<full held_oid>` takes only that hold (never the hub's links);
-///   a mismatch takes nothing (`accept_oid_mismatch`).
-/// - A bare `<hub>` takes only the hub's pending client links, even when the
-///   hub is held: the hold stays and `accept_needs_oid` lists the held oids.
-/// - `<hub>:<url>` takes one link.
-fn resolve_accepts(args: &[String], registry: &Registry, notes: &mut Vec<String>) -> Accepts {
+/// Resolves `--accept` arguments. Only `<repo>@<full held_oid>` is accepted:
+/// it takes exactly that hold; a mismatch takes nothing
+/// (`accept_oid_mismatch`). A bare argument is a usage error (exit 1): one
+/// naming a held hub says `accept_needs_oid`, any other (the retired 1.3.x
+/// `<hub>` and `<hub>:<url>` link accepts) points at `hub code add`.
+fn resolve_accepts(
+    args: &[String],
+    registry: &Registry,
+    notes: &mut Vec<String>,
+) -> Result<Accepts, String> {
     let holds: Vec<&registry::Entry> = registry
         .entries
         .iter()
@@ -1007,7 +1062,6 @@ fn resolve_accepts(args: &[String], registry: &Registry, notes: &mut Vec<String>
         .collect();
     let mut out = Accepts {
         holds: Vec::new(),
-        links: Vec::new(),
         taking: Vec::new(),
     };
     for arg in args {
@@ -1026,14 +1080,21 @@ fn resolve_accepts(args: &[String], registry: &Registry, notes: &mut Vec<String>
             }
         }
         if let Some(e) = holds.iter().find(|e| engine::accepts(arg, e)) {
-            notes.push(format!(
-                "accept_needs_oid {}: a hold is taken only by naming its commit; use {}@{}",
+            return Err(format!(
+                "accept_needs_oid {}: a hold is taken only by naming its commit; use --accept {}@{}",
                 e.collection, e.collection, e.held_oid
             ));
         }
-        out.links.push(arg.clone());
+        if split_oid(arg).is_none() {
+            return Err(
+                "accept_link_retired: --accept takes only <collection-or-repo-id>@<full-oid>; \
+                 hub sync no longer clones client code. Bind your own clone of a listed repo \
+                 with: loam hub code add <path>"
+                    .to_owned(),
+            );
+        }
     }
-    out
+    Ok(out)
 }
 
 fn emit<W: Write>(out: &mut W, text: &str) {
@@ -1137,14 +1198,56 @@ pub fn execute<R: ForgeRunner, Q: QmdRunner, W: Write, E: Write>(
         Ok(r) => r,
         Err(e) => return fail_recorded(err, recorded, &at, e.code(), e.to_string()),
     };
-    let accepts = resolve_accepts(&args.accept, &registry, &mut pre_notes);
+    let accepts = match resolve_accepts(&args.accept, &registry, &mut pre_notes) {
+        Ok(a) => a,
+        Err(why) => return fail(err, why),
+    };
+    // The clone map: an unreadable or newer-schema map skips the code repo
+    // report (and is never overwritten); it never fails the hub sync.
+    let map_path = hubs.join(clones::FILE_NAME);
+    let mut clone_map = match CloneMap::load(&map_path) {
+        Ok(m) => Some(m),
+        Err(e) => {
+            pre_notes.push(format!("code_clones_unreadable {}", e.code()));
+            None
+        }
+    };
+    // The 1.3.x migration runs before anything else can save the registry,
+    // so its `code_links` are read before the rewrite drops them and a
+    // leftover `code/.tmp-*` is gone before prune looks for nested clones.
+    let mut migration = engagement::Migration::default();
+    if let (Some(lock), Some(map)) = (lock.as_ref(), clone_map.as_mut()) {
+        match engagement::migrate(
+            &clone_root,
+            lock,
+            &mut registry,
+            &registry_path,
+            map,
+            &map_path,
+            now,
+        ) {
+            Ok(m) => migration = m,
+            Err(e) => return fail_recorded(err, recorded, &at, e.code(), e.to_string()),
+        }
+    }
+    let ledger = match engagement::ledger_cwds() {
+        Ok(l) => l,
+        Err(_) => {
+            pre_notes.push("code_ledger_unreadable".to_owned());
+            Vec::new()
+        }
+    };
+    let inert_sources: Vec<String> = config
+        .client_code_source_ids()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
 
     let (listings, cache): (Vec<SourceListing>, MarkerCache) =
         engine::list_all(deps.forge, &config, &registry.marker_cache);
     let mut opts = Options::new(now);
     opts.dry_run = args.dry_run;
     opts.accept_holds = accepts.holds.clone();
-    opts.accept_links = accepts.links.clone();
     opts.accept_revocations = args.accept_revocations.clone();
     opts.prune = args.prune;
     opts.git = deps.git;
@@ -1166,15 +1269,7 @@ pub fn execute<R: ForgeRunner, Q: QmdRunner, W: Write, E: Write>(
         Ok(r) => r,
         Err(e) => return fail_recorded(err, recorded, &at, engine_code(&e), e.to_string()),
     };
-    let code = match engagement::sync_code(
-        deps.forge,
-        &env,
-        lock_ref,
-        &mut registry,
-        &config,
-        &listings,
-        &opts,
-    ) {
+    let mut code = match engagement::sync_code(&env, lock_ref, &registry, &listings, &opts) {
         Ok(r) => r,
         Err(e) => return fail_recorded(err, recorded, &at, engine_code(&e), e.to_string()),
     };
@@ -1185,12 +1280,14 @@ pub fn execute<R: ForgeRunner, Q: QmdRunner, W: Write, E: Write>(
         lock_ref,
         &mut registry,
         &listings,
-        &code,
         &opts,
     ) {
         Ok(r) => r,
         Err(e) => return fail_recorded(err, recorded, &at, engine_code(&e), e.to_string()),
     };
+    if let Some(map) = clone_map.as_mut() {
+        engagement::refresh_clones(&mut code, map, &registry, &ledger);
+    }
     let indexed = match lock_ref {
         Some(lock) => match index::index_hubs(
             deps.qmd,
@@ -1206,6 +1303,11 @@ pub fn execute<R: ForgeRunner, Q: QmdRunner, W: Write, E: Write>(
         },
         None => None,
     };
+    if let (Some(lock), Some(map)) = (lock_ref, clone_map.as_mut()) {
+        if let Err(e) = map.save(lock, &map_path, now) {
+            return fail_recorded(err, recorded, &at, e.code(), e.to_string());
+        }
+    }
     if let Some(lock) = lock_ref {
         if let Err(e) = registry.save(lock, &registry_path, now) {
             return fail_recorded(err, recorded, &at, e.code(), e.to_string());
@@ -1252,7 +1354,8 @@ pub fn execute<R: ForgeRunner, Q: QmdRunner, W: Write, E: Write>(
         revoke: &revoked,
         index: indexed.as_ref(),
         pre_notes: &pre_notes,
-        accepting: &code.accepting,
+        migration: &migration,
+        inert_sources: &inert_sources,
         taking: &taking,
         dry_run: args.dry_run,
     };
@@ -1362,6 +1465,8 @@ mod tests {
                 paths_partial: true,
                 commits: Vec::new(),
                 hint: String::new(),
+                links_added: Vec::new(),
+                links_removed: Vec::new(),
             }],
             ..View::default()
         };

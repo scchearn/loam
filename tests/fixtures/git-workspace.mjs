@@ -26,6 +26,8 @@ export async function createGitWorkspace({ identity = true, seed = true } = {}) 
     HOME: home,
     USERPROFILE: home,
     GIT_TERMINAL_PROMPT: '0',
+    // Hermetic: never read the developer's config dir (e.g. its clone map).
+    LOAM_CONFIG_DIR: join(base, 'config'),
   };
   const fullEnv = () => {
     const merged = { ...process.env, ...env };

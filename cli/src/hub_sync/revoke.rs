@@ -1,4 +1,4 @@
-//! Honest revocation, client-code cleanup and `--prune`.
+//! Honest revocation and `--prune` of hub clones.
 //!
 //! Run after `engine::sync` and `engagement::sync_code`, under the sync lock.
 //!
@@ -18,15 +18,15 @@
 //! - Revocation keeps the registry entry with `state: revoked`, clears the
 //!   index (`index::unindex`) and leaves the clone. Only `--prune` deletes a
 //!   hub clone, and only then is the entry removed.
-//! - Client code clones are deleted at revocation only when clean (no
-//!   uncommitted or untracked files, no stash, every local branch equal to
-//!   or behind its upstream); a dirty one is kept, recorded `revoked` and
-//!   reported. It is never deleted, not even under `--prune` (which refuses
-//!   with the path): the user removes it by hand.
-//! - Every delete passes the registry's `path_is_under` (or an equivalent
-//!   canonical check for `code/` children), a layout check, and a canonical
-//!   re-check immediately before removal. Symlinks are never followed: a
-//!   link is removed as a link and a tree walk never enters one.
+//! - Client code repos are never deleted. The 1.3.x migration's
+//!   [`remove_code_tmp`] deletes only loam-made partial clones (real
+//!   `<hub>/code/.tmp-*` directories) through the same guarded remover.
+//! - A hub prune refuses while any nested clone (a directory holding a
+//!   `.git` dir or file, clean or dirty, found without following symlinks)
+//!   sits anywhere under the hub, and the hub clone itself must be clean.
+//! - Every delete passes the registry's `path_is_under`, a layout check, and
+//!   a canonical re-check immediately before removal. Symlinks are never
+//!   followed: a link is removed as a link and a tree walk never enters one.
 //! - Read-only attributes (Windows pack files) are cleared and the delete
 //!   retried once; a partial delete is reported and the entry kept.
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,14 +34,13 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use super::config::{normalize, Role, Source};
-use super::engagement::{CodeReport, CODE_DIR};
 use super::engine::{
     clone_url_ok, digest_of, exists, is_clone_dir, mint_token, Auth, EngineError, Env, Git,
     Options, SourceListing,
 };
 use super::forge::ForgeRunner;
 use super::index::{unindex, QmdRunner};
-use super::registry::{is_code_dir_name, CodeLinkRecord, Registry, State, SyncLock};
+use super::registry::{Registry, State, SyncLock};
 
 /// Printed whenever access was revoked.
 pub const CLAW_BACK_NOTICE: &str =
@@ -54,14 +53,12 @@ const REVOKE_AFTER: u32 = 2;
 pub struct RevokeOutcome {
     /// The hub's registry id.
     pub repo: String,
-    /// The client code link (canonical URL) for client-clone outcomes.
+    /// Unused since client code clones were retired; kept so the report
+    /// shape the CLI renders stays stable.
     pub link: Option<String>,
-    /// Hubs: `would_probe`, `refused`, `unmatched`, `probe_inconclusive`,
+    /// `would_probe`, `refused`, `unmatched`, `probe_inconclusive`,
     /// `probe_skipped`, `revoked`, `revocation_capped`, `pruned`,
     /// `would_prune`, `prune_refused`, `prune_partial`, `prune_unindex_pending`.
-    /// Client clones: `client_refused`, `client_unlisted_readable`,
-    /// `client_revoked_deleted`, `client_revoked_kept_dirty`,
-    /// `client_delete_failed`, `client_pruned`, `client_would_prune`.
     pub status: &'static str,
     pub detail: String,
 }
@@ -81,17 +78,9 @@ impl RevokeReport {
         !self.unavailable.is_empty()
     }
 
-    /// Whether any hub or client clone was revoked this run.
+    /// Whether any hub was revoked this run.
     pub fn revoked_any(&self) -> bool {
-        self.outcomes.iter().any(|o| {
-            matches!(
-                o.status,
-                "revoked"
-                    | "client_revoked_deleted"
-                    | "client_revoked_kept_dirty"
-                    | "client_delete_failed"
-            )
-        })
+        self.outcomes.iter().any(|o| o.status == "revoked")
     }
 
     /// The honesty line the CLI prints when anything was revoked.
@@ -185,7 +174,7 @@ enum Probe {
     Inconclusive(String),
 }
 
-/// Revokes, cleans up client clones and prunes. `lock` is required unless
+/// Revokes and prunes hub clones. `lock` is required unless
 /// `opts.dry_run`; a dry run probes nothing, writes nothing and deletes
 /// nothing.
 #[allow(clippy::too_many_arguments)]
@@ -196,7 +185,6 @@ pub fn revoke<R: ForgeRunner, Q: QmdRunner>(
     lock: Option<&SyncLock>,
     registry: &mut Registry,
     inputs: &[SourceListing],
-    code: &CodeReport,
     opts: &Options,
 ) -> Result<RevokeReport, EngineError> {
     if lock.is_none() && !opts.dry_run {
@@ -216,14 +204,13 @@ pub fn revoke<R: ForgeRunner, Q: QmdRunner>(
         tokens: BTreeMap::new(),
         report: RevokeReport::default(),
         revoked_hubs: BTreeSet::new(),
-        revoked_links: BTreeSet::new(),
     };
     if opts.dry_run {
         // Not even in-memory state changes in a dry run.
         let mut copy = registry.clone();
-        pass.run(&mut copy, inputs, code)?;
+        pass.run(&mut copy, inputs)?;
     } else {
-        pass.run(registry, inputs, code)?;
+        pass.run(registry, inputs)?;
     }
     Ok(pass.report)
 }
@@ -242,7 +229,6 @@ struct Pass<'a, R: ForgeRunner, Q: QmdRunner> {
     report: RevokeReport,
     /// Revoked in THIS run: never deleted in the same pass.
     revoked_hubs: BTreeSet<String>,
-    revoked_links: BTreeSet<(String, String)>,
 }
 
 /// Why a delete did not happen.
@@ -338,6 +324,48 @@ fn walk_remove(path: &Path, dev: Option<u64>) -> Result<(), String> {
     fs::remove_dir(path).map_err(|e| e.to_string())
 }
 
+/// The prune refusal for a clone found under a hub.
+pub const NESTED_CLONE: &str = "code_clone_inside";
+
+/// Every directory strictly below `hub_dir` that holds a `.git` dir or file
+/// (the hub's own root `.git` excepted), as `/`-joined paths relative to the
+/// hub, sorted. Symlinks are never followed and a found clone is not entered.
+/// An unreadable directory counts as a clone: prune must not guess.
+fn nested_clones(hub_dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut stack: Vec<(PathBuf, Vec<String>)> = vec![(hub_dir.to_path_buf(), Vec::new())];
+    while let Some((dir, rel)) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            found.push(if rel.is_empty() {
+                ".".to_owned()
+            } else {
+                rel.join("/")
+            });
+            continue;
+        };
+        for item in rd.flatten() {
+            let name = item.file_name().to_string_lossy().into_owned();
+            if rel.is_empty() && name == ".git" {
+                continue;
+            }
+            let Ok(kind) = item.file_type() else { continue };
+            if kind.is_symlink() || !kind.is_dir() {
+                continue;
+            }
+            let path = item.path();
+            let mut child = rel.clone();
+            child.push(name);
+            if fs::symlink_metadata(path.join(".git")).is_ok() {
+                found.push(child.join("/"));
+            } else {
+                stack.push((path, child));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
 /// Removes `path`: a symlink as a link, a directory as a tree that never
 /// enters a link or crosses a device, retrying once after clearing
 /// read-only bits.
@@ -353,6 +381,44 @@ fn delete_tree(path: &Path) -> Result<(), String> {
     }
     clear_readonly(path, dev);
     walk_remove(path, dev)
+}
+
+/// Loam-made partial clones 1.3.x left under an engagement hub: the direct
+/// children of `<hub_dir>/code/` named `.tmp-*` that are real directories.
+/// `code/` itself must be a real directory (never a symlink), and each child
+/// must be its own canonical path below it. Returns what was found.
+pub(crate) fn code_tmp_dirs(hub_dir: &Path) -> Vec<PathBuf> {
+    let code = hub_dir.join(super::engagement::CODE_DIR);
+    let real_dir =
+        |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+    if !real_dir(&code) || !guarded(&code, hub_dir) {
+        return Vec::new();
+    }
+    let Ok(rd) = fs::read_dir(&code) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = rd
+        .flatten()
+        .filter(|item| item.file_name().to_string_lossy().starts_with(".tmp-"))
+        .map(|item| item.path())
+        .filter(|p| real_dir(p) && guarded(p, &code))
+        .collect();
+    out.sort();
+    out
+}
+
+/// The 1.3.x migration's only delete: removes [`code_tmp_dirs`] through the
+/// guarded remover (never entering a symlink or another device, clearing
+/// read-only bits once). Returns `(removed, failed)`.
+pub(crate) fn remove_code_tmp(hub_dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut removed, mut failed) = (Vec::new(), Vec::new());
+    for dir in code_tmp_dirs(hub_dir) {
+        match delete_tree(&dir) {
+            Ok(()) => removed.push(dir),
+            Err(_) => failed.push(dir),
+        }
+    }
+    (removed, failed)
 }
 
 impl<R: ForgeRunner, Q: QmdRunner> Pass<'_, R, Q> {
@@ -378,7 +444,6 @@ impl<R: ForgeRunner, Q: QmdRunner> Pass<'_, R, Q> {
         &mut self,
         registry: &mut Registry,
         inputs: &[SourceListing],
-        code: &CodeReport,
     ) -> Result<(), EngineError> {
         for input in inputs {
             if let Err(why) = &input.listing {
@@ -388,12 +453,9 @@ impl<R: ForgeRunner, Q: QmdRunner> Pass<'_, R, Q> {
             }
         }
         if !self.opts.dry_run {
-            self.sweep_tmp(registry, code);
             self.retry_unindex(registry)?;
         }
         self.hubs(registry, inputs)?;
-        self.clients(registry, inputs, code)?;
-        self.report_kept(registry);
         if self.opts.prune {
             self.prune(registry)?;
         }
@@ -637,11 +699,11 @@ impl<R: ForgeRunner, Q: QmdRunner> Pass<'_, R, Q> {
         Ok(())
     }
 
-    // -- client code clones ----------------------------------------------
+    // -- clone cleanliness -----------------------------------------------
 
     /// What makes a clone not safe to delete (empty means clean). Anything
     /// git cannot answer counts as dirty. `skip_code` leaves a hub's own
-    /// `code/` (client clones, checked separately) out of the untracked scan.
+    /// `code/` (nested clones, refused separately) out of the untracked scan.
     ///
     /// Dirty: tracked changes; ANY untracked file, ignored or not; a
     /// `skip-worktree` or `assume-unchanged` entry (it hides edits); a
@@ -778,22 +840,6 @@ impl<R: ForgeRunner, Q: QmdRunner> Pass<'_, R, Q> {
         why
     }
 
-    /// The clone directory of a client link, after every guard.
-    fn client_dir(&self, hub_path: &str, key: &str) -> Result<(PathBuf, PathBuf), &'static str> {
-        if !is_code_dir_name(key) {
-            return Err("bad_dir_name");
-        }
-        let hub = PathBuf::from(hub_path);
-        let code = hub.join(CODE_DIR);
-        // `code/` must be a real directory under the hub, itself resolving to
-        // exactly that path.
-        let real_dir = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
-        if !guarded(&code, &self.clone_root) || !real_dir(&code) {
-            return Err("code_dir_unsafe");
-        }
-        Ok((code.clone(), code.join(key)))
-    }
-
     /// Deletes a clone under `parent` after the canonical re-check. A leaf
     /// symlink is removed as a link.
     fn remove(&self, target: &Path, parent: &Path) -> Result<(), Gone> {
@@ -810,324 +856,13 @@ impl<R: ForgeRunner, Q: QmdRunner> Pass<'_, R, Q> {
         delete_tree(target).map_err(Gone::Partial)
     }
 
-    fn clients(
-        &mut self,
-        registry: &mut Registry,
-        inputs: &[SourceListing],
-        code: &CodeReport,
-    ) -> Result<(), EngineError> {
-        // (hub index, dir key, url, source id) of links refused twice.
-        let mut candidates: Vec<(usize, String, String, String)> = Vec::new();
-        let mut total_by: BTreeMap<String, usize> = BTreeMap::new();
-        let mut gone_from: Vec<(usize, String)> = Vec::new();
-        for o in &code.outcomes {
-            let Some(idx) = registry
-                .entries
-                .iter()
-                .position(|e| e.forge_repo_id == o.hub)
-            else {
-                continue;
-            };
-            let entry = registry.entries[idx].clone();
-            if !entry.path_is_under(&self.clone_root) {
-                continue;
-            }
-            let Ok((code_dir, target)) = self.client_dir(&entry.path, &o.key) else {
-                continue;
-            };
-            let record = entry.code_links.iter().position(|r| r.dir == o.key);
-            if !exists(&target) {
-                if record.is_some() {
-                    gone_from.push((idx, o.key.clone()));
-                }
-                continue;
-            }
-            *total_by.entry(o.source_id.clone()).or_default() += 1;
-            match o.visible {
-                None => continue,
-                Some(true) => {
-                    if record.is_some() {
-                        gone_from.push((idx, o.key.clone()));
-                    }
-                    continue;
-                }
-                Some(false) => {}
-            }
-            if record.is_some_and(|r| entry.code_links[r].revoked) {
-                continue;
-            }
-            if self.opts.dry_run {
-                self.say(&o.hub, Some(&o.link), "would_probe", String::new());
-                continue;
-            }
-            let leaf_real =
-                is_clone_dir(&target) && fs::symlink_metadata(&code_dir).is_ok_and(|m| m.is_dir());
-            let origin_ok = leaf_real
-                && self
-                    .origin_of(&target)
-                    .is_some_and(|u| u.eq_ignore_ascii_case(&o.link));
-            let source = inputs
-                .iter()
-                .find(|i| i.source.id == o.source_id && i.source.role == Role::ClientCode)
-                .map(|i| &i.source);
-            let (true, Some(source)) = (origin_ok, source) else {
-                self.say(
-                    &o.hub,
-                    Some(&o.link),
-                    "probe_skipped",
-                    "not_this_clone".to_owned(),
-                );
-                continue;
-            };
-            match self.probe(&o.link, &[source]) {
-                Probe::Inconclusive(why) => {
-                    self.say(&o.hub, Some(&o.link), "probe_inconclusive", why);
-                }
-                Probe::Readable => {
-                    if record.is_some() {
-                        gone_from.push((idx, o.key.clone()));
-                    }
-                    self.say(
-                        &o.hub,
-                        Some(&o.link),
-                        "client_unlisted_readable",
-                        String::new(),
-                    );
-                }
-                Probe::Refused => {
-                    let (now, gap) = (self.opts.now, self.opts.refusal_gap);
-                    let slot = &mut registry.entries[idx];
-                    if !slot.code_links.iter().any(|r| r.dir == o.key) {
-                        slot.code_links.push(CodeLinkRecord {
-                            url: o.link.clone(),
-                            dir: o.key.clone(),
-                            refusals: 0,
-                            revoked: false,
-                            first_refusal_at: String::new(),
-                        });
-                    }
-                    let r = slot
-                        .code_links
-                        .iter_mut()
-                        .find(|r| r.dir == o.key)
-                        .expect("record just ensured");
-                    let counted = count_refusal(&mut r.refusals, &mut r.first_refusal_at, now, gap);
-                    self.persist(registry)?;
-                    match counted {
-                        Counted::Counted(n) if n >= REVOKE_AFTER => candidates.push((
-                            idx,
-                            o.key.clone(),
-                            o.link.clone(),
-                            o.source_id.clone(),
-                        )),
-                        Counted::Counted(n) => self.say(
-                            &o.hub,
-                            Some(&o.link),
-                            "client_refused",
-                            format!("{n}/{REVOKE_AFTER}"),
-                        ),
-                        Counted::Waiting => self.say(
-                            &o.hub,
-                            Some(&o.link),
-                            "client_refused",
-                            "waiting_for_gap".to_owned(),
-                        ),
-                    }
-                }
-            }
-        }
-        if !gone_from.is_empty() {
-            for (idx, key) in gone_from {
-                registry.entries[idx].code_links.retain(|r| r.dir != key);
-            }
-            self.persist(registry)?;
-        }
-        let mut n_by: BTreeMap<&str, usize> = BTreeMap::new();
-        for (_, _, _, s) in &candidates {
-            *n_by.entry(s.as_str()).or_default() += 1;
-        }
-        let tripped: BTreeSet<String> = n_by
-            .iter()
-            .filter(|(s, n)| {
-                capped(**n, total_by.get(**s).copied().unwrap_or(0), self.opts)
-                    && !self
-                        .opts
-                        .accept_revocations
-                        .iter()
-                        .any(|a| a.eq_ignore_ascii_case(s))
-            })
-            .map(|(s, _)| (*s).to_owned())
-            .collect();
-        for (idx, key, url, source) in candidates {
-            let hub = registry.entries[idx].forge_repo_id.clone();
-            if tripped.contains(&source) {
-                let note = format!("accept_revocations_needed {source}");
-                if !self.report.notes.contains(&note) {
-                    self.report.notes.push(note);
-                }
-                self.say(&hub, Some(&url), "revocation_capped", source);
-                continue;
-            }
-            self.revoke_client(registry, idx, &key, &url)?;
-        }
-        Ok(())
-    }
-
-    fn revoke_client(
-        &mut self,
-        registry: &mut Registry,
-        idx: usize,
-        key: &str,
-        url: &str,
-    ) -> Result<(), EngineError> {
-        let hub = registry.entries[idx].forge_repo_id.clone();
-        let path = registry.entries[idx].path.clone();
-        let mark_kept = |registry: &mut Registry| {
-            if let Some(r) = registry.entries[idx]
-                .code_links
-                .iter_mut()
-                .find(|r| r.dir == key)
-            {
-                r.revoked = true;
-            }
-        };
-        let (code_dir, target) = match self.client_dir(&path, key) {
-            Ok(t) => t,
-            Err(why) => {
-                self.say(&hub, Some(url), "client_delete_failed", why.to_owned());
-                return Ok(());
-            }
-        };
-        self.revoked_links.insert((hub.clone(), key.to_owned()));
-        let dirty = self.dirty_reasons(&target, false);
-        if !dirty.is_empty() {
-            mark_kept(registry);
-            self.persist(registry)?;
-            self.say(
-                &hub,
-                Some(url),
-                "client_revoked_kept_dirty",
-                dirty.join(","),
-            );
-            return Ok(());
-        }
-        match self.remove(&target, &code_dir) {
-            Ok(()) => {
-                registry.entries[idx].code_links.retain(|r| r.dir != key);
-                self.persist(registry)?;
-                self.say(&hub, Some(url), "client_revoked_deleted", String::new());
-            }
-            Err(gone) => {
-                mark_kept(registry);
-                self.persist(registry)?;
-                let detail = match gone {
-                    Gone::Refused(why) => why.to_owned(),
-                    Gone::Partial(why) => format!("partial_delete {why}"),
-                };
-                self.say(&hub, Some(url), "client_delete_failed", detail);
-            }
-        }
-        Ok(())
-    }
-
-    // -- sweeping and pruning --------------------------------------------
-
-    /// Removes the half-written `code/.tmp-*` clones a killed run left in
-    /// every registered hub. A symlink named `.tmp-*` is left alone.
-    fn sweep_tmp(&mut self, registry: &Registry, code: &CodeReport) {
-        for e in &registry.entries {
-            if !e.path_is_under(&self.clone_root) || !is_clone_dir(Path::new(&e.path)) {
-                continue;
-            }
-            let Ok((code_dir, _)) = self.client_dir(&e.path, "x") else {
-                continue;
-            };
-            let Ok(rd) = fs::read_dir(&code_dir) else {
-                continue;
-            };
-            for item in rd.flatten() {
-                let name = item.file_name().to_string_lossy().into_owned();
-                // Never a registered client clone or a current link's dir.
-                let in_use = e.code_links.iter().any(|r| r.dir == name)
-                    || code
-                        .outcomes
-                        .iter()
-                        .any(|o| o.hub == e.forge_repo_id && o.key == name);
-                if !in_use
-                    && name.starts_with(".tmp-")
-                    && item.file_type().is_ok_and(|t| t.is_dir())
-                {
-                    let path = item.path();
-                    if self.remove(&path, &code_dir).is_ok() {
-                        self.report.notes.push("stale_tmp_removed".to_owned());
-                    }
-                }
-            }
-        }
-    }
-
-    /// Dirty client clones kept after revocation are named on every run.
-    fn report_kept(&mut self, registry: &Registry) {
-        for e in &registry.entries {
-            if !e.path_is_under(&self.clone_root) {
-                continue;
-            }
-            for rec in e.code_links.iter().filter(|r| r.revoked) {
-                if self
-                    .revoked_links
-                    .contains(&(e.forge_repo_id.clone(), rec.dir.clone()))
-                {
-                    continue;
-                }
-                let Ok((_, target)) = self.client_dir(&e.path, &rec.dir) else {
-                    continue;
-                };
-                if exists(&target) {
-                    let why = if is_clone_dir(&target) {
-                        self.dirty_reasons(&target, false).join(",")
-                    } else {
-                        "not_a_clone".to_owned()
-                    };
-                    self.say(
-                        &e.forge_repo_id,
-                        Some(&rec.url),
-                        "client_kept_dirty",
-                        format!("{why} at {}", target.display()),
-                    );
-                }
-            }
-        }
-    }
-
-    /// Hub prune guard: every `code/*` client clone and the hub clone itself
-    /// must be clean. Returns what blocks the prune.
+    /// Hub prune guard: no nested clone anywhere under the hub, and the hub
+    /// clone itself clean. Returns what blocks the prune.
     fn prune_blockers(&self, hub_dir: &Path) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        let clean = |s: &str| -> String {
-            s.chars()
-                .map(|c| if c.is_control() { '?' } else { c })
-                .take(100)
-                .collect()
-        };
-        let code = hub_dir.join(CODE_DIR);
-        if let Ok(rd) = fs::read_dir(&code) {
-            for item in rd.flatten() {
-                let name = item.file_name().to_string_lossy().into_owned();
-                let is_dir = item.file_type().is_ok_and(|t| t.is_dir());
-                if name.starts_with(".tmp-") && is_dir {
-                    continue;
-                }
-                let path = item.path();
-                if !is_dir || !is_clone_dir(&path) {
-                    out.push(format!("code/{}: not_a_clone", clean(&name)));
-                    continue;
-                }
-                let why = self.dirty_reasons(&path, false);
-                if !why.is_empty() {
-                    out.push(format!("code/{}: {}", clean(&name), why.join(",")));
-                }
-            }
-        }
+        let mut out: Vec<String> = nested_clones(hub_dir)
+            .into_iter()
+            .map(|rel| format!("{NESTED_CLONE}: {rel}"))
+            .collect();
         let why = self.dirty_reasons(hub_dir, true);
         if !why.is_empty() {
             out.push(format!("hub clone: {}", why.join(",")));
@@ -1136,73 +871,6 @@ impl<R: ForgeRunner, Q: QmdRunner> Pass<'_, R, Q> {
     }
 
     fn prune(&mut self, registry: &mut Registry) -> Result<(), EngineError> {
-        // Kept dirty client clones first, revoked in an EARLIER run only.
-        for idx in 0..registry.entries.len() {
-            let entry = registry.entries[idx].clone();
-            if !entry.path_is_under(&self.clone_root) {
-                continue;
-            }
-            for rec in entry.code_links.iter().filter(|r| r.revoked) {
-                let hub = entry.forge_repo_id.clone();
-                if self.revoked_links.contains(&(hub.clone(), rec.dir.clone())) {
-                    continue;
-                }
-                if self.opts.dry_run {
-                    self.say(&hub, Some(&rec.url), "client_would_prune", String::new());
-                    continue;
-                }
-                let (code_dir, target) = match self.client_dir(&entry.path, &rec.dir) {
-                    Ok(t) => t,
-                    Err(why) => {
-                        self.say(&hub, Some(&rec.url), "prune_refused", why.to_owned());
-                        continue;
-                    }
-                };
-                if exists(&target)
-                    && !(is_clone_dir(&target)
-                        && self
-                            .origin_of(&target)
-                            .is_some_and(|u| u.eq_ignore_ascii_case(&rec.url)))
-                {
-                    self.say(
-                        &hub,
-                        Some(&rec.url),
-                        "prune_refused",
-                        "not_this_clone".to_owned(),
-                    );
-                    continue;
-                }
-                // Never discards work: a clone that is dirty NOW stays, and
-                // its path is named on every run. Delete it by hand.
-                if exists(&target) {
-                    let why = self.dirty_reasons(&target, false);
-                    if !why.is_empty() {
-                        self.say(
-                            &hub,
-                            Some(&rec.url),
-                            "prune_refused",
-                            format!("dirty: {} at {}", why.join(","), target.display()),
-                        );
-                        continue;
-                    }
-                }
-                match self.remove(&target, &code_dir) {
-                    Ok(()) => {
-                        registry.entries[idx]
-                            .code_links
-                            .retain(|r| r.dir != rec.dir);
-                        self.persist(registry)?;
-                        self.say(&hub, Some(&rec.url), "client_pruned", String::new());
-                    }
-                    Err(Gone::Refused(why)) => {
-                        self.say(&hub, Some(&rec.url), "prune_refused", why.to_owned());
-                    }
-                    Err(Gone::Partial(why)) => {
-                        self.say(&hub, Some(&rec.url), "prune_partial", why);
-                    }
-                }
-            }
-        }
         // Hubs revoked in an EARLIER run: the clone first, the entry after.
         let mut idx = 0;
         while idx < registry.entries.len() {
@@ -1253,6 +921,18 @@ impl<R: ForgeRunner, Q: QmdRunner> Pass<'_, R, Q> {
                     self.say(&hub, None, "prune_refused", "not_a_directory".to_owned());
                     idx += 1;
                     continue;
+                } else {
+                    // A half-pruned hub still never takes a clone with it: one
+                    // may have been placed (or left by 1.3.x) since the flag.
+                    let nested: Vec<String> = nested_clones(&dir)
+                        .into_iter()
+                        .map(|rel| format!("{NESTED_CLONE}: {rel}"))
+                        .collect();
+                    if !nested.is_empty() {
+                        self.say(&hub, None, "prune_refused", nested.join("; "));
+                        idx += 1;
+                        continue;
+                    }
                 }
                 registry.entries[idx].pruning = true;
                 self.persist(registry)?;

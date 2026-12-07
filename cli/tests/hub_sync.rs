@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use loam::hub_check::{Fail, Tier};
+use loam::hub_sync::clones::{self, BoundBy, CloneMap, MatchKind, Record, RecordState};
 use loam::hub_sync::config;
 use loam::hub_sync::engagement::{self, CodeReport};
 use loam::hub_sync::engine::{self, Env, GitPolicy, Options, Outcome, Report, SourceListing};
@@ -21,6 +22,7 @@ use loam::hub_sync::index::{
     changed_repos, index_hubs, unindex, IndexReport, ProcessQmd, QmdFail, QmdRunner, Step,
 };
 use loam::hub_sync::registry::{Registry, State, SyncLock};
+use loam::hub_sync::repo_key;
 use loam::hub_sync::revoke::{self, RevokeReport};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -47,7 +49,7 @@ impl World {
         let root =
             std::env::temp_dir().join(format!("loam-hub-sync-{}-{nonce}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        for dir in ["bin", "data", "config", "home", "xdg"] {
+        for dir in ["bin", "data", "config", "home", "xdg", "loamhome"] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
         let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hub_sync");
@@ -68,6 +70,12 @@ impl World {
                 root.join("config").to_string_lossy().into_owned(),
             ),
             ("LOAM_WORKSPACES", "off".to_owned()),
+            // The hook ledger `hub sync` scans for candidates lives under the
+            // global root: pin it so no run reads the developer's real one.
+            (
+                "LOAM_HOME",
+                root.join("loamhome").to_string_lossy().into_owned(),
+            ),
             // Git children read no user configuration (the engine scrubs
             // `GIT_CONFIG_GLOBAL`, so the home directory is what isolates it).
             ("HOME", root.join("home").to_string_lossy().into_owned()),
@@ -1841,7 +1849,7 @@ fn accepted_diff_too_large_hold_that_deletes_files_triggers_cleanup() {
     );
 }
 
-// ------------------------------------------------------ engagement clones
+// ------------------------------------------------- engagement code repo lists
 
 const CLIENT_URL: &str = "https://github.com/clientorg/app";
 
@@ -1855,19 +1863,6 @@ fn client_source() -> config::Source {
     source(
         r#"{"id":"client","forge":"github","host":"github.com","scope":"clientorg","account":"carol","role":"client-code","match":"none","tier":"engagement","engagement":"s-eng/hub-1"}"#,
     )
-}
-
-fn client_listing(src: &config::Source, names: &[&str]) -> SourceListing {
-    let repos = names
-        .iter()
-        .map(|n| ListedRepo {
-            forge_repo_id: format!("github:github.com:c-{n}"),
-            name: (*n).to_owned(),
-            clone_url: format!("https://github.com/clientorg/{n}.git"),
-            default_branch: "main".to_owned(),
-        })
-        .collect();
-    listing_of(src, repos)
 }
 
 fn marker_with(code: &[&str]) -> String {
@@ -1893,24 +1888,9 @@ fn rewrite_url(w: &World, url: &str, to: &std::path::Path) {
     fs::write(path, text).unwrap();
 }
 
-struct CountingRunner(std::sync::atomic::AtomicUsize);
-
-impl ForgeRunner for CountingRunner {
-    fn run(
-        &self,
-        program: &str,
-        args: &[String],
-        env: &[(String, String)],
-    ) -> Result<String, Fail> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        TokenRunner.run(program, args, env)
-    }
-}
-
 struct Engagement {
     hub: Remote,
     hub_src: config::Source,
-    client_src: config::Source,
     config: config::HubConfig,
 }
 
@@ -1918,54 +1898,46 @@ impl Engagement {
     fn new(w: &World, code: &[&str]) -> Engagement {
         let hub = Remote::new(w, "hub");
         hub.commit(&[(".loam-hub.json", &marker_with(code))]);
-        let client = Remote::new(w, "app");
-        rewrite_url(w, CLIENT_URL, &client.bare);
-        let (hub_src, client_src) = (engagement_source("engagement"), client_source());
+        let hub_src = engagement_source("engagement");
         let config = config::HubConfig {
-            sources: vec![hub_src.clone(), client_src.clone()],
+            sources: vec![hub_src.clone(), client_source()],
             ..Default::default()
         };
         Engagement {
             hub,
             hub_src,
-            client_src,
             config,
         }
     }
 
-    fn inputs(&self, visible: &[&str]) -> Vec<SourceListing> {
-        vec![
-            listing_of(&self.hub_src, vec![self.hub.listed("1")]),
-            client_listing(&self.client_src, visible),
-        ]
+    fn inputs(&self) -> Vec<SourceListing> {
+        vec![listing_of(&self.hub_src, vec![self.hub.listed("1")])]
     }
 
-    /// One full pass: hub sync, then the engagement step.
+    /// One full pass: hub sync, then the engagement step over an empty map.
     fn pass(&self, m: &mut Machine, inputs: &[SourceListing], opts: &Options) -> CodeReport {
         m.sync(inputs, opts);
         self.code(m, inputs, opts)
     }
 
     fn code(&self, m: &mut Machine, inputs: &[SourceListing], opts: &Options) -> CodeReport {
-        let lock = (!opts.dry_run).then_some(&m.lock);
-        engagement::sync_code(
-            &TokenRunner,
-            &m.env,
-            lock,
-            &mut m.registry,
-            &self.config,
-            inputs,
-            opts,
-        )
-        .unwrap()
+        self.code_with(m, inputs, opts, &mut CloneMap::default(), &[])
     }
-}
 
-fn accept_hub(m: &Machine) -> Options {
-    let mut o = m.options();
-    o.accept_links = vec!["github:github.com:1".to_owned()];
-    o.accept_holds = o.accept_links.clone();
-    o
+    /// The engagement step: read the hubs' lists, then refresh `map`.
+    fn code_with(
+        &self,
+        m: &mut Machine,
+        inputs: &[SourceListing],
+        opts: &Options,
+        map: &mut CloneMap,
+        ledger: &[PathBuf],
+    ) -> CodeReport {
+        let lock = (!opts.dry_run).then_some(&m.lock);
+        let mut r = engagement::sync_code(&m.env, lock, &m.registry, inputs, opts).unwrap();
+        engagement::refresh_clones(&mut r, map, &m.registry, ledger);
+        r
+    }
 }
 
 fn status_of(r: &CodeReport) -> Vec<&'static str> {
@@ -1973,84 +1945,28 @@ fn status_of(r: &CodeReport) -> Vec<&'static str> {
 }
 
 #[test]
-fn engagement_new_link_is_pending_until_accepted_then_clones_under_an_ignored_code_dir() {
+fn engagement_listed_link_is_reported_and_never_cloned() {
     let w = World::new();
     let e = Engagement::new(&w, &[CLIENT_URL]);
     let mut m = Machine::new(&w);
-    let inputs = e.inputs(&["app"]);
+    let inputs = e.inputs();
     let opts = m.options();
-    let first = e.pass(&mut m, &inputs, &opts);
-    assert_eq!(status_of(&first), ["pending"]);
+    let before = e.pass(&mut m, &inputs, &opts);
+    assert_eq!(status_of(&before), ["not_on_this_machine"]);
+    assert_eq!(before.outcomes[0].link, CLIENT_URL);
+    // A second run (the 1.3.x accept point) still clones nothing.
+    let mut accept = m.options();
+    accept.accept_holds = vec!["github:github.com:1".to_owned()];
+    let again = e.pass(&mut m, &inputs, &accept);
+    assert_eq!(status_of(&again), ["not_on_this_machine"]);
     let hub_dir = m.clone_dir("1");
     assert!(!hub_dir.join("code").exists());
-    assert_eq!(m.entry("1").pending_links, [CLIENT_URL]);
-    // Running again does not accept on its own.
-    assert_eq!(status_of(&e.code(&mut m, &inputs, &opts)), ["pending"]);
-    // A bare accept of a link no run reported pending takes nothing: only
-    // the hub id or the pending link text confirms.
-    let mut stranger = m.options();
-    stranger.accept_links = vec!["github:github.com:999".to_owned()];
-    stranger.accept_holds = stranger.accept_links.clone();
-    assert_eq!(status_of(&e.code(&mut m, &inputs, &stranger)), ["pending"]);
-
-    let accept = accept_hub(&m);
-    let second = e.code(&mut m, &inputs, &accept);
-    assert_eq!(status_of(&second), ["cloned"]);
     assert!(m.entry("1").pending_links.is_empty());
-    let client = hub_dir.join("code").join("app");
-    assert!(client.join("README.md").is_file());
-    assert_eq!(git_in(&client, &["status", "--porcelain"]), "");
-    assert!(!client.join(".loam-hub.json").exists());
-    // The hub's `.gitignore` omits `code/`; the exclude file covers it, and
-    // the hub's working tree stays clean.
-    assert!(!hub_dir.join(".gitignore").exists());
-    let exclude = fs::read_to_string(hub_dir.join(".git/info/exclude")).unwrap();
-    assert!(exclude.lines().any(|l| l == "code/"));
-    assert_eq!(git_in(&hub_dir, &["status", "--porcelain"]), "");
-    // No temp dir, no token on disk.
-    assert!(!hub_dir.join("code/.tmp-app").exists());
-    let config = fs::read_to_string(client.join(".git/config")).unwrap();
-    assert!(!config.contains(TOKEN));
-    // Idempotent afterwards.
-    let saved = m.registry_text();
-    assert_eq!(status_of(&e.code(&mut m, &inputs, &opts)), ["present"]);
-    assert_eq!(m.registry_text(), saved);
+    assert!(m.entry("1").code_links.is_empty());
 }
 
 #[test]
-fn engagement_hub_that_unignores_code_refuses_the_clone() {
-    let w = World::new();
-    let e = Engagement::new(&w, &[CLIENT_URL]);
-    e.hub.commit(&[(".gitignore", "!code/\n")]);
-    let mut m = Machine::new(&w);
-    let inputs = e.inputs(&["app"]);
-    let opts = m.options();
-    e.pass(&mut m, &inputs, &opts);
-    let accept = accept_hub(&m);
-    let report = e.code(&mut m, &inputs, &accept);
-    assert_eq!(status_of(&report), ["code_dir_refused"]);
-    assert_eq!(report.outcomes[0].detail, "code_dir_not_ignored");
-    assert!(!m.clone_dir("1").join("code").exists());
-    assert_eq!(m.entry("1").pending_links, [CLIENT_URL]);
-}
-
-#[test]
-fn engagement_tracked_code_dir_in_the_hub_refuses_the_clone() {
-    let w = World::new();
-    let e = Engagement::new(&w, &[CLIENT_URL]);
-    e.hub.commit(&[("code/readme.txt", "planted\n")]);
-    let mut m = Machine::new(&w);
-    let inputs = e.inputs(&["app"]);
-    let opts = m.options();
-    e.pass(&mut m, &inputs, &opts);
-    let accept = accept_hub(&m);
-    let report = e.code(&mut m, &inputs, &accept);
-    assert_eq!(status_of(&report), ["code_dir_refused"]);
-    assert!(!m.clone_dir("1").join("code").join("app").exists());
-}
-
-#[test]
-fn engagement_refused_links_cause_no_clone_no_token_and_no_pending() {
+fn engagement_refused_links_are_noted_without_their_text() {
     let w = World::new();
     let e = Engagement::new(
         &w,
@@ -2059,39 +1975,27 @@ fn engagement_refused_links_cause_no_clone_no_token_and_no_pending() {
             "git@github.com:clientorg/app.git",
             "http://github.com/clientorg/app",
             "https://user:pw@github.com/clientorg/app",
-            "https://github.com/otherorg/app",
+            "https://github.com/clientorg/app/tree/main",
             "file:///tmp/app",
         ],
     );
     let mut m = Machine::new(&w);
-    let inputs = e.inputs(&["app"]);
+    let inputs = e.inputs();
     let opts = m.options();
-    m.sync(&inputs, &opts);
-    let counting = CountingRunner(std::sync::atomic::AtomicUsize::new(0));
-    let accept = accept_hub(&m);
-    let report = engagement::sync_code(
-        &counting,
-        &m.env,
-        Some(&m.lock),
-        &mut m.registry,
-        &e.config,
-        &inputs,
-        &accept,
-    )
-    .unwrap();
-    assert!(report.outcomes.is_empty(), "{:?}", report.outcomes);
-    assert_eq!(counting.0.load(Ordering::SeqCst), 0);
+    let report = e.pass(&mut m, &inputs, &opts);
+    assert_eq!(status_of(&report), ["refused"; 6], "{:?}", report.outcomes);
+    let codes: BTreeSet<&str> = report.outcomes.iter().map(|o| o.detail.as_str()).collect();
     assert_eq!(
-        report
-            .notes
-            .iter()
-            .filter(|n| n.starts_with("code_link_refused"))
-            .count(),
-        6
+        codes,
+        BTreeSet::from([
+            "code_link_unsupported_scheme",
+            "code_link_userinfo",
+            "code_link_malformed"
+        ])
     );
+    assert!(report.outcomes.iter().all(|o| o.link.is_empty()));
     // Refusals never echo the link text (it may embed a credential).
     assert!(!format!("{report:?}").contains("pw@"));
-    assert!(m.entry("1").pending_links.is_empty());
     assert!(!m.clone_dir("1").join("code").exists());
 }
 
@@ -2103,102 +2007,11 @@ fn engagement_hub_outside_the_engagement_tier_follows_nothing() {
         e.hub_src = engagement_source(tier);
         e.config.sources[0] = e.hub_src.clone();
         let mut m = Machine::new(&w);
-        let inputs = e.inputs(&["app"]);
+        let inputs = e.inputs();
         let opts = m.options();
         let report = e.pass(&mut m, &inputs, &opts);
         assert!(report.outcomes.is_empty(), "{tier}");
-        assert!(m.entry("1").pending_links.is_empty());
     }
-}
-
-#[test]
-fn engagement_marker_narrowing_to_restricted_stops_following() {
-    let w = World::new();
-    let e = Engagement::new(&w, &[CLIENT_URL]);
-    e.hub.commit(&[(
-        ".loam-hub.json",
-        "{\"tier\":\"restricted\",\"code\":[\"https://github.com/clientorg/app\"]}\n",
-    )]);
-    let mut m = Machine::new(&w);
-    let inputs = e.inputs(&["app"]);
-    let opts = m.options();
-    let report = e.pass(&mut m, &inputs, &opts);
-    assert!(report.outcomes.is_empty());
-}
-
-#[test]
-fn engagement_link_to_a_repo_the_client_source_no_longer_lists_is_not_cloned() {
-    let w = World::new();
-    let e = Engagement::new(&w, &[CLIENT_URL]);
-    let mut m = Machine::new(&w);
-    let opts = m.options();
-    let gone = e.inputs(&[]);
-    let report = e.pass(&mut m, &gone, &opts);
-    assert_eq!(status_of(&report), ["not_visible"]);
-    assert_eq!(report.outcomes[0].visible, Some(false));
-    assert!(m.entry("1").pending_links.is_empty());
-    // An unavailable client listing is reported, not read as revocation.
-    let mut down = e.inputs(&["app"]);
-    down[1].listing = Err(Unavailable("timeout".to_owned()));
-    let report = e.code(&mut m, &down, &opts);
-    assert_eq!(status_of(&report), ["source_unavailable"]);
-    assert_eq!(report.outcomes[0].visible, None);
-}
-
-#[test]
-fn engagement_user_insteadof_to_ssh_is_a_refusal_never_an_ssh_clone() {
-    let w = World::new();
-    let e = Engagement::new(&w, &[CLIENT_URL]);
-    let mut m = Machine::new(&w);
-    let inputs = e.inputs(&["app"]);
-    let opts = m.options();
-    e.pass(&mut m, &inputs, &opts);
-    // The user's own rule rewrites the https link to ssh; a fake `ssh` on
-    // PATH records any attempt to use it.
-    let seen = w.root.join("ssh-was-run");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let ssh = w.root.join("bin/ssh");
-        fs::write(
-            &ssh,
-            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", seen.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    fs::write(
-        w.root.join("home/.gitconfig"),
-        "[url \"ssh://git@forge.invalid/clientorg/app\"]\n\tinsteadOf = https://github.com/clientorg/app\n",
-    )
-    .unwrap();
-    let mut accept = accept_hub(&m);
-    accept.git = GitPolicy::production();
-    let report = e.code(&mut m, &inputs, &accept);
-    assert_eq!(status_of(&report), ["clone_failed"]);
-    assert!(!seen.exists(), "ssh must never be spawned");
-    assert!(!m.clone_dir("1").join("code").join("app").exists());
-    assert!(!m.clone_dir("1").join("code/.tmp-app").exists());
-    assert_eq!(m.entry("1").pending_links, [CLIENT_URL]);
-}
-
-#[test]
-fn engagement_clone_dirs_dedupe_on_a_case_folded_key() {
-    let w = World::new();
-    let e = Engagement::new(
-        &w,
-        &[
-            CLIENT_URL,
-            "https://github.com/clientorg/App",
-            "https://github.com/clientorg/APP.git",
-        ],
-    );
-    let mut m = Machine::new(&w);
-    let inputs = e.inputs(&["app", "App"]);
-    let opts = m.options();
-    let report = e.pass(&mut m, &inputs, &opts);
-    assert_eq!(status_of(&report), ["pending"]);
-    assert_eq!(m.entry("1").pending_links.len(), 1);
 }
 
 #[test]
@@ -2211,7 +2024,7 @@ fn engagement_oversized_marker_is_invalid_and_follows_nothing() {
         &format!("{{\"code\":[\"{CLIENT_URL}\"],\"pad\":\"{pad}\"}}\n"),
     )]);
     let mut m = Machine::new(&w);
-    let inputs = e.inputs(&["app"]);
+    let inputs = e.inputs();
     let opts = m.options();
     let report = e.pass(&mut m, &inputs, &opts);
     assert!(report.outcomes.is_empty());
@@ -2219,218 +2032,54 @@ fn engagement_oversized_marker_is_invalid_and_follows_nothing() {
 }
 
 #[test]
-fn engagement_pending_link_the_marker_drops_is_forgotten() {
+fn engagement_links_need_no_client_code_source() {
     let w = World::new();
-    let e = Engagement::new(&w, &[CLIENT_URL]);
+    let mut e = Engagement::new(&w, &[CLIENT_URL, "https://gitlab.example.com/grp/sub/app"]);
+    e.config.sources.retain(|s| s.role == config::Role::Ours);
     let mut m = Machine::new(&w);
-    let inputs = e.inputs(&["app"]);
+    let inputs = e.inputs();
     let opts = m.options();
-    e.pass(&mut m, &inputs, &opts);
-    assert_eq!(m.entry("1").pending_links.len(), 1);
-    e.hub.commit(&[(".loam-hub.json", &marker_with(&[]))]);
-    // A changed link set is held like any marker edit: until the user accepts
-    // the update, the committed marker (and its pending link) stays.
-    e.pass(&mut m, &inputs, &opts);
-    assert_eq!(m.entry("1").pending_links.len(), 1);
-    let accept = accept_hub(&m);
-    e.pass(&mut m, &inputs, &accept);
-    assert!(m.entry("1").pending_links.is_empty());
+    let report = e.pass(&mut m, &inputs, &opts);
+    assert_eq!(
+        status_of(&report),
+        ["not_on_this_machine", "not_on_this_machine"]
+    );
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
 }
 
 #[test]
-fn engagement_dry_run_touches_nothing_and_a_real_run_needs_the_lock() {
+fn engagement_two_hubs_listing_one_repo_both_report_it() {
+    let w = World::new();
+    let e = Engagement::new(&w, &[CLIENT_URL]);
+    let twin = Remote::new(&w, "twin");
+    twin.commit(&[(".loam-hub.json", &marker_with(&[CLIENT_URL]))]);
+    let mut twin_listed = twin.listed("2");
+    twin_listed.name = "hub-1".to_owned();
+    let mut m = Machine::new(&w);
+    let inputs = vec![listing_of(&e.hub_src, vec![e.hub.listed("1"), twin_listed])];
+    let opts = m.options();
+    let report = e.pass(&mut m, &inputs, &opts);
+    // Ambiguity across hubs is decided per repo key by the clone map pass,
+    // not by source bindings.
+    assert_eq!(status_of(&report), ["ambiguous", "ambiguous"]);
+}
+
+#[test]
+fn engagement_dry_run_writes_nothing_and_a_real_run_needs_the_lock() {
     let w = World::new();
     let e = Engagement::new(&w, &[CLIENT_URL]);
     let mut m = Machine::new(&w);
-    let inputs = e.inputs(&["app"]);
+    let inputs = e.inputs();
     let opts = m.options();
     m.sync(&inputs, &opts);
     let before = m.registry_text();
-    let mut dry = accept_hub(&m);
+    let mut dry = m.options();
     dry.dry_run = true;
     let report = e.code(&mut m, &inputs, &dry);
-    assert_eq!(status_of(&report), ["would_pend"]);
+    assert_eq!(status_of(&report), ["not_on_this_machine"]);
     assert_eq!(m.registry_text(), before);
     assert!(!m.clone_dir("1").join("code").exists());
-    assert!(engagement::sync_code(
-        &TokenRunner,
-        &m.env,
-        None,
-        &mut m.registry,
-        &e.config,
-        &inputs,
-        &opts
-    )
-    .is_err());
-}
-
-fn accept_args(m: &Machine, args: &[&str]) -> Options {
-    let mut o = m.options();
-    o.accept_links = args.iter().map(|a| (*a).to_owned()).collect();
-    o.accept_holds = o.accept_links.clone();
-    o
-}
-
-#[test]
-fn engagement_hub_push_under_code_is_held_and_never_reaches_a_client_clone() {
-    let w = World::new();
-    let e = Engagement::new(&w, &[CLIENT_URL]);
-    let mut m = Machine::new(&w);
-    let inputs = e.inputs(&["app"]);
-    let opts = m.options();
-    e.pass(&mut m, &inputs, &opts);
-    let accept = accept_hub(&m);
-    assert_eq!(status_of(&e.code(&mut m, &inputs, &accept)), ["cloned"]);
-    let hub_dir = m.clone_dir("1");
-    let client = hub_dir.join("code").join("app");
-    let before = fs::read_to_string(client.join("README.md")).unwrap();
-    // A case variant is the same directory on a case-insensitive filesystem.
-    e.hub.commit(&[
-        ("Code/app/README.md", "overwritten\n"),
-        ("code/app/new.txt", "x\n"),
-    ]);
-    let report = m.sync(&inputs, &opts);
-    let o = outcome(&report, "1");
-    assert_eq!(o.status, "held");
-    assert!(o.detail.contains("code_dir_change"), "{}", o.detail);
-    assert!(!o.detail.contains("protected_paths"));
-    assert!(o
-        .paths
-        .iter()
-        .any(|p| p.eq_ignore_ascii_case("code/app/new.txt")));
-    assert_eq!(
-        fs::read_to_string(client.join("README.md")).unwrap(),
-        before
-    );
-    assert!(!client.join("new.txt").exists());
-    assert_eq!(m.entry("1").state, State::Held);
-    assert_eq!(git_in(&client, &["status", "--porcelain"]), "");
-}
-
-#[test]
-fn engagement_binding_is_qualified_by_the_ours_source() {
-    let w = World::new();
-    let e = Engagement::new(&w, &[CLIENT_URL]);
-    // The same repo name from a different ours-source is a different hub.
-    let other_src = source(
-        r#"{"id":"s-eng2","forge":"github","host":"github.com","scope":"acme","account":"bob","role":"ours","match":"prefix:hub","tier":"engagement"}"#,
-    );
-    let twin = Remote::new(&w, "twin");
-    twin.commit(&[(".loam-hub.json", &marker_with(&[CLIENT_URL]))]);
-    let mut twin_listed = twin.listed("2");
-    twin_listed.name = "hub-1".to_owned();
-    let mut m = Machine::new(&w);
-    let mut inputs = e.inputs(&["app"]);
-    inputs.push(listing_of(&other_src, vec![twin_listed]));
-    let opts = m.options();
-    let report = e.pass(&mut m, &inputs, &opts);
-    assert_eq!(status_of(&report), ["pending"]);
-    assert_eq!(report.outcomes[0].hub, "github:github.com:1");
-    assert!(m.entry("2").pending_links.is_empty());
-}
-
-#[test]
-fn engagement_two_hubs_resolving_to_one_binding_follow_nothing() {
-    let w = World::new();
-    let e = Engagement::new(&w, &[CLIENT_URL]);
-    let twin = Remote::new(&w, "twin");
-    twin.commit(&[(".loam-hub.json", &marker_with(&[CLIENT_URL]))]);
-    let mut twin_listed = twin.listed("2");
-    twin_listed.name = "hub-1".to_owned();
-    let mut m = Machine::new(&w);
-    let mut inputs = e.inputs(&["app"]);
-    inputs[0] = listing_of(&e.hub_src, vec![e.hub.listed("1"), twin_listed]);
-    let opts = m.options();
-    let report = e.pass(&mut m, &inputs, &opts);
-    assert!(report.outcomes.is_empty());
-    assert_eq!(
-        report
-            .notes
-            .iter()
-            .filter(|n| *n == "engagement_binding_ambiguous")
-            .count(),
-        2
-    );
-    assert!(m.entry("1").pending_links.is_empty() && m.entry("2").pending_links.is_empty());
-}
-
-#[test]
-fn engagement_hub_without_the_wiki_layout_refuses_client_clones() {
-    let w = World::new();
-    let e = Engagement::new(&w, &[CLIENT_URL]);
-    git_in(&e.hub.work, &["rm", "-r", "-q", "wiki"]);
-    git_in(&e.hub.work, &["commit", "-q", "-m", "flat"]);
-    git_in(&e.hub.work, &["push", "-q", "origin", "main"]);
-    let mut m = Machine::new(&w);
-    let inputs = e.inputs(&["app"]);
-    let opts = m.options();
-    let report = e.pass(&mut m, &inputs, &opts);
-    assert_eq!(status_of(&report), ["code_dir_refused"]);
-    assert_eq!(report.outcomes[0].detail, "engagement_layout");
-    assert!(m.entry("1").pending_links.is_empty());
-    assert!(!m.clone_dir("1").join("code").exists());
-}
-
-#[test]
-fn engagement_case_variant_tracked_code_dir_refuses_the_clone() {
-    let w = World::new();
-    let e = Engagement::new(&w, &[CLIENT_URL]);
-    e.hub.commit(&[("CODE/readme.txt", "planted\n")]);
-    let mut m = Machine::new(&w);
-    let inputs = e.inputs(&["app"]);
-    let opts = m.options();
-    e.pass(&mut m, &inputs, &opts);
-    let accept = accept_hub(&m);
-    let report = e.code(&mut m, &inputs, &accept);
-    assert_eq!(status_of(&report), ["code_dir_refused"]);
-    assert_eq!(report.outcomes[0].detail, "code_dir_tracked");
-}
-
-#[test]
-fn engagement_ignore_rule_is_rechecked_every_run_for_hubs_with_clones() {
-    let w = World::new();
-    let e = Engagement::new(&w, &[CLIENT_URL]);
-    let mut m = Machine::new(&w);
-    let inputs = e.inputs(&["app"]);
-    let opts = m.options();
-    e.pass(&mut m, &inputs, &opts);
-    let accept = accept_hub(&m);
-    assert_eq!(status_of(&e.code(&mut m, &inputs, &accept)), ["cloned"]);
-    e.hub.commit(&[(".gitignore", "!code/\n")]);
-    // `.gitignore` may be held as a protected path; the user accepts it.
-    e.pass(&mut m, &inputs, &opts);
-    let report = e.pass(&mut m, &inputs, &accept);
-    assert!(
-        report.notes.iter().any(|n| n == "code_dir_not_ignored"),
-        "{:?}",
-        report.notes
-    );
-}
-
-#[test]
-fn engagement_accept_by_url_needs_the_hub_and_accept_lists_what_it_takes() {
-    let w = World::new();
-    let e = Engagement::new(&w, &[CLIENT_URL]);
-    let mut m = Machine::new(&w);
-    let inputs = e.inputs(&["app"]);
-    let opts = m.options();
-    e.pass(&mut m, &inputs, &opts);
-    // A bare URL names no hub: refused, with a note.
-    let bare = accept_args(&m, &[CLIENT_URL]);
-    let report = e.code(&mut m, &inputs, &bare);
-    assert_eq!(status_of(&report), ["pending"]);
-    assert!(report.notes.iter().any(|n| n == "accept_ambiguous_url"));
-    assert!(report.accepting.is_empty());
-    // Another hub's prefix takes nothing.
-    let wrong = accept_args(&m, &[&format!("github:github.com:2:{CLIENT_URL}")]);
-    assert_eq!(status_of(&e.code(&mut m, &inputs, &wrong)), ["pending"]);
-    let exact = accept_args(&m, &[&format!("github:github.com:1:{CLIENT_URL}")]);
-    let report = e.code(&mut m, &inputs, &exact);
-    assert_eq!(status_of(&report), ["cloned"]);
-    assert_eq!(
-        report.accepting,
-        [("github:github.com:1".to_owned(), CLIENT_URL.to_owned())]
-    );
+    assert!(engagement::sync_code(&m.env, None, &m.registry, &inputs, &opts).is_err());
 }
 
 #[test]
@@ -2438,15 +2087,20 @@ fn engagement_accept_cannot_take_a_code_dir_change() {
     let w = World::new();
     let e = Engagement::new(&w, &[CLIENT_URL]);
     let mut m = Machine::new(&w);
-    let inputs = e.inputs(&["app"]);
+    let inputs = e.inputs();
     let opts = m.options();
     e.pass(&mut m, &inputs, &opts);
-    let accept = accept_hub(&m);
-    assert_eq!(status_of(&e.code(&mut m, &inputs, &accept)), ["cloned"]);
     let hub_dir = m.clone_dir("1");
+    // A user-kept clone under the hub's ignored `code/` (as 1.3.x left them).
+    let kept = hub_dir.join("code").join("app");
+    fs::write(hub_dir.join(".git/info/exclude"), "code/\n").unwrap();
+    fs::create_dir_all(&kept).unwrap();
+    git_in(&kept, &["init", "-q", "-b", "main"]);
     e.hub.commit(&[("code/app/new.txt", "x\n")]);
     let held = m.sync(&inputs, &opts);
     assert_eq!(outcome(&held, "1").status, "held");
+    let mut accept = m.options();
+    accept.accept_holds = vec!["github:github.com:1".to_owned()];
     let report = m.sync(&inputs, &accept);
     let o = outcome(&report, "1");
     assert_eq!(
@@ -2454,18 +2108,422 @@ fn engagement_accept_cannot_take_a_code_dir_change() {
         ("accept_refused", "code_dir_change")
     );
     assert_eq!(m.entry("1").state, State::Held);
-    assert!(!hub_dir.join("code/app/new.txt").exists());
-    assert!(!hub_dir.join("code").join("app").join("new.txt").exists());
-    assert_eq!(
-        git_in(
-            &hub_dir.join("code").join("app"),
-            &["status", "--porcelain"]
-        ),
-        ""
-    );
+    assert!(!kept.join("new.txt").exists());
+    assert_eq!(git_in(&kept, &["status", "--porcelain"]), "");
     // Still refused on the next accept.
     let again = m.sync(&inputs, &accept);
     assert_eq!(outcome(&again, "1").status, "accept_refused");
+}
+
+// ------------------------------------------- clone map pass (code repos)
+
+const API_URL: &str = "https://github.com/clientorg/api";
+const STAMP: &str = "2026-12-05T10:00:00+00:00";
+
+/// A user's own clone of a client repo: `git init`, one commit, `origin`.
+/// Never fetched (the remote need not exist).
+fn user_clone(w: &World, rel: &str, origin: &str) -> PathBuf {
+    let dir = w.root.join("home").join(rel);
+    fs::create_dir_all(&dir).unwrap();
+    git_in(&dir, &["init", "-q", "-b", "main"]);
+    git_in(&dir, &["remote", "add", "origin", origin]);
+    fs::write(dir.join("README.md"), "app\n").unwrap();
+    git_in(&dir, &["add", "README.md"]);
+    git_in(&dir, &["commit", "-q", "-m", "init"]);
+    dir
+}
+
+fn record(state: RecordState, url: &str, path: &std::path::Path, collection: &str) -> Record {
+    let bound = state != RecordState::Candidate;
+    Record {
+        state,
+        key: repo_key::canonicalize(url).unwrap(),
+        path: clones::canonical_path(path),
+        collection: collection.to_owned(),
+        remote_name: "origin".to_owned(),
+        matched: MatchKind::Exact,
+        bound_by: if bound { BoundBy::Add } else { BoundBy::None },
+        bound_at: if bound {
+            STAMP.to_owned()
+        } else {
+            String::new()
+        },
+        released_note_shown: false,
+    }
+}
+
+/// Every file under `dir` (`.git` included) with its bytes.
+fn snapshot(dir: &std::path::Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            let meta = fs::symlink_metadata(&p).unwrap();
+            if meta.is_dir() {
+                stack.push(p);
+            } else {
+                out.push((p.clone(), fs::read(&p).unwrap_or_default()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn row<'a>(r: &'a CodeReport, link: &str) -> &'a engagement::CodeOutcome {
+    r.outcomes
+        .iter()
+        .find(|o| o.link == link)
+        .unwrap_or_else(|| panic!("no row for {link}: {:?}", r.outcomes))
+}
+
+/// A `git` on `PATH` that logs its cwd and argv, then runs the real git. Unix
+/// only: on Windows `Command::new("git")` resolves `git.exe` alone, so a
+/// script shim is never picked; the structural assertions cover it there.
+#[cfg(unix)]
+struct GitRecorder {
+    log: PathBuf,
+}
+
+#[cfg(unix)]
+impl GitRecorder {
+    fn install(w: &World) -> GitRecorder {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::var_os("PATH").unwrap();
+        let real = std::env::split_paths(&path)
+            .map(|d| d.join("git"))
+            .find(|p| p.is_file())
+            .expect("git on PATH");
+        let dir = w.root.join("gitrec");
+        fs::create_dir_all(&dir).unwrap();
+        let log = w.root.join("git-calls.log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\t%s\\n' \"$(pwd -P)\" \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+            log.display(),
+            real.display()
+        );
+        let shim = dir.join("git");
+        fs::write(&shim, script).unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        let joined =
+            std::env::join_paths(std::iter::once(dir).chain(std::env::split_paths(&path))).unwrap();
+        std::env::set_var("PATH", joined);
+        GitRecorder { log }
+    }
+
+    /// Asserts git ran (the hub reads) and never in or against `repos`.
+    fn assert_never_in(&self, repos: &[&std::path::Path]) {
+        let calls = fs::read_to_string(&self.log).unwrap_or_default();
+        assert!(!calls.is_empty(), "the recorder saw no git call");
+        for repo in repos {
+            // Both spellings: macOS temp dirs sit behind a `/var` symlink, so
+            // an argv path may be the raw one while `pwd -P` is canonical.
+            let canonical = fs::canonicalize(repo)
+                .unwrap_or_else(|_| repo.to_path_buf())
+                .to_string_lossy()
+                .into_owned();
+            let raw = repo.to_string_lossy().into_owned();
+            for line in calls.lines() {
+                let (cwd, argv) = line.split_once('\t').unwrap_or((line, ""));
+                for repo in [&canonical, &raw] {
+                    assert!(
+                        !cwd.starts_with(repo.as_str()),
+                        "git ran in a code repo: {line}"
+                    );
+                    assert!(
+                        !argv.contains(repo.as_str()),
+                        "git was pointed at a code repo: {line}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn code_sync_reports_each_repo_and_never_touches_a_clone() {
+    let w = World::new();
+    let web = "https://github.com/clientorg/web";
+    let cli_url = "https://github.com/clientorg/cli";
+    let e = Engagement::new(&w, &[CLIENT_URL, API_URL, web, cli_url]);
+    let app = user_clone(&w, "work/app", "git@github.com:clientorg/app.git");
+    let gone_bound = w.root.join("home/work/web");
+    let gone_candidate = w.root.join("home/work/cli");
+    let before = snapshot(&app);
+    #[cfg(unix)]
+    let rec = GitRecorder::install(&w);
+    let mut m = Machine::new(&w);
+    let inputs = e.inputs();
+    let opts = m.options();
+    m.sync(&inputs, &opts);
+    let col = m.entry("1").collection.clone();
+    let mut map = CloneMap {
+        records: vec![
+            record(RecordState::Bound, CLIENT_URL, &app, &col),
+            record(RecordState::Bound, web, &gone_bound, &col),
+            record(RecordState::Candidate, cli_url, &gone_candidate, &col),
+        ],
+        ..CloneMap::default()
+    };
+    let report = e.code_with(&mut m, &inputs, &opts, &mut map, &[]);
+    assert_eq!(row(&report, CLIENT_URL).status, "bound");
+    assert_eq!(
+        row(&report, CLIENT_URL).paths,
+        [clones::canonical_path(&app)]
+    );
+    assert_eq!(row(&report, API_URL).status, "not_on_this_machine");
+    assert_eq!(row(&report, web).status, "bound_missing");
+    assert_eq!(row(&report, cli_url).status, "not_on_this_machine");
+    assert!(report.notes.iter().any(|n| n == "code_candidate_forgotten"));
+    // The missing binding is kept; the missing candidate is dropped.
+    assert_eq!(map.records.len(), 2);
+    assert!(map.records.iter().all(|r| r.state == RecordState::Bound));
+    assert_eq!(map.hubs[&col].listed.len(), 4);
+    assert!(!m.clone_dir("1").join("code").exists());
+    assert_eq!(snapshot(&app), before);
+    #[cfg(unix)]
+    rec.assert_never_in(&[&app]);
+}
+
+#[test]
+fn code_sync_records_ledger_candidates_and_never_binds() {
+    let w = World::new();
+    let e = Engagement::new(&w, &[API_URL]);
+    let mut m = Machine::new(&w);
+    let inputs = e.inputs();
+    let opts = m.options();
+    m.sync(&inputs, &opts);
+    let col = m.entry("1").collection.clone();
+    let api = user_clone(&w, "work/api", "ssh://git@github.com:22/clientorg/api.git");
+    fs::create_dir_all(api.join("src")).unwrap();
+    let wt = w.root.join("home/work/api-wt");
+    git_in(
+        &api,
+        &["worktree", "add", "-q", "-b", "wt", wt.to_str().unwrap()],
+    );
+    assert!(fs::symlink_metadata(wt.join(".git")).unwrap().is_file());
+    // A loam whose remote matches: its own wiki is its memory target.
+    let loam = user_clone(&w, "work/api-loam", API_URL);
+    fs::create_dir_all(loam.join("wiki")).unwrap();
+    fs::write(loam.join("wiki/index.md"), "# Index\n").unwrap();
+    let other = user_clone(&w, "work/other", "https://github.com/someone/else");
+    let ledger = vec![
+        api.join("src"),
+        api.clone(),
+        wt.clone(),
+        loam,
+        other,
+        m.clone_dir("1"),
+        w.root.join("home/work/missing"),
+    ];
+    let mut map = CloneMap::default();
+    let report = e.code_with(&mut m, &inputs, &opts, &mut map, &ledger);
+    let r = row(&report, API_URL);
+    assert_eq!((r.status, r.detail.as_str()), ("candidate", "count=2"));
+    let mut paths: Vec<String> = map.records.iter().map(|r| r.path.clone()).collect();
+    paths.sort();
+    let mut want = vec![clones::canonical_path(&api), clones::canonical_path(&wt)];
+    want.sort();
+    assert_eq!(paths, want);
+    assert!(map
+        .records
+        .iter()
+        .all(|r| r.state == RecordState::Candidate && r.collection == col));
+    // A rerun records nothing twice.
+    let again = e.code_with(&mut m, &inputs, &opts, &mut map, &ledger);
+    assert_eq!(row(&again, API_URL).detail, "count=2");
+    assert_eq!(map.records.len(), 2);
+}
+
+#[test]
+fn code_a_candidate_matching_a_second_remote_is_kept() {
+    let w = World::new();
+    let e = Engagement::new(&w, &[CLIENT_URL, API_URL]);
+    let mut m = Machine::new(&w);
+    let inputs = e.inputs();
+    let opts = m.options();
+    m.sync(&inputs, &opts);
+    let col = m.entry("1").collection.clone();
+    // `origin` is one listed repo, `upstream` another: the candidate recorded
+    // for the second must survive re-verification.
+    let fork = user_clone(&w, "work/fork", CLIENT_URL);
+    git_in(&fork, &["remote", "add", "upstream", API_URL]);
+    let mut map = CloneMap {
+        records: vec![record(RecordState::Candidate, API_URL, &fork, &col)],
+        ..CloneMap::default()
+    };
+    let report = e.code_with(&mut m, &inputs, &opts, &mut map, &[]);
+    assert!(
+        !report.notes.iter().any(|n| n == "code_candidate_forgotten"),
+        "{:?}",
+        report.notes
+    );
+    assert_eq!(row(&report, API_URL).status, "candidate");
+    assert_eq!(map.records.len(), 1);
+}
+
+#[test]
+fn code_sync_proposes_a_path_only_match_for_an_ssh_alias() {
+    let w = World::new();
+    let e = Engagement::new(&w, &[API_URL]);
+    let mut m = Machine::new(&w);
+    let inputs = e.inputs();
+    let opts = m.options();
+    m.sync(&inputs, &opts);
+    let api = user_clone(&w, "work/api", "git@github-work:clientorg/api.git");
+    let mut map = CloneMap::default();
+    let report = e.code_with(&mut m, &inputs, &opts, &mut map, &[api]);
+    assert_eq!(row(&report, API_URL).status, "candidate");
+    assert_eq!(map.records[0].matched, MatchKind::PathOnly);
+}
+
+#[test]
+fn code_link_leaving_the_list_releases_once_and_relisting_rebinds() {
+    let w = World::new();
+    let e = Engagement::new(&w, &[CLIENT_URL]);
+    let app = user_clone(&w, "work/app", "https://github.com/ClientOrg/app.git");
+    let before = snapshot(&app);
+    let mut m = Machine::new(&w);
+    let inputs = e.inputs();
+    let opts = m.options();
+    m.sync(&inputs, &opts);
+    let col = m.entry("1").collection.clone();
+    let mut map = CloneMap {
+        records: vec![record(RecordState::Bound, CLIENT_URL, &app, &col)],
+        ..CloneMap::default()
+    };
+    assert_eq!(
+        row(
+            &e.code_with(&mut m, &inputs, &opts, &mut map, &[]),
+            CLIENT_URL
+        )
+        .status,
+        "bound"
+    );
+    // The owner removes the link: held, and the report names the URL.
+    e.hub.commit(&[(".loam-hub.json", &marker_with(&[]))]);
+    let held = m.sync(&inputs, &opts);
+    let o = outcome(&held, "1");
+    assert_eq!(o.status, "held");
+    assert_eq!(o.links_removed, [CLIENT_URL]);
+    assert!(o.links_added.is_empty());
+    let mut accept = m.options();
+    accept.accept_holds = vec!["github:github.com:1".to_owned()];
+    assert_eq!(outcome(&m.sync(&inputs, &accept), "1").status, "updated");
+    let report = e.code_with(&mut m, &inputs, &opts, &mut map, &[]);
+    assert_eq!(map.records[0].state, RecordState::Released);
+    assert_eq!(report.released.len(), 1);
+    assert_eq!(report.released[0].link, CLIENT_URL);
+    assert_eq!(row(&report, CLIENT_URL).status, "released");
+    // The note is printed once.
+    let again = e.code_with(&mut m, &inputs, &opts, &mut map, &[]);
+    assert!(again.released.is_empty());
+    assert_eq!(row(&again, CLIENT_URL).status, "released");
+    // Listed again: the binding returns.
+    e.hub
+        .commit(&[(".loam-hub.json", &marker_with(&[CLIENT_URL, "ssh://x/y"]))]);
+    let held = m.sync(&inputs, &opts);
+    let o = outcome(&held, "1");
+    assert_eq!(
+        o.links_added,
+        [CLIENT_URL, "refused:code_link_unsupported_scheme"]
+    );
+    assert!(!format!("{o:?}").contains("ssh://x"));
+    assert_eq!(outcome(&m.sync(&inputs, &accept), "1").status, "updated");
+    let back = e.code_with(&mut m, &inputs, &opts, &mut map, &[]);
+    assert_eq!(row(&back, CLIENT_URL).status, "bound");
+    assert_eq!(map.records[0].state, RecordState::Bound);
+    assert!(!map.records[0].released_note_shown);
+    assert_eq!(snapshot(&app), before);
+}
+
+#[test]
+fn code_a_revoked_hub_releases_its_bindings_and_migrated_records_stay_released() {
+    let w = World::new();
+    let e = Engagement::new(&w, &[CLIENT_URL, API_URL]);
+    let app = user_clone(&w, "work/app", CLIENT_URL);
+    let old = user_clone(&w, "work/old-api", API_URL);
+    let mut m = Machine::new(&w);
+    let inputs = e.inputs();
+    let opts = m.options();
+    m.sync(&inputs, &opts);
+    let col = m.entry("1").collection.clone();
+    let mut migrated = record(RecordState::Released, API_URL, &old, &col);
+    migrated.bound_by = BoundBy::Migration;
+    migrated.released_note_shown = true;
+    let mut map = CloneMap {
+        records: vec![record(RecordState::Bound, CLIENT_URL, &app, &col), migrated],
+        ..CloneMap::default()
+    };
+    // A migrated (never `add`-bound) released record stays released and is
+    // never proposed as a candidate, even while its repo is listed.
+    let report = e.code_with(&mut m, &inputs, &opts, &mut map, std::slice::from_ref(&old));
+    assert_eq!(row(&report, CLIENT_URL).status, "bound");
+    assert_eq!(
+        report
+            .outcomes
+            .iter()
+            .filter(|o| o.link == API_URL)
+            .map(|o| o.status)
+            .collect::<Vec<_>>(),
+        ["not_on_this_machine", "released"]
+    );
+    assert_eq!(map.records.len(), 2);
+    // Revoked: every binding it alone listed is released, nothing deleted.
+    m.registry.entries[0].state = State::Revoked;
+    let report = e.code_with(&mut m, &inputs, &opts, &mut map, &[]);
+    assert!(map.hubs.is_empty());
+    assert!(map.records.iter().all(|r| r.state == RecordState::Released));
+    assert_eq!(report.released.len(), 1);
+    assert!(app.join(".git").is_dir() && old.join(".git").is_dir());
+}
+
+#[test]
+fn code_unsafe_links_never_enter_the_map_or_match_a_clone() {
+    let w = World::new();
+    let e = Engagement::new(
+        &w,
+        &[
+            "git@github.com:clientorg/app.git",
+            "https://user:secret@github.com/clientorg/app",
+            "https://github.com/clientorg/app/tree/main",
+        ],
+    );
+    let app = user_clone(&w, "work/app", "git@github.com:clientorg/app.git");
+    let mut m = Machine::new(&w);
+    let inputs = e.inputs();
+    let opts = m.options();
+    m.sync(&inputs, &opts);
+    let col = m.entry("1").collection.clone();
+    let mut map = CloneMap::default();
+    let report = e.code_with(&mut m, &inputs, &opts, &mut map, &[app]);
+    assert_eq!(status_of(&report), ["refused"; 3]);
+    assert!(map.hubs[&col].listed.is_empty());
+    assert!(map.records.is_empty());
+    assert!(!format!("{report:?}{}", map.render()).contains("secret"));
+}
+
+#[test]
+fn code_an_unreadable_hub_keeps_the_list_the_map_holds() {
+    let w = World::new();
+    let e = Engagement::new(&w, &[CLIENT_URL]);
+    let app = user_clone(&w, "work/app", CLIENT_URL);
+    let mut m = Machine::new(&w);
+    let inputs = e.inputs();
+    let opts = m.options();
+    m.sync(&inputs, &opts);
+    let col = m.entry("1").collection.clone();
+    let mut map = CloneMap {
+        records: vec![record(RecordState::Bound, CLIENT_URL, &app, &col)],
+        ..CloneMap::default()
+    };
+    e.code_with(&mut m, &inputs, &opts, &mut map, &[]);
+    // The source is unavailable this run: no list is read, nothing released.
+    let report = e.code_with(&mut m, &[], &opts, &mut map, &[]);
+    assert!(report.notes.iter().any(|n| n == "hub_not_listed"));
+    assert_eq!(row(&report, CLIENT_URL).status, "bound");
+    assert_eq!(map.records[0].state, RecordState::Bound);
 }
 
 // ---------------------------------------------------------------------------
@@ -2551,6 +2609,8 @@ fn index_new_hub_runs_add_update_embed_under_an_opaque_name() {
             held_oid: String::new(),
             detail: String::new(),
             deleted: false,
+            links_added: vec![],
+            links_removed: vec![],
         }],
         notes: vec![],
     };
@@ -3293,32 +3353,17 @@ fn index_crash_recovery_with_the_root_unmoved_reapplies_exclude_without_re_addin
 }
 
 // ---------------------------------------------------------------------------
-// T6: revocation, client-code cleanup and --prune
+// T6: revocation and --prune
 // ---------------------------------------------------------------------------
 
 fn revoke_run(
     m: &mut Machine,
     q: &impl QmdRunner,
     inputs: &[SourceListing],
-    code: &CodeReport,
     opts: &Options,
 ) -> RevokeReport {
     let lock = (!opts.dry_run).then_some(&m.lock);
-    revoke::revoke(
-        &TokenRunner,
-        q,
-        &m.env,
-        lock,
-        &mut m.registry,
-        inputs,
-        code,
-        opts,
-    )
-    .unwrap()
-}
-
-fn no_code() -> CodeReport {
-    CodeReport::default()
+    revoke::revoke(&TokenRunner, q, &m.env, lock, &mut m.registry, inputs, opts).unwrap()
 }
 
 fn empty_listing(src: &config::Source) -> Vec<SourceListing> {
@@ -3363,14 +3408,14 @@ fn revoke_collaborator_removal_revokes_only_on_the_second_run_and_keeps_the_clon
     cut_access(&remote);
     let opts = m.options();
     let none = empty_listing(&src);
-    let first = revoke_run(&mut m, &q, &none, &no_code(), &opts);
+    let first = revoke_run(&mut m, &q, &none, &opts);
     assert_eq!(status_for(&first, "42"), ["refused"]);
     assert_eq!(m.entry("42").state, State::Live);
     assert_eq!(m.entry("42").refusals, 1);
     assert!(q.calls().is_empty(), "{:?}", q.calls());
     assert!(first.notice().is_none());
 
-    let second = revoke_run(&mut m, &q, &none, &no_code(), &opts);
+    let second = revoke_run(&mut m, &q, &none, &opts);
     assert_eq!(status_for(&second, "42"), ["revoked"]);
     let e = m.entry("42");
     assert_eq!(e.state, State::Revoked);
@@ -3394,22 +3439,22 @@ fn revoke_any_success_resets_the_refusal_count() {
     let opts = m.options();
     let backup = w.root.join("remotes/hub-42-backup.git");
     fs::rename(&remote.bare, &backup).unwrap();
-    revoke_run(&mut m, &q, &empty_listing(&src), &no_code(), &opts);
+    revoke_run(&mut m, &q, &empty_listing(&src), &opts);
     assert_eq!(m.entry("42").refusals, 1);
     // The repo is listed again: the counter resets.
     let listed = [listing_of(&src, vec![remote.listed("42")])];
-    revoke_run(&mut m, &q, &listed, &no_code(), &opts);
+    revoke_run(&mut m, &q, &listed, &opts);
     assert_eq!(m.entry("42").refusals, 0);
     assert_eq!(reload(&m).entries[0].refusals, 0);
     // Readable but unlisted: unmatched, never revoked, still indexed.
     fs::rename(&backup, &remote.bare).unwrap();
-    let r = revoke_run(&mut m, &q, &empty_listing(&src), &no_code(), &opts);
+    let r = revoke_run(&mut m, &q, &empty_listing(&src), &opts);
     assert_eq!(status_for(&r, "42"), ["unmatched"]);
     assert_eq!(m.entry("42").state, State::Unmatched);
     assert_eq!(m.entry("42").refusals, 0);
     assert!(m.entry("42").progress.indexed_add);
     assert!(q.calls().is_empty());
-    let again = revoke_run(&mut m, &q, &empty_listing(&src), &no_code(), &opts);
+    let again = revoke_run(&mut m, &q, &empty_listing(&src), &opts);
     assert_eq!(status_for(&again, "42"), ["unmatched"]);
     assert!(!again.revoked_any());
 }
@@ -3426,7 +3471,7 @@ fn revoke_failed_or_wrong_account_listing_changes_zero_state() {
             source: src.clone(),
             listing: Err(Unavailable(reason.to_owned())),
         }];
-        let r = revoke_run(&mut m, &q, &inputs, &no_code(), &opts);
+        let r = revoke_run(&mut m, &q, &inputs, &opts);
         assert!(r.outcomes.is_empty(), "{reason}: {:?}", r.outcomes);
         assert_eq!(r.unavailable, [(src.id.clone(), reason.to_owned())]);
         assert!(r.exit_nonzero());
@@ -3457,7 +3502,7 @@ fn revoke_needs_every_granting_source_to_drop_the_repo() {
         listing_of(&a, Vec::new()),
         listing_of(&b, vec![remote.listed("42")]),
     ];
-    let r = revoke_run(&mut m, &q, &still, &no_code(), &opts);
+    let r = revoke_run(&mut m, &q, &still, &opts);
     assert!(r.outcomes.is_empty());
     // One source dropped it and the other's listing failed: nothing moves.
     let blocked = [
@@ -3467,16 +3512,16 @@ fn revoke_needs_every_granting_source_to_drop_the_repo() {
             listing: Err(Unavailable("timeout".to_owned())),
         },
     ];
-    let r = revoke_run(&mut m, &q, &blocked, &no_code(), &opts);
+    let r = revoke_run(&mut m, &q, &blocked, &opts);
     assert!(r.outcomes.is_empty());
     assert_eq!(m.entry("42").refusals, 0);
     // A source missing from the run cannot confirm either.
-    let r = revoke_run(&mut m, &q, &[listing_of(&a, Vec::new())], &no_code(), &opts);
+    let r = revoke_run(&mut m, &q, &[listing_of(&a, Vec::new())], &opts);
     assert!(r.outcomes.is_empty());
     assert!(r.notes.contains(&"source_not_in_run".to_owned()));
     // Both dropped: counted.
     let dropped = [listing_of(&a, Vec::new()), listing_of(&b, Vec::new())];
-    let r = revoke_run(&mut m, &q, &dropped, &no_code(), &opts);
+    let r = revoke_run(&mut m, &q, &dropped, &opts);
     assert_eq!(status_for(&r, "42"), ["refused"]);
 }
 
@@ -3494,7 +3539,6 @@ fn revoke_a_probe_that_proves_nothing_counts_nothing() {
         Some(&m.lock),
         &mut m.registry,
         &empty_listing(&src),
-        &no_code(),
         &opts,
     )
     .unwrap();
@@ -3531,8 +3575,8 @@ fn revoke_mass_disappearance_trips_the_cap_until_accepted_per_source() {
         cut_access(r);
     }
     let none = empty_listing(&src);
-    revoke_run(&mut m, &q, &none, &no_code(), &opts);
-    let capped = revoke_run(&mut m, &q, &none, &no_code(), &opts);
+    revoke_run(&mut m, &q, &none, &opts);
+    let capped = revoke_run(&mut m, &q, &none, &opts);
     for i in 1..=5 {
         assert_eq!(status_for(&capped, &i.to_string()), ["revocation_capped"]);
         assert_eq!(m.entry(&i.to_string()).state, State::Live);
@@ -3545,11 +3589,11 @@ fn revoke_mass_disappearance_trips_the_cap_until_accepted_per_source() {
     // A source the user did not name does not lift the cap.
     let mut other = m.options();
     other.accept_revocations = vec!["someone-else".to_owned()];
-    revoke_run(&mut m, &q, &none, &no_code(), &other);
+    revoke_run(&mut m, &q, &none, &other);
     assert_eq!(m.entry("1").state, State::Live);
     let mut accept = m.options();
     accept.accept_revocations = vec![src.id.clone()];
-    let done = revoke_run(&mut m, &q, &none, &no_code(), &accept);
+    let done = revoke_run(&mut m, &q, &none, &accept);
     for i in 1..=5 {
         assert_eq!(status_for(&done, &i.to_string()), ["revoked"]);
         assert_eq!(m.entry(&i.to_string()).state, State::Revoked);
@@ -3565,7 +3609,7 @@ fn revoke_dry_run_probes_nothing_and_a_real_run_needs_the_lock() {
     let mut dry = m.options();
     dry.dry_run = true;
     dry.prune = true;
-    let r = revoke_run(&mut m, &q, &empty_listing(&src), &no_code(), &dry);
+    let r = revoke_run(&mut m, &q, &empty_listing(&src), &dry);
     assert_eq!(status_for(&r, "42"), ["would_probe"]);
     assert_eq!(m.registry_text(), saved);
     let real = m.options();
@@ -3576,7 +3620,6 @@ fn revoke_dry_run_probes_nothing_and_a_real_run_needs_the_lock() {
         None,
         &mut m.registry,
         &empty_listing(&src),
-        &no_code(),
         &real,
     );
     assert!(err.is_err());
@@ -3587,8 +3630,8 @@ fn revoked_hub(w: &World) -> (Machine, FakeQmd, config::Source) {
     cut_access(&remote);
     let opts = m.options();
     let none = empty_listing(&src);
-    revoke_run(&mut m, &q, &none, &no_code(), &opts);
-    revoke_run(&mut m, &q, &none, &no_code(), &opts);
+    revoke_run(&mut m, &q, &none, &opts);
+    revoke_run(&mut m, &q, &none, &opts);
     assert_eq!(m.entry("42").state, State::Revoked);
     (m, q, src)
 }
@@ -3601,13 +3644,13 @@ fn prune_deletes_only_a_revoked_hub_clone_and_only_then_the_entry() {
     let none = empty_listing(&src);
     // Without --prune the clone stays, run after run.
     let opts = m.options();
-    revoke_run(&mut m, &q, &none, &no_code(), &opts);
+    revoke_run(&mut m, &q, &none, &opts);
     assert!(dir.join(".git").is_dir());
     // A dry run lists and deletes nothing.
     let mut dry = m.options();
     dry.prune = true;
     dry.dry_run = true;
-    let r = revoke_run(&mut m, &q, &none, &no_code(), &dry);
+    let r = revoke_run(&mut m, &q, &none, &dry);
     assert_eq!(status_for(&r, "42"), ["would_prune"]);
     assert!(dir.join(".git").is_dir());
     // Read-only object files do not block it.
@@ -3618,7 +3661,7 @@ fn prune_deletes_only_a_revoked_hub_clone_and_only_then_the_entry() {
     }
     let mut prune = m.options();
     prune.prune = true;
-    let r = revoke_run(&mut m, &q, &none, &no_code(), &prune);
+    let r = revoke_run(&mut m, &q, &none, &prune);
     assert_eq!(status_for(&r, "42"), ["pruned"]);
     assert!(!dir.exists());
     assert!(m.registry.entries.is_empty());
@@ -3632,7 +3675,7 @@ fn prune_never_touches_a_live_or_unmatched_hub() {
     let mut prune = m.options();
     prune.prune = true;
     let listed = empty_listing(&src);
-    revoke_run(&mut m, &q, &listed, &no_code(), &prune);
+    revoke_run(&mut m, &q, &listed, &prune);
     assert_eq!(m.entry("42").state, State::Unmatched);
     assert!(m.clone_dir("42").join(".git").is_dir());
 }
@@ -3648,7 +3691,7 @@ fn prune_refuses_an_entry_pointing_outside_the_clone_root() {
     m.registry.entries[0].wiki_root = outside.to_string_lossy().into_owned();
     let mut prune = m.options();
     prune.prune = true;
-    let r = revoke_run(&mut m, &q, &empty_listing(&src), &no_code(), &prune);
+    let r = revoke_run(&mut m, &q, &empty_listing(&src), &prune);
     assert_eq!(status_for(&r, "42"), ["prune_refused"]);
     assert!(outside.join("precious.txt").is_file());
     assert_eq!(m.registry.entries.len(), 1);
@@ -3657,7 +3700,7 @@ fn prune_refuses_an_entry_pointing_outside_the_clone_root() {
     fs::create_dir_all(stray.join(".git")).unwrap();
     m.registry.entries[0].path = stray.to_string_lossy().into_owned();
     m.registry.entries[0].wiki_root = stray.to_string_lossy().into_owned();
-    let r = revoke_run(&mut m, &q, &empty_listing(&src), &no_code(), &prune);
+    let r = revoke_run(&mut m, &q, &empty_listing(&src), &prune);
     assert_eq!(status_for(&r, "42"), ["prune_refused"]);
     assert!(stray.join(".git").is_dir());
 }
@@ -3685,14 +3728,14 @@ fn prune_never_deletes_through_a_symlink_that_points_outside_the_clone_root() {
     m.registry.entries[0].pruning = true;
     fs::rename(&dir, &aside).unwrap();
     std::os::unix::fs::symlink(&outside, &dir).unwrap();
-    let r = revoke_run(&mut m, &q, &empty_listing(&src), &no_code(), &prune);
+    let r = revoke_run(&mut m, &q, &empty_listing(&src), &prune);
     assert_eq!(status_for(&r, "42"), ["prune_refused"]);
     assert!(outside.join("precious.txt").is_file());
     assert_eq!(m.registry.entries.len(), 1);
     // Put the real clone back and prune: the inner link goes as a link.
     fs::remove_file(&dir).unwrap();
     fs::rename(&aside, &dir).unwrap();
-    let r = revoke_run(&mut m, &q, &empty_listing(&src), &no_code(), &prune);
+    let r = revoke_run(&mut m, &q, &empty_listing(&src), &prune);
     assert_eq!(status_for(&r, "42"), ["pruned"]);
     assert!(!dir.exists());
     assert!(outside.join("precious.txt").is_file());
@@ -3706,8 +3749,8 @@ fn prune_keeps_the_entry_while_its_index_could_not_be_removed() {
     let opts = m.options();
     let none = empty_listing(&src);
     let broken = FakeQmd::failing("collection remove", QmdFail::Failed);
-    revoke_run(&mut m, &broken, &none, &no_code(), &opts);
-    let r = revoke_run(&mut m, &broken, &none, &no_code(), &opts);
+    revoke_run(&mut m, &broken, &none, &opts);
+    let r = revoke_run(&mut m, &broken, &none, &opts);
     assert_eq!(status_for(&r, "42"), ["revoked"]);
     assert!(
         m.entry("42").progress.indexed_add,
@@ -3715,11 +3758,11 @@ fn prune_keeps_the_entry_while_its_index_could_not_be_removed() {
     );
     let mut prune = m.options();
     prune.prune = true;
-    let r = revoke_run(&mut m, &broken, &none, &no_code(), &prune);
+    let r = revoke_run(&mut m, &broken, &none, &prune);
     assert_eq!(status_for(&r, "42"), ["prune_unindex_pending"]);
     assert!(!PathBuf::from(&m.entry("42").path).exists());
     let good = FakeQmd::default();
-    let r = revoke_run(&mut m, &good, &none, &no_code(), &prune);
+    let r = revoke_run(&mut m, &good, &none, &prune);
     assert!(m.registry.entries.is_empty(), "{:?}", r.outcomes);
 }
 
@@ -3731,332 +3774,13 @@ fn revoke_retries_a_failed_unindex_on_later_runs() {
     let opts = m.options();
     let none = empty_listing(&src);
     let broken = FakeQmd::failing("collection remove", QmdFail::Failed);
-    revoke_run(&mut m, &broken, &none, &no_code(), &opts);
-    revoke_run(&mut m, &broken, &none, &no_code(), &opts);
+    revoke_run(&mut m, &broken, &none, &opts);
+    revoke_run(&mut m, &broken, &none, &opts);
     assert!(m.entry("42").progress.indexed_add);
     let good = FakeQmd::default();
-    revoke_run(&mut m, &good, &none, &no_code(), &opts);
+    revoke_run(&mut m, &good, &none, &opts);
     assert!(!m.entry("42").progress.indexed_add);
     assert!(good.calls()[0].starts_with("collection remove"));
-}
-
-// ----------------------------------------------------- client code clones
-
-/// An engagement hub with the client clone `code/app` in place.
-fn cloned_client(w: &World) -> (Engagement, Machine, Vec<SourceListing>, PathBuf) {
-    let e = Engagement::new(w, &[CLIENT_URL]);
-    let mut m = Machine::new(w);
-    let inputs = e.inputs(&["app"]);
-    let opts = m.options();
-    e.pass(&mut m, &inputs, &opts);
-    let accept = accept_hub(&m);
-    let second = e.code(&mut m, &inputs, &accept);
-    assert_eq!(status_of(&second), ["cloned"]);
-    let client = m.clone_dir("1").join("code").join("app");
-    (e, m, inputs, client)
-}
-
-/// Removes the client's read access: the repo leaves the listing and the
-/// forge refuses fetches (the bare repo is gone).
-fn client_gone(w: &World, e: &Engagement) -> Vec<SourceListing> {
-    let _ = fs::remove_dir_all(w.root.join("remotes/app.git"));
-    e.inputs(&[])
-}
-
-fn client_pass(
-    e: &Engagement,
-    m: &mut Machine,
-    inputs: &[SourceListing],
-) -> (RevokeReport, CodeReport) {
-    let opts = m.options();
-    let code = e.pass(m, inputs, &opts);
-    let q = FakeQmd::default();
-    let r = revoke_run(m, &q, inputs, &code, &opts);
-    (r, code)
-}
-
-fn link_status(r: &RevokeReport) -> Vec<&'static str> {
-    r.outcomes
-        .iter()
-        .filter(|o| o.link.is_some())
-        .map(|o| o.status)
-        .collect()
-}
-
-#[test]
-fn client_revocation_deletes_a_clean_clone_on_the_second_run_and_leaves_the_hub_live() {
-    let w = World::new();
-    let (e, mut m, _inputs, client) = cloned_client(&w);
-    let gone = client_gone(&w, &e);
-    let (first, _) = client_pass(&e, &mut m, &gone);
-    assert_eq!(link_status(&first), ["client_refused"]);
-    assert!(client.join(".git").is_dir());
-    assert_eq!(m.entry("1").code_links[0].refusals, 1);
-    // The refusal count is on disk.
-    assert_eq!(reload(&m).entries[0].code_links[0].refusals, 1);
-    let (second, _) = client_pass(&e, &mut m, &gone);
-    assert_eq!(link_status(&second), ["client_revoked_deleted"]);
-    assert!(!client.exists());
-    assert!(m.clone_dir("1").join("code").is_dir());
-    assert!(m.entry("1").code_links.is_empty());
-    let hub = m.entry("1");
-    assert_eq!(hub.state, State::Live);
-    assert_eq!(hub.refusals, 0);
-    assert!(second.notice().is_some());
-    // The engagement hub's own files are untouched.
-    assert!(m.clone_dir("1").join("README.md").is_file());
-}
-
-#[test]
-fn client_visible_again_resets_the_count() {
-    let w = World::new();
-    let (e, mut m, inputs, client) = cloned_client(&w);
-    let backup = w.root.join("remotes/app-backup.git");
-    fs::rename(w.root.join("remotes/app.git"), &backup).unwrap();
-    let gone = e.inputs(&[]);
-    client_pass(&e, &mut m, &gone);
-    assert_eq!(m.entry("1").code_links[0].refusals, 1);
-    fs::rename(&backup, w.root.join("remotes/app.git")).unwrap();
-    client_pass(&e, &mut m, &inputs);
-    assert!(m.entry("1").code_links.is_empty());
-    // Unlisted but still readable: never counted.
-    client_pass(&e, &mut m, &gone);
-    assert!(m.entry("1").code_links.is_empty());
-    assert!(client.join(".git").is_dir());
-}
-
-fn dirty_client_case(label: &str, make_dirty: impl Fn(&std::path::Path), reason: &str) {
-    let w = World::new();
-    let (e, mut m, _inputs, client) = cloned_client(&w);
-    make_dirty(&client);
-    let gone = client_gone(&w, &e);
-    client_pass(&e, &mut m, &gone);
-    let (second, _) = client_pass(&e, &mut m, &gone);
-    assert_eq!(
-        link_status(&second),
-        ["client_revoked_kept_dirty"],
-        "{label}"
-    );
-    let o = second.outcomes.iter().find(|o| o.link.is_some()).unwrap();
-    assert!(o.detail.contains(reason), "{label}: {}", o.detail);
-    assert!(client.join(".git").is_dir(), "{label}: kept");
-    assert!(m.entry("1").code_links[0].revoked);
-    assert_eq!(m.entry("1").state, State::Live);
-    // Reported again on every run until --prune.
-    let (third, _) = client_pass(&e, &mut m, &gone);
-    assert_eq!(link_status(&third), ["client_kept_dirty"], "{label}");
-    assert!(client.join(".git").is_dir());
-    // --prune never discards it: refused, with the reasons and the path.
-    let mut prune = m.options();
-    prune.prune = true;
-    let q = FakeQmd::default();
-    let code = e.code(&mut m, &gone, &prune);
-    let r = revoke_run(&mut m, &q, &gone, &code, &prune);
-    assert_eq!(
-        link_status(&r),
-        ["client_kept_dirty", "prune_refused"],
-        "{label}"
-    );
-    let o = r
-        .outcomes
-        .iter()
-        .find(|o| o.status == "prune_refused")
-        .unwrap();
-    assert!(o.detail.contains(reason), "{label}: {}", o.detail);
-    assert!(
-        o.detail.contains(client.to_str().unwrap()),
-        "{label}: {}",
-        o.detail
-    );
-    assert!(client.join(".git").is_dir(), "{label}");
-    assert!(m.entry("1").code_links[0].revoked);
-}
-
-#[test]
-fn client_revocation_keeps_a_clone_with_an_untracked_file() {
-    dirty_client_case(
-        "untracked",
-        |c| fs::write(c.join("notes.txt"), "mine").unwrap(),
-        "untracked",
-    );
-}
-
-#[test]
-fn client_revocation_keeps_a_clone_with_uncommitted_changes() {
-    dirty_client_case(
-        "uncommitted",
-        |c| fs::write(c.join("README.md"), "edited\n").unwrap(),
-        "uncommitted",
-    );
-}
-
-#[test]
-fn client_revocation_keeps_a_clone_with_an_unpushed_commit() {
-    dirty_client_case(
-        "unpushed",
-        |c| {
-            git_in(c, &["commit", "--allow-empty", "-m", "local only"]);
-        },
-        "unpushed",
-    );
-}
-
-#[test]
-fn client_revocation_keeps_a_clone_with_a_stash() {
-    dirty_client_case(
-        "stash",
-        |c| {
-            fs::write(c.join("README.md"), "wip\n").unwrap();
-            git_in(c, &["stash"]);
-        },
-        "stash",
-    );
-}
-
-#[test]
-fn client_revocation_keeps_a_clone_with_a_local_branch_that_has_no_upstream() {
-    dirty_client_case(
-        "branch",
-        |c| {
-            git_in(c, &["branch", "side"]);
-        },
-        "unpushed",
-    );
-}
-
-#[test]
-fn client_a_failed_client_listing_changes_nothing() {
-    let w = World::new();
-    let (e, mut m, _inputs, client) = cloned_client(&w);
-    let _ = fs::remove_dir_all(w.root.join("remotes/app.git"));
-    let down = vec![
-        listing_of(&e.hub_src, vec![e.hub.listed("1")]),
-        SourceListing {
-            source: e.client_src.clone(),
-            listing: Err(Unavailable("timeout".to_owned())),
-        },
-    ];
-    let saved = m.registry_text();
-    for _ in 0..3 {
-        let (r, _) = client_pass(&e, &mut m, &down);
-        assert!(link_status(&r).is_empty());
-        assert!(r.exit_nonzero());
-    }
-    assert_eq!(m.registry_text(), saved);
-    assert!(client.join(".git").is_dir());
-}
-
-#[test]
-fn client_mass_loss_trips_the_cap() {
-    let w = World::new();
-    let hub = Remote::new(&w, "hub");
-    let names = ["a1", "a2", "a3", "a4", "a5"];
-    let urls: Vec<String> = names
-        .iter()
-        .map(|n| format!("https://github.com/clientorg/{n}"))
-        .collect();
-    let url_refs: Vec<&str> = urls.iter().map(String::as_str).collect();
-    hub.commit(&[(".loam-hub.json", &marker_with(&url_refs))]);
-    for n in names {
-        let r = Remote::new(&w, n);
-        rewrite_url(&w, &format!("https://github.com/clientorg/{n}"), &r.bare);
-    }
-    let (hub_src, client_src) = (engagement_source("engagement"), client_source());
-    let config = config::HubConfig {
-        sources: vec![hub_src.clone(), client_src.clone()],
-        ..Default::default()
-    };
-    let e = Engagement {
-        hub,
-        hub_src,
-        client_src,
-        config,
-    };
-    let mut m = Machine::new(&w);
-    let inputs = e.inputs(&names);
-    let opts = m.options();
-    e.pass(&mut m, &inputs, &opts);
-    let accept = accept_hub(&m);
-    e.code(&mut m, &inputs, &accept);
-    let code_dir = m.clone_dir("1").join("code");
-    for n in names {
-        assert!(code_dir.join(n).join(".git").is_dir(), "{n}");
-        fs::remove_dir_all(w.root.join(format!("remotes/{n}.git"))).unwrap();
-    }
-    let gone = e.inputs(&[]);
-    client_pass(&e, &mut m, &gone);
-    let (capped, _) = client_pass(&e, &mut m, &gone);
-    assert_eq!(link_status(&capped), ["revocation_capped"; 5]);
-    for n in names {
-        assert!(code_dir.join(n).join(".git").is_dir());
-    }
-    let mut accept = m.options();
-    accept.accept_revocations = vec![e.client_src.id.clone()];
-    let code = e.pass(&mut m, &gone, &accept);
-    let r = revoke_run(&mut m, &FakeQmd::default(), &gone, &code, &accept);
-    assert_eq!(link_status(&r), ["client_revoked_deleted"; 5]);
-    for n in names {
-        assert!(!code_dir.join(n).exists());
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn client_a_symlinked_clone_dir_is_never_probed_or_followed() {
-    let w = World::new();
-    let (e, mut m, _inputs, client) = cloned_client(&w);
-    let outside = w.root.join("outside");
-    fs::create_dir_all(outside.join(".git")).unwrap();
-    fs::write(outside.join("precious.txt"), "keep").unwrap();
-    fs::remove_dir_all(&client).unwrap();
-    std::os::unix::fs::symlink(&outside, &client).unwrap();
-    let gone = client_gone(&w, &e);
-    client_pass(&e, &mut m, &gone);
-    let (second, _) = client_pass(&e, &mut m, &gone);
-    assert!(!second.revoked_any());
-    assert!(outside.join("precious.txt").is_file());
-    assert!(m.entry("1").code_links.is_empty());
-}
-
-#[test]
-fn sweep_removes_stale_code_tmp_dirs_but_not_links_or_real_clones() {
-    let w = World::new();
-    let (e, mut m, inputs, client) = cloned_client(&w);
-    let code = m.clone_dir("1").join("code");
-    fs::create_dir_all(code.join(".tmp-half/.git")).unwrap();
-    fs::write(code.join(".tmp-half/x"), "partial").unwrap();
-    let outside = w.root.join("outside");
-    fs::create_dir_all(&outside).unwrap();
-    fs::write(outside.join("precious.txt"), "keep").unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&outside, code.join(".tmp-link")).unwrap();
-    let opts = m.options();
-    let c = e.pass(&mut m, &inputs, &opts);
-    let r = revoke_run(&mut m, &FakeQmd::default(), &inputs, &c, &opts);
-    assert!(!code.join(".tmp-half").exists());
-    assert!(r.notes.contains(&"stale_tmp_removed".to_owned()));
-    assert!(client.join(".git").is_dir());
-    assert!(outside.join("precious.txt").is_file());
-    #[cfg(unix)]
-    assert!(fs::symlink_metadata(code.join(".tmp-link")).is_ok());
-}
-
-#[test]
-fn registry_code_links_round_trip_and_bad_dirs_are_refused() {
-    let w = World::new();
-    let (e, mut m, _inputs, _client) = cloned_client(&w);
-    let gone = client_gone(&w, &e);
-    client_pass(&e, &mut m, &gone);
-    let text = m.registry_text();
-    let parsed = Registry::parse(&text).unwrap();
-    assert_eq!(parsed.entries[0].code_links, m.entry("1").code_links);
-    for bad in ["../x", "a/b", "", "..", "a\\b"] {
-        let hacked = text.replace(
-            "\"dir\":\"app\"",
-            &format!("\"dir\":\"{}\"", bad.replace('\\', "\\\\")),
-        );
-        assert!(Registry::parse(&hacked).is_err(), "{bad}");
-    }
 }
 
 // ------------------------------------------------- T6 review round 1 fixes
@@ -4073,60 +3797,27 @@ fn revoke_a_run_that_revokes_never_deletes_in_the_same_pass() {
     let none = empty_listing(&src);
     let mut opts = m.options();
     opts.prune = true;
-    revoke_run(&mut m, &q, &none, &no_code(), &opts);
-    let r = revoke_run(&mut m, &q, &none, &no_code(), &opts);
+    revoke_run(&mut m, &q, &none, &opts);
+    let r = revoke_run(&mut m, &q, &none, &opts);
     assert_eq!(status_for(&r, "42"), ["revoked"]);
     assert!(cloned_hub_dir(&m).join(".git").is_dir());
     // The next run prunes.
-    let r = revoke_run(&mut m, &q, &none, &no_code(), &opts);
+    let r = revoke_run(&mut m, &q, &none, &opts);
     assert_eq!(status_for(&r, "42"), ["pruned"]);
 }
 
 #[test]
-fn client_a_run_that_revokes_a_dirty_clone_never_prunes_it_in_the_same_pass() {
-    let w = World::new();
-    let (e, mut m, _inputs, client) = cloned_client(&w);
-    fs::write(client.join("notes.txt"), "mine").unwrap();
-    let gone = client_gone(&w, &e);
-    let mut opts = m.options();
-    opts.prune = true;
-    for _ in 0..2 {
-        let code = e.pass(&mut m, &gone, &opts);
-        revoke_run(&mut m, &FakeQmd::default(), &gone, &code, &opts);
-    }
-    assert!(client.join("notes.txt").is_file());
-    let code = e.pass(&mut m, &gone, &opts);
-    let r = revoke_run(&mut m, &FakeQmd::default(), &gone, &code, &opts);
-    assert_eq!(link_status(&r), ["client_kept_dirty", "prune_refused"]);
-    assert!(client.join("notes.txt").is_file());
-    // Still refused, run after run, with the path named.
-    let code = e.pass(&mut m, &gone, &opts);
-    let r = revoke_run(&mut m, &FakeQmd::default(), &gone, &code, &opts);
-    assert!(r
-        .outcomes
-        .iter()
-        .any(|o| o.status == "prune_refused" && o.detail.contains(client.to_str().unwrap())));
-    // Once the user has cleaned it up it is deleted.
-    fs::remove_file(client.join("notes.txt")).unwrap();
-    let code = e.pass(&mut m, &gone, &opts);
-    let r = revoke_run(&mut m, &FakeQmd::default(), &gone, &code, &opts);
-    assert!(link_status(&r).contains(&"client_pruned"));
-    assert!(!client.exists());
-    assert!(m.entry("1").code_links.is_empty());
-}
-
-#[test]
-fn revoke_refusals_are_spaced_by_the_gap_for_hubs_and_client_links() {
+fn revoke_refusals_are_spaced_by_the_gap_for_hubs() {
     let w = World::new();
     let (mut m, remote, src, q) = indexed_hub(&w);
     cut_access(&remote);
     let none = empty_listing(&src);
     let mut opts = m.options();
     opts.refusal_gap = std::time::Duration::from_secs(3600);
-    revoke_run(&mut m, &q, &none, &no_code(), &opts);
+    revoke_run(&mut m, &q, &none, &opts);
     assert!(!m.entry("42").first_refusal_at.is_empty());
     for _ in 0..3 {
-        let r = revoke_run(&mut m, &q, &none, &no_code(), &opts);
+        let r = revoke_run(&mut m, &q, &none, &opts);
         assert_eq!(m.entry("42").refusals, 1);
         assert_eq!(r.outcomes[0].detail, "waiting_for_gap");
     }
@@ -4135,27 +3826,8 @@ fn revoke_refusals_are_spaced_by_the_gap_for_hubs_and_client_links() {
     let mut later = m.options();
     later.refusal_gap = std::time::Duration::from_secs(3600);
     later.now = now() + chrono::Duration::hours(2);
-    let r = revoke_run(&mut m, &q, &none, &no_code(), &later);
+    let r = revoke_run(&mut m, &q, &none, &later);
     assert_eq!(status_for(&r, "42"), ["revoked"]);
-}
-
-#[test]
-fn client_refusals_are_spaced_by_the_gap() {
-    let w = World::new();
-    let (e, mut m, _inputs, client) = cloned_client(&w);
-    let gone = client_gone(&w, &e);
-    let mut opts = m.options();
-    opts.refusal_gap = std::time::Duration::from_secs(3600);
-    for _ in 0..3 {
-        let code = e.pass(&mut m, &gone, &opts);
-        revoke_run(&mut m, &FakeQmd::default(), &gone, &code, &opts);
-        assert_eq!(m.entry("1").code_links[0].refusals, 1);
-    }
-    opts.now = now() + chrono::Duration::hours(2);
-    let code = e.pass(&mut m, &gone, &opts);
-    let r = revoke_run(&mut m, &FakeQmd::default(), &gone, &code, &opts);
-    assert_eq!(link_status(&r), ["client_revoked_deleted"]);
-    assert!(!client.exists());
 }
 
 #[test]
@@ -4165,14 +3837,14 @@ fn revoke_a_missing_clone_revokes_by_listing_absence_and_prunes_entry_only() {
     fs::remove_dir_all(m.clone_dir("42")).unwrap();
     let none = empty_listing(&src);
     let opts = m.options();
-    let r = revoke_run(&mut m, &q, &none, &no_code(), &opts);
+    let r = revoke_run(&mut m, &q, &none, &opts);
     assert_eq!(status_for(&r, "42"), ["refused"]);
-    let r = revoke_run(&mut m, &q, &none, &no_code(), &opts);
+    let r = revoke_run(&mut m, &q, &none, &opts);
     assert_eq!(status_for(&r, "42"), ["revoked"]);
     assert!(r.outcomes[0].detail.starts_with("clone_missing"));
     let mut prune = m.options();
     prune.prune = true;
-    let r = revoke_run(&mut m, &q, &none, &no_code(), &prune);
+    let r = revoke_run(&mut m, &q, &none, &prune);
     assert_eq!(status_for(&r, "42"), ["pruned"]);
     assert!(m.registry.entries.is_empty());
 }
@@ -4185,14 +3857,14 @@ fn revoke_a_missing_clone_still_waits_out_a_non_zero_gap() {
     let none = empty_listing(&src);
     let mut opts = m.options();
     opts.refusal_gap = std::time::Duration::from_secs(3600);
-    revoke_run(&mut m, &q, &none, &no_code(), &opts);
+    revoke_run(&mut m, &q, &none, &opts);
     for _ in 0..2 {
-        let r = revoke_run(&mut m, &q, &none, &no_code(), &opts);
+        let r = revoke_run(&mut m, &q, &none, &opts);
         assert_eq!(r.outcomes[0].detail, "waiting_for_gap");
         assert_eq!(m.entry("42").state, State::Live);
     }
     opts.now = now() + chrono::Duration::hours(2);
-    let r = revoke_run(&mut m, &q, &none, &no_code(), &opts);
+    let r = revoke_run(&mut m, &q, &none, &opts);
     assert_eq!(status_for(&r, "42"), ["revoked"]);
     assert!(r.outcomes[0].detail.starts_with("clone_missing"));
 }
@@ -4216,13 +3888,13 @@ fn prune_a_fast_forwarded_hub_is_not_mistaken_for_unpushed_work() {
     let none = empty_listing(&src);
     let mut gap = m.options();
     gap.refusal_gap = std::time::Duration::from_secs(3600);
-    revoke_run(&mut m, &q, &none, &no_code(), &gap);
+    revoke_run(&mut m, &q, &none, &gap);
     gap.now = now() + chrono::Duration::hours(2);
-    let r = revoke_run(&mut m, &q, &none, &no_code(), &gap);
+    let r = revoke_run(&mut m, &q, &none, &gap);
     assert_eq!(status_for(&r, "42"), ["revoked"]);
     gap.prune = true;
     gap.now = now() + chrono::Duration::hours(3);
-    let r = revoke_run(&mut m, &q, &none, &no_code(), &gap);
+    let r = revoke_run(&mut m, &q, &none, &gap);
     assert_eq!(status_for(&r, "42"), ["pruned"], "{:?}", r.outcomes);
     assert!(!dir.exists());
 }
@@ -4236,13 +3908,7 @@ fn the_default_refusal_gap_is_one_hour() {
 fn prune_refusal(m: &mut Machine, src: &config::Source) -> String {
     let mut prune = m.options();
     prune.prune = true;
-    let r = revoke_run(
-        m,
-        &FakeQmd::default(),
-        &empty_listing(src),
-        &no_code(),
-        &prune,
-    );
+    let r = revoke_run(m, &FakeQmd::default(), &empty_listing(src), &prune);
     let o = r
         .outcomes
         .iter()
@@ -4292,104 +3958,101 @@ fn prune_refuses_a_hub_whose_clone_has_unpushed_work_or_untracked_files() {
 }
 
 #[test]
-fn prune_refuses_a_hub_with_a_dirty_client_clone_inside_and_names_it() {
-    let w = World::new();
-    let (e, mut m, inputs, client) = cloned_client(&w);
-    fs::write(client.join("notes.txt"), "mine").unwrap();
-    // Make the engagement hub itself revoked (access cut, two runs).
-    fs::remove_dir_all(&e.hub.bare).unwrap();
-    let hub_only = vec![
-        listing_of(&e.hub_src, Vec::new()),
-        client_listing(&e.client_src, &["app"]),
+fn prune_refuses_while_any_nested_clone_sits_under_the_hub() {
+    type Setup = fn(&std::path::Path) -> PathBuf;
+    let cases: [(&str, Setup, &str); 3] = [
+        (
+            "clean code clone",
+            |hub| {
+                fs::write(hub.join(".git/info/exclude"), "code/\n").unwrap();
+                let c = hub.join("code").join("app");
+                fs::create_dir_all(&c).unwrap();
+                git_in(&c, &["init", "-q", "-b", "main"]);
+                c
+            },
+            "code_clone_inside: code/app",
+        ),
+        (
+            "dirty code clone",
+            |hub| {
+                fs::write(hub.join(".git/info/exclude"), "code/\n").unwrap();
+                let c = hub.join("code").join("app");
+                fs::create_dir_all(&c).unwrap();
+                git_in(&c, &["init", "-q", "-b", "main"]);
+                fs::write(c.join("notes.txt"), "mine").unwrap();
+                c
+            },
+            "code_clone_inside: code/app",
+        ),
+        (
+            "worktree file deep in the tree",
+            |hub| {
+                let c = hub.join("vendor").join("lib");
+                fs::create_dir_all(&c).unwrap();
+                fs::write(c.join(".git"), "gitdir: /nowhere\n").unwrap();
+                c
+            },
+            "code_clone_inside: vendor/lib",
+        ),
     ];
-    let _ = inputs;
-    let opts = m.options();
-    let q = FakeQmd::default();
-    for _ in 0..2 {
-        revoke_run(&mut m, &q, &hub_only, &no_code(), &opts);
+    for (label, make, expect) in cases {
+        let w = World::new();
+        let (mut m, _q, src) = revoked_hub(&w);
+        let dir = m.clone_dir("42");
+        let nested = make(&dir);
+        let why = prune_refusal(&mut m, &src);
+        assert!(why.contains(expect), "{label}: {why}");
+        assert!(fs::symlink_metadata(nested.join(".git")).is_ok(), "{label}");
+        assert!(dir.join(".git").is_dir(), "{label}");
+        assert_eq!(m.registry.entries.len(), 1, "{label}");
     }
-    assert_eq!(m.entry("1").state, State::Revoked);
-    let mut prune = m.options();
-    prune.prune = true;
-    let r = revoke_run(&mut m, &q, &hub_only, &no_code(), &prune);
-    let o = r
-        .outcomes
-        .iter()
-        .find(|o| o.status == "prune_refused")
-        .unwrap();
-    assert!(o.detail.contains("code/app: untracked"), "{}", o.detail);
-    assert!(client.join("notes.txt").is_file());
 }
 
 #[test]
-fn client_clean_check_treats_every_hiding_place_as_dirty() {
-    type Setup = fn(&std::path::Path);
-    let cases: [(&str, Setup, &str); 6] = [
-        (
-            "ignored file",
-            |c| {
-                fs::write(c.join(".git/info/exclude"), "*.env\n").unwrap();
-                fs::write(c.join("a.env"), "secret").unwrap();
-            },
-            "untracked",
-        ),
-        (
-            "skip-worktree",
-            |c| {
-                git_in(c, &["update-index", "--skip-worktree", "README.md"]);
-            },
-            "hidden_changes",
-        ),
-        (
-            "assume-unchanged",
-            |c| {
-                git_in(c, &["update-index", "--assume-unchanged", "README.md"]);
-            },
-            "hidden_changes",
-        ),
-        (
-            "linked worktree",
-            |c| {
-                git_in(c, &["worktree", "add", "-b", "wt", "../wt-extra"]);
-            },
-            "worktrees",
-        ),
-        (
-            "tag",
-            |c| {
-                git_in(c, &["tag", "local-tag"]);
-            },
-            "extra_refs",
-        ),
-        (
-            "reflog only",
-            |c| {
-                git_in(c, &["commit", "--allow-empty", "-m", "lost"]);
-                git_in(c, &["reset", "--hard", "origin/main"]);
-            },
-            "unpushed",
-        ),
-    ];
-    for (label, dirty, reason) in cases {
-        dirty_client_case_with(label, dirty, reason);
-    }
-}
-
-fn dirty_client_case_with(label: &str, make: fn(&std::path::Path), reason: &str) {
+fn cli_prune_refusal_redacts_the_nested_clone_path_unless_verbose() {
     let w = World::new();
-    let (e, mut m, _inputs, client) = cloned_client(&w);
-    make(&client);
-    let gone = client_gone(&w, &e);
-    client_pass(&e, &mut m, &gone);
-    let (second, _) = client_pass(&e, &mut m, &gone);
+    cli_config(&w, &[ORG_SRC]);
+    let remotes = cli_forge(&w, &[(42, "hub-a")]);
+    let q = FakeQmd::default();
+    assert_eq!(cli_with(&w, &q, &[]).code, 0);
+    let reg_path = w.root.join("config/hubs/registry.json");
+    let hub_dir = PathBuf::from(&Registry::load(&reg_path).unwrap().entries[0].path);
+    fs::write(hub_dir.join(".git/info/exclude"), "code/\n").unwrap();
+    let nested = hub_dir.join("code").join("secretclient");
+    fs::create_dir_all(&nested).unwrap();
+    git_in(&nested, &["init", "-q", "-b", "main"]);
+    // Access ends, with a first refusal hours ago: the next run revokes.
+    w.gh_pages("alice", "orgs/acme/repos", &["[]".to_owned()]);
+    fs::remove_dir_all(&remotes[0].bare).unwrap();
+    {
+        let lock = SyncLock::acquire(&w.root.join("config/hubs"), now()).unwrap();
+        let mut reg = Registry::load(&reg_path).unwrap();
+        reg.entries[0].refusals = 1;
+        reg.entries[0].first_refusal_at = (chrono::Local::now() - chrono::Duration::hours(3))
+            .fixed_offset()
+            .to_rfc3339();
+        reg.save(&lock, &reg_path, now()).unwrap();
+    }
+    cli_with(&w, &q, &[]);
     assert_eq!(
-        link_status(&second),
-        ["client_revoked_kept_dirty"],
-        "{label}"
+        Registry::load(&reg_path).unwrap().entries[0].state,
+        State::Revoked
     );
-    let o = second.outcomes.iter().find(|o| o.link.is_some()).unwrap();
-    assert!(o.detail.contains(reason), "{label}: {}", o.detail);
-    assert!(client.join(".git").is_dir(), "{label}");
+    let quiet = cli_with(&w, &q, &["--prune"]);
+    assert!(
+        quiet.out.contains("code_clone_inside: <restricted:"),
+        "{}",
+        quiet.out
+    );
+    assert!(!quiet.out.contains("secretclient"), "{}", quiet.out);
+    assert!(!last_run(&w).contains("secretclient"));
+    let loud = cli_with(&w, &q, &["--prune", "--verbose"]);
+    assert!(
+        loud.out.contains("code_clone_inside: code/secretclient"),
+        "{}",
+        loud.out
+    );
+    assert!(nested.join(".git").is_dir());
 }
 
 #[test]
@@ -4404,10 +4067,28 @@ fn prune_finishes_a_half_deleted_clone_flagged_pruning_without_git_dir() {
     m.registry.entries[0].pruning = true;
     let mut prune = m.options();
     prune.prune = true;
-    let r = revoke_run(&mut m, &q, &empty_listing(&src), &no_code(), &prune);
+    let r = revoke_run(&mut m, &q, &empty_listing(&src), &prune);
     assert_eq!(status_for(&r, "42"), ["pruned"]);
     assert!(!dir.exists());
     assert!(m.registry.entries.is_empty());
+}
+
+#[test]
+fn a_half_pruned_hub_still_refuses_while_a_nested_clone_sits_under_it() {
+    let w = World::new();
+    let (mut m, q, src) = revoked_hub(&w);
+    let dir = m.clone_dir("42");
+    fs::remove_dir_all(dir.join(".git")).unwrap();
+    let nested = dir.join("code").join("app");
+    fs::create_dir_all(&nested).unwrap();
+    git_in(&nested, &["init", "-q", "-b", "main"]);
+    m.registry.entries[0].pruning = true;
+    let mut prune = m.options();
+    prune.prune = true;
+    let r = revoke_run(&mut m, &q, &empty_listing(&src), &prune);
+    assert_eq!(status_for(&r, "42"), ["prune_refused"]);
+    assert!(nested.join(".git").is_dir());
+    assert_eq!(m.registry.entries.len(), 1);
 }
 
 #[test]
@@ -4425,49 +4106,6 @@ fn prune_persists_the_pruning_flag_before_deleting() {
 }
 
 #[test]
-fn client_keys_never_start_with_a_dot() {
-    let w = World::new();
-    let e = Engagement::new(&w, &["https://github.com/clientorg/.hidden"]);
-    let mut m = Machine::new(&w);
-    let inputs = vec![
-        listing_of(&e.hub_src, vec![e.hub.listed("1")]),
-        client_listing(&e.client_src, &[".hidden"]),
-    ];
-    let opts = m.options();
-    let code = e.pass(&mut m, &inputs, &opts);
-    assert!(
-        code.outcomes
-            .iter()
-            .all(|o| o.status != "cloned" && o.status != "pending"),
-        "{:?}",
-        status_of(&code)
-    );
-    assert!(!loam::hub_sync::registry::is_code_dir_name(".tmp-x"));
-    assert!(!loam::hub_sync::registry::is_code_dir_name(".hidden"));
-}
-
-#[test]
-fn sweep_skips_a_dir_that_is_a_registered_client_clone() {
-    let w = World::new();
-    let (e, mut m, inputs, _client) = cloned_client(&w);
-    let code = m.clone_dir("1").join("code");
-    fs::create_dir_all(code.join(".tmp-kept/.git")).unwrap();
-    m.registry.entries[0]
-        .code_links
-        .push(loam::hub_sync::registry::CodeLinkRecord {
-            url: CLIENT_URL.to_owned(),
-            dir: ".tmp-kept".to_owned(),
-            refusals: 0,
-            revoked: false,
-            first_refusal_at: String::new(),
-        });
-    let opts = m.options();
-    let c = e.pass(&mut m, &inputs, &opts);
-    revoke_run(&mut m, &FakeQmd::default(), &inputs, &c, &opts);
-    assert!(code.join(".tmp-kept").is_dir());
-}
-
-#[test]
 fn revoke_dry_run_leaves_the_in_memory_registry_untouched_too() {
     let w = World::new();
     let (mut m, remote, src, q) = indexed_hub(&w);
@@ -4476,38 +4114,8 @@ fn revoke_dry_run_leaves_the_in_memory_registry_untouched_too() {
     let mut dry = m.options();
     dry.dry_run = true;
     dry.prune = true;
-    revoke_run(&mut m, &q, &empty_listing(&src), &no_code(), &dry);
+    revoke_run(&mut m, &q, &empty_listing(&src), &dry);
     assert_eq!(m.registry, before);
-}
-
-#[test]
-fn client_prune_refuses_a_dir_whose_origin_is_not_the_recorded_link() {
-    let w = World::new();
-    let (e, mut m, _inputs, client) = cloned_client(&w);
-    fs::write(client.join("notes.txt"), "mine").unwrap();
-    let gone = client_gone(&w, &e);
-    client_pass(&e, &mut m, &gone);
-    client_pass(&e, &mut m, &gone);
-    git_in(
-        &client,
-        &[
-            "remote",
-            "set-url",
-            "origin",
-            "https://github.com/other/thing",
-        ],
-    );
-    let mut prune = m.options();
-    prune.prune = true;
-    let code = e.pass(&mut m, &gone, &prune);
-    let r = revoke_run(&mut m, &FakeQmd::default(), &gone, &code, &prune);
-    let o = r
-        .outcomes
-        .iter()
-        .find(|o| o.status == "prune_refused")
-        .unwrap();
-    assert_eq!(o.detail, "not_this_clone");
-    assert!(client.join("notes.txt").is_file());
 }
 
 // ------------------------------------------------------------------- CLI
@@ -4815,9 +4423,9 @@ fn cli_bare_accept_never_takes_a_hold_even_a_single_one() {
     let oid = git_in(&remotes[0].work, &["rev-parse", "HEAD"]);
     assert_eq!(cli_with(&w, &q, &[]).code, 3);
     let r = cli_with(&w, &q, &["--accept", &col]);
-    assert_eq!(r.code, 3, "{}{}", r.out, r.err);
-    assert!(r.out.contains("accept_needs_oid"), "{}", r.out);
-    assert!(r.out.contains(&format!("{col}@{oid}")), "{}", r.out);
+    assert_eq!(r.code, 1, "{}{}", r.out, r.err);
+    assert!(r.err.contains("accept_needs_oid"), "{}", r.err);
+    assert!(r.err.contains(&format!("{col}@{oid}")), "{}", r.err);
     assert!(!r.out.contains("accepting"), "{}", r.out);
     let reg = Registry::load(&w.root.join("config/hubs/registry.json")).unwrap();
     assert_eq!(reg.entries[0].state, State::Held);
@@ -4836,10 +4444,32 @@ fn cli_bare_accept_is_refused_while_several_holds_are_pending() {
     }
     assert_eq!(cli_with(&w, &q, &[]).code, 3);
     let r = cli_with(&w, &q, &["--accept", &col]);
-    assert_eq!(r.code, 3, "{}", r.out);
-    assert!(r.out.contains("accept_needs_oid"), "{}", r.out);
+    assert_eq!(r.code, 1, "{}{}", r.out, r.err);
+    assert!(r.err.contains("accept_needs_oid"), "{}", r.err);
     let reg = Registry::load(&w.root.join("config/hubs/registry.json")).unwrap();
     assert!(reg.entries.iter().all(|e| e.state == State::Held));
+}
+
+#[test]
+fn cli_retired_link_accepts_exit_1_and_name_hub_code_add() {
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    cli_forge(&w, &[(42, "hub-a")]);
+    let q = FakeQmd::default();
+    assert_eq!(cli_with(&w, &q, &[]).code, 0);
+    let col = collection_of(&w, 42);
+    let reg_path = w.root.join("config/hubs/registry.json");
+    let before = fs::read_to_string(&reg_path).unwrap();
+    let last = last_run(&w);
+    for arg in [col.clone(), format!("{col}:https://github.com/acme/app")] {
+        let r = cli_with(&w, &q, &["--accept", &arg]);
+        assert_eq!(r.code, 1, "{arg}: {}{}", r.out, r.err);
+        assert!(r.err.contains("hub code add"), "{arg}: {}", r.err);
+        assert!(!r.err.contains("accept_needs_oid"), "{arg}: {}", r.err);
+        assert!(r.out.is_empty(), "{arg}: {}", r.out);
+    }
+    assert_eq!(fs::read_to_string(&reg_path).unwrap(), before);
+    assert_eq!(last_run(&w), last);
 }
 
 #[test]
@@ -5087,72 +4717,1029 @@ fn cli_empty_sources_exit_1() {
 }
 
 const ENG_SRC: &str = r#"{"id":"s-eng","forge":"github","host":"github.com","scope":"acme","account":"alice","role":"ours","match":"property:loam-hub=true","tier":"engagement"}"#;
-const CLIENT_SRC: &str = r#"{"id":"client","forge":"github","host":"github.com","scope":"clientorg","account":"carol","role":"client-code","match":"none","tier":"engagement","engagement":"s-eng/hub-1"}"#;
+const INERT_SRC: &str = r#"{"id":"cc-inert","forge":"github","host":"github.com","scope":"clientorg","account":"carol","role":"client-code","match":"none","tier":"engagement","engagement":"s-eng/hub-e"}"#;
+
+/// Seeds the pinned hook ledger with session directories.
+fn seed_ledger(w: &World, cwds: &[&std::path::Path]) {
+    let db = rusqlite::Connection::open(w.root.join("loamhome/loam.sqlite3")).unwrap();
+    db.execute("CREATE TABLE hook_run (workspace TEXT)", [])
+        .unwrap();
+    for cwd in cwds {
+        db.execute(
+            "INSERT INTO hook_run (workspace) VALUES (?1)",
+            [cwd.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+    }
+}
 
 #[test]
-fn cli_hold_accepts_and_link_accepts_never_cross_on_a_held_hub_with_pending_links() {
+fn code_cli_reports_code_repos_redacted_and_never_moves_the_exit() {
     let w = World::new();
-    cli_config(&w, &[ENG_SRC, CLIENT_SRC]);
-    let remotes = cli_forge(&w, &[(1, "hub-1")]);
-    remotes[0].commit(&[(".loam-hub.json", &marker_with(&[CLIENT_URL]))]);
-    w.gh_login("carol", "carol");
-    w.gh_pages(
-        "carol",
-        "orgs/clientorg/repos",
-        &[format!("[{}]", gh_repo(7, "app"))],
+    cli_config(&w, &[ENG_SRC, INERT_SRC]);
+    let remotes = cli_forge(&w, &[(42, "hub-e")]);
+    remotes[0].commit(&[(".loam-hub.json", &marker_with(&[CLIENT_URL, API_URL]))]);
+    let app = user_clone(
+        &w,
+        "work/app",
+        "https://user:secret@github.com/clientorg/app.git",
     );
-    let client = Remote::new(&w, "app");
-    rewrite_url(&w, CLIENT_URL, &client.bare);
+    let api = user_clone(&w, "work/api", "git@github.com:clientorg/api.git");
+    seed_ledger(&w, &[&api]);
     let q = FakeQmd::default();
     let first = cli_with(&w, &q, &[]);
-    assert_eq!(first.code, 3, "{}{}", first.out, first.err);
-    let reg_path = w.root.join("config/hubs/registry.json");
-    let hub_dir = PathBuf::from(&Registry::load(&reg_path).unwrap().entries[0].path);
-    let code_app = hub_dir.join("code").join("app");
-    assert!(!code_app.exists(), "a new link waits");
-    let col = collection_of(&w, 1);
-    // The hub is now held as well as having a pending link.
-    remotes[0].commit(&[(".claude/settings.json", "{}\n")]);
-    let oid1 = git_in(&remotes[0].work, &["rev-parse", "HEAD"]);
+    assert_eq!(first.code, 0, "{}{}", first.out, first.err);
+    // Bind `app` as `hub code add` would.
+    let col = collection_of(&w, 42);
+    let hubs = w.root.join("config/hubs");
+    let map_path = hubs.join(clones::FILE_NAME);
+    let mut map = CloneMap::load(&map_path).unwrap();
+    map.records
+        .retain(|r| r.path != clones::canonical_path(&app));
+    map.records
+        .push(record(RecordState::Bound, CLIENT_URL, &app, &col));
+    {
+        let lock = SyncLock::acquire(&hubs, now()).unwrap();
+        map.save(&lock, &map_path, now()).unwrap();
+    }
+    #[cfg(unix)]
+    let rec = GitRecorder::install(&w);
+    let r = cli_with(&w, &q, &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    let json = cli_with(&w, &q, &["--json"]);
+    assert_eq!(json.code, 0, "{}", json.out);
+    let last = last_run(&w);
+    let paths = [clones::canonical_path(&app), clones::canonical_path(&api)];
+    for text in [&r.out, &json.out, &last] {
+        for leak in ["clientorg", "secret", "work/app", "work/api", "cc-inert"] {
+            assert!(!text.contains(leak), "{leak} leaked: {text}");
+        }
+        for p in &paths {
+            assert!(!text.contains(p.as_str()), "path leaked: {text}");
+        }
+    }
+    assert!(r.out.contains(": bound at <restricted:"), "{}", r.out);
+    assert!(
+        r.out.contains(": candidate (count=1) at <restricted:"),
+        "{}",
+        r.out
+    );
+    assert!(
+        r.out
+            .contains("note: client_code_source_unused <restricted:"),
+        "{}",
+        r.out
+    );
+    let doc = loam::json::parse(&json.out).unwrap();
+    let rows = doc.get("code_repos").and_then(|v| v.as_array()).unwrap();
+    let statuses: BTreeSet<&str> = rows
+        .iter()
+        .filter_map(|row| row.get("status").and_then(|v| v.as_str()))
+        .collect();
+    assert_eq!(statuses, BTreeSet::from(["bound", "candidate"]));
+    assert!(doc.get("code").is_none() && doc.get("pending_links").is_none());
+    // `--verbose` shows the links and paths, never the credential.
+    let loud = cli_with(&w, &q, &["--verbose"]);
+    assert!(loud.out.contains(CLIENT_URL), "{}", loud.out);
+    assert!(loud.out.contains(paths[0].as_str()), "{}", loud.out);
+    assert!(!loud.out.contains("secret"), "{}", loud.out);
+    let reg = Registry::load(&hubs.join("registry.json")).unwrap();
+    assert!(!PathBuf::from(&reg.entries[0].path).join("code").exists());
+    #[cfg(unix)]
+    rec.assert_never_in(&[&app, &api]);
+}
+
+#[test]
+fn code_cli_unlisting_prints_the_released_note_once() {
+    let w = World::new();
+    cli_config(&w, &[ENG_SRC]);
+    let remotes = cli_forge(&w, &[(42, "hub-e")]);
+    remotes[0].commit(&[(".loam-hub.json", &marker_with(&[CLIENT_URL]))]);
+    let app = user_clone(&w, "work/app", CLIENT_URL);
+    let q = FakeQmd::default();
+    assert_eq!(cli_with(&w, &q, &[]).code, 0);
+    let col = collection_of(&w, 42);
+    let hubs = w.root.join("config/hubs");
+    let map_path = hubs.join(clones::FILE_NAME);
+    let mut map = CloneMap::load(&map_path).unwrap();
+    map.records
+        .push(record(RecordState::Bound, CLIENT_URL, &app, &col));
+    {
+        let lock = SyncLock::acquire(&hubs, now()).unwrap();
+        map.save(&lock, &map_path, now()).unwrap();
+    }
+    remotes[0].commit(&[(".loam-hub.json", &marker_with(&[]))]);
     let held = cli_with(&w, &q, &[]);
+    assert_eq!(held.code, 3, "{}", held.out);
     assert!(
-        held.out.contains(&format!("held_oid: {oid1}")),
+        held.out.contains("links removed: <restricted:"),
         "{}",
         held.out
     );
-    assert!(
-        held.out.contains(&format!("--accept {col}")),
+    let oid = held
+        .out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("held_oid: "))
+        .unwrap()
+        .to_owned();
+    let taken = cli_with(&w, &q, &["--accept", &format!("{col}@{oid}")]);
+    assert_eq!(taken.code, 0, "{}{}", taken.out, taken.err);
+    assert_eq!(
+        taken
+            .out
+            .matches("note: code_repo_released <restricted:")
+            .count(),
+        1,
         "{}",
-        held.out
+        taken.out
     );
+    assert!(!taken.out.contains("work/app"), "{}", taken.out);
+    let again = cli_with(&w, &q, &[]);
+    assert!(!again.out.contains("code_repo_released"), "{}", again.out);
+    assert!(
+        again.out.contains(": released at <restricted:"),
+        "{}",
+        again.out
+    );
+    assert!(app.join(".git").is_dir());
+}
 
-    // Direction 1: the hold accept takes the hold and NOT the link.
-    let hold = cli_with(&w, &q, &["--accept", &format!("{col}@{oid1}")]);
-    assert!(
-        hold.out.contains(&format!("held commit {oid1}")),
-        "{}",
-        hold.out
-    );
-    let reg = Registry::load(&reg_path).unwrap();
-    assert_eq!(reg.entries[0].state, State::Live, "{}", hold.out);
-    assert!(!code_app.exists(), "a hold accept must not clone links");
-    assert!(!reg.entries[0].pending_links.is_empty());
+// ------------------------------------------------------------- migration
 
-    // Direction 2: held again; the bare hub accept takes the links and NOT
-    // the hold, and says the hold needs its oid.
-    remotes[0].commit(&[(".claude/other.json", "{}\n")]);
-    let oid2 = git_in(&remotes[0].work, &["rev-parse", "HEAD"]);
-    cli_with(&w, &q, &[]);
-    let links = cli_with(&w, &q, &["--accept", &col]);
-    assert!(code_app.join(".git").exists(), "{}{}", links.out, links.err);
-    assert!(links.out.contains("accept_needs_oid"), "{}", links.out);
-    assert!(
-        links.out.contains(&format!("{col}@{oid2}")),
-        "{}",
-        links.out
+const OLD_URL: &str = "https://github.com/clientorg/old";
+
+/// The 1.3.1 registry entry contract, frozen from
+/// `git show cli-v1.3.1:cli/src/hub_sync/registry.rs`: every key an entry may
+/// carry, and the ones its parser requires.
+const V131_ENTRY_KEYS: [&str; 15] = [
+    "sources",
+    "forge_repo_id",
+    "remote_digest",
+    "tier",
+    "path",
+    "wiki_root",
+    "collection",
+    "state",
+    "pending_links",
+    "refusals",
+    "progress",
+    "held_oid",
+    "code_links",
+    "first_refusal_at",
+    "pruning",
+];
+const V131_REQUIRED: [&str; 11] = [
+    "sources",
+    "forge_repo_id",
+    "remote_digest",
+    "tier",
+    "path",
+    "wiki_root",
+    "collection",
+    "state",
+    "pending_links",
+    "refusals",
+    "progress",
+];
+
+/// A 1.3.x install: an engagement hub listing `app` and `old`, with a
+/// single-branch no-tags loam clone at `code/app`, a revoked dirty clone at
+/// `code/old`, a half-written `code/.tmp-api` holding a read-only pack file,
+/// a registry with `pending_links` and `code_links`, and the user's own
+/// clone of `app` bound.
+struct Legacy {
+    w: World,
+    q: FakeQmd,
+    col: String,
+    hub: PathBuf,
+    app: PathBuf,
+    old: PathBuf,
+    tmp: PathBuf,
+    mine: PathBuf,
+}
+
+/// A git repo built outside the hub, then moved into `code/<name>`.
+fn legacy_clone(w: &World, code: &std::path::Path, name: &str, origin: &str) -> PathBuf {
+    let build = w.root.join("legacy-build").join(name);
+    fs::create_dir_all(&build).unwrap();
+    git_in(&build, &["init", "-q", "-b", "main"]);
+    git_in(&build, &["remote", "add", "origin", origin]);
+    fs::write(build.join("README.md"), format!("{name}\n")).unwrap();
+    git_in(&build, &["add", "README.md"]);
+    git_in(&build, &["commit", "-q", "-m", "init"]);
+    let dir = code.join(name);
+    fs::rename(&build, &dir).unwrap();
+    dir
+}
+
+fn legacy_world() -> Legacy {
+    let w = World::new();
+    cli_config(&w, &[ENG_SRC]);
+    let remotes = cli_forge(&w, &[(42, "hub-e")]);
+    remotes[0].commit(&[(".loam-hub.json", &marker_with(&[CLIENT_URL, OLD_URL]))]);
+    let q = FakeQmd::default();
+    let first = cli_with(&w, &q, &[]);
+    assert_eq!(first.code, 0, "{}{}", first.out, first.err);
+    let col = collection_of(&w, 42);
+    let hubs = w.root.join("config/hubs");
+    let reg_path = hubs.join("registry.json");
+    let hub = PathBuf::from(&Registry::load(&reg_path).unwrap().entries[0].path);
+    // 1.3.x ignored `code/` through the hub's info/exclude.
+    let exclude = hub.join(".git/info/exclude");
+    let mut text = fs::read_to_string(&exclude).unwrap_or_default();
+    text.push_str("/code/\n");
+    fs::write(&exclude, text).unwrap();
+    let code = hub.join("code");
+    fs::create_dir_all(&code).unwrap();
+    let app = legacy_clone(&w, &code, "app", &format!("{CLIENT_URL}.git"));
+    git_in(
+        &app,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/main:refs/remotes/origin/main",
+        ],
     );
-    assert!(!links.out.contains("held commit"), "{}", links.out);
+    git_in(&app, &["config", "remote.origin.tagOpt", "--no-tags"]);
+    let old = legacy_clone(&w, &code, "old", &format!("{OLD_URL}.git"));
+    fs::write(old.join("wip.txt"), "unsaved work\n").unwrap();
+    let tmp = code.join(".tmp-api");
+    let pack_dir = tmp.join(".git/objects/pack");
+    fs::create_dir_all(&pack_dir).unwrap();
+    let pack = pack_dir.join("pack-1.pack");
+    fs::write(&pack, b"PACK").unwrap();
+    let mut perms = fs::metadata(&pack).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&pack, perms).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&pack_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    // The user's own clone, bound; a 1.3.x registry beside it.
+    let mine = user_clone(&w, "work/app", CLIENT_URL);
+    let map_path = hubs.join(clones::FILE_NAME);
+    let mut map = CloneMap {
+        records: vec![record(RecordState::Bound, CLIENT_URL, &mine, &col)],
+        ..CloneMap::default()
+    };
+    {
+        let lock = SyncLock::acquire(&hubs, now()).unwrap();
+        map.save(&lock, &map_path, now()).unwrap();
+    }
+    let text = fs::read_to_string(&reg_path).unwrap();
+    let v13 = text.replacen(
+        "\"pending_links\":[]",
+        &format!(
+            "\"pending_links\":[\"{CLIENT_URL}\"],\"code_links\":[{{\"url\":\"{OLD_URL}.git\",\
+             \"dir\":\"old\",\"refusals\":2,\"revoked\":true,\"first_refusal_at\":\"\"}}]"
+        ),
+        1,
+    );
+    assert_ne!(v13, text, "the registry did not carry `pending_links`");
+    fs::write(&reg_path, v13).unwrap();
+    // A session in the revoked clone must never make it a candidate.
+    seed_ledger(&w, &[&old]);
+    Legacy {
+        w,
+        q,
+        col,
+        hub,
+        app,
+        old,
+        tmp,
+        mine,
+    }
+}
+
+impl Drop for Legacy {
+    /// A pack dir left read-only (the delete did not run) would leak the
+    /// fixture root.
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let pack = self.tmp.join(".git/objects/pack");
+            let _ = fs::set_permissions(pack, fs::Permissions::from_mode(0o755));
+        }
+    }
+}
+
+fn one_time_notes(out: &str) -> Vec<&str> {
+    out.lines()
+        .filter(|l| {
+            [
+                "note: legacy_clone ",
+                "note: legacy_clone_limited ",
+                "note: runtime_repoint",
+                "note: code_repo_released ",
+            ]
+            .iter()
+            .any(|n| l.trim_start().starts_with(n))
+        })
+        .collect()
+}
+
+/// The end state every completed migration reaches.
+fn assert_migrated(l: &Legacy) {
+    let hubs = l.w.root.join("config/hubs");
+    let reg_path = hubs.join("registry.json");
+    let text = fs::read_to_string(&reg_path).unwrap();
+    let doc = loam::json::parse(&text).unwrap();
+    assert_eq!(doc.get("schema").and_then(|v| v.as_str()), Some("1"));
+    for entry in doc.get("entries").and_then(|v| v.as_array()).unwrap() {
+        let loam::json::Value::Object(pairs) = entry else {
+            panic!("entry is not an object")
+        };
+        for (k, _) in pairs {
+            assert!(V131_ENTRY_KEYS.contains(&k.as_str()), "1.3.1 refuses {k}");
+        }
+        for k in V131_REQUIRED {
+            assert!(entry.get(k).is_some(), "1.3.1 needs {k}");
+        }
+        assert_eq!(
+            entry.get("pending_links").and_then(|v| v.as_array()),
+            Some(&[][..])
+        );
+        assert!(entry.get("code_links").is_none(), "{text}");
+    }
     let reg = Registry::load(&reg_path).unwrap();
-    assert_eq!(reg.entries[0].state, State::Held);
-    assert_eq!(reg.entries[0].held_oid, oid2);
+    let map = CloneMap::load(&hubs.join(clones::FILE_NAME)).unwrap();
+    assert!(!engagement::migration_pending(&reg, &map));
+    let hub = &map.hubs[&l.col];
+    assert!(hub.migrated);
+    assert_eq!(hub.legacy_notes_shown, ["app"]);
+    assert!(map.notes_shown.iter().any(|n| n == "runtime_repoint"));
+    let old_path = clones::canonical_path(&l.old);
+    let app_path = clones::canonical_path(&l.app);
+    let of_old: Vec<&Record> = map.records.iter().filter(|r| r.path == old_path).collect();
+    assert_eq!(of_old.len(), 1, "{:?}", map.records);
+    assert_eq!(of_old[0].state, RecordState::Released);
+    assert_eq!(of_old[0].bound_by, BoundBy::Migration);
+    assert_eq!(of_old[0].key, repo_key::canonicalize(OLD_URL).unwrap());
+    assert!(map.records.iter().all(|r| r.path != app_path));
+    let mine: Vec<&Record> = map
+        .records
+        .iter()
+        .filter(|r| r.state == RecordState::Bound)
+        .collect();
+    assert_eq!(mine.len(), 1);
+    assert_eq!(mine[0].path, clones::canonical_path(&l.mine));
+    assert!(!l.tmp.exists());
+    assert!(l.app.join(".git").is_dir() && l.old.join("wip.txt").is_file());
+}
+
+#[test]
+fn migration_upgrade_from_1_3_x_reports_once_and_deletes_only_tmp() {
+    let l = legacy_world();
+    let hubs = l.w.root.join("config/hubs");
+    {
+        let reg = Registry::load(&hubs.join("registry.json")).unwrap();
+        let map = CloneMap::load(&hubs.join(clones::FILE_NAME)).unwrap();
+        assert!(engagement::migration_pending(&reg, &map));
+    }
+    let (app_before, old_before) = (snapshot(&l.app), snapshot(&l.old));
+    let r = cli_with(&l.w, &l.q, &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    let notes = one_time_notes(&r.out);
+    let count = |p: &str| {
+        notes
+            .iter()
+            .filter(|l| l.trim_start().starts_with(p))
+            .count()
+    };
+    assert_eq!(count("note: legacy_clone "), 1, "{}", r.out);
+    assert_eq!(count("note: legacy_clone_limited "), 1, "{}", r.out);
+    assert_eq!(count("note: runtime_repoint"), 1, "{}", r.out);
+    assert_eq!(count("note: code_repo_released "), 1, "{}", r.out);
+    assert!(
+        r.out.contains("git remote set-branches origin '*'"),
+        "{}",
+        r.out
+    );
+    for leak in ["clientorg", "code/app", "code/old", ".tmp-api"] {
+        assert!(!r.out.contains(leak), "{leak} leaked: {}", r.out);
+    }
+    assert!(!last_run(&l.w).contains("clientorg"));
+    assert_eq!(snapshot(&l.app), app_before);
+    assert_eq!(snapshot(&l.old), old_before);
+    assert_migrated(&l);
+    assert!(l.hub.join("code").is_dir());
+    // `code/old` stays released and is never proposed, even with a session
+    // there and its repo still listed.
+    let again = cli_with(&l.w, &l.q, &[]);
+    assert_eq!(again.code, 0, "{}{}", again.out, again.err);
+    assert!(one_time_notes(&again.out).is_empty(), "{}", again.out);
+    assert!(!again.out.contains("candidate"), "{}", again.out);
+    assert_migrated(&l);
+    let loud = cli_with(&l.w, &l.q, &["--verbose"]);
+    assert!(one_time_notes(&loud.out).is_empty(), "{}", loud.out);
+    // A 1.3.1 binary run afterwards re-pends the links; the next run of this
+    // runtime re-migrates silently.
+    let reg_path = hubs.join("registry.json");
+    let text = fs::read_to_string(&reg_path).unwrap();
+    let repended = text.replacen(
+        "\"pending_links\":[]",
+        &format!("\"pending_links\":[\"{CLIENT_URL}\"]"),
+        1,
+    );
+    assert_ne!(repended, text);
+    fs::write(&reg_path, repended).unwrap();
+    let after = cli_with(&l.w, &l.q, &[]);
+    assert_eq!(after.code, 0, "{}{}", after.out, after.err);
+    assert!(one_time_notes(&after.out).is_empty(), "{}", after.out);
+    assert_migrated(&l);
+}
+
+#[test]
+fn migration_a_run_killed_between_the_map_and_the_registry_completes_on_rerun() {
+    let l = legacy_world();
+    let hubs = l.w.root.join("config/hubs");
+    let reg_path = hubs.join("registry.json");
+    let map_path = hubs.join(clones::FILE_NAME);
+    // Step 1 landed (the clone map, notes marked shown); the `.tmp-*` delete
+    // and the registry rewrite did not.
+    let reg = Registry::load(&reg_path).unwrap();
+    let mut map = CloneMap::load(&map_path).unwrap();
+    let step1 = engagement::migrate_map(&l.w.root.join("clones"), &reg, &mut map);
+    assert_eq!(step1.legacy.len(), 1);
+    {
+        let lock = SyncLock::acquire(&hubs, now()).unwrap();
+        map.save(&lock, &map_path, now()).unwrap();
+    }
+    assert!(l.tmp.exists());
+    assert!(engagement::migration_pending(&reg, &map));
+    let r = cli_with(&l.w, &l.q, &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    let notes = one_time_notes(&r.out);
+    assert!(
+        notes.iter().all(|n| n.contains("code_repo_released")),
+        "{}",
+        r.out
+    );
+    assert_migrated(&l);
+}
+
+#[test]
+fn migration_waits_for_a_readable_clone_map_and_keeps_revoked_records() {
+    let l = legacy_world();
+    let hubs = l.w.root.join("config/hubs");
+    fs::write(hubs.join(clones::FILE_NAME), "{\"schema\":\"9\"}").unwrap();
+    let r = cli_with(&l.w, &l.q, &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(r.out.contains("code_clones_unreadable"), "{}", r.out);
+    assert!(one_time_notes(&r.out).is_empty(), "{}", r.out);
+    assert!(l.tmp.exists());
+    let text = fs::read_to_string(hubs.join("registry.json")).unwrap();
+    assert!(text.contains("\"code_links\":[{"), "{text}");
+}
+
+#[test]
+fn migration_clears_tmp_from_a_hub_revoked_before_the_upgrade() {
+    // A 1.3.x hub revoked and awaiting `--prune`: its `code/.tmp-*` would
+    // block the prune as a nested clone forever, so it goes too; its
+    // `code/<dir>` clones stay byte-identical and are never reported.
+    let l = legacy_world();
+    let hubs = l.w.root.join("config/hubs");
+    let reg_path = hubs.join("registry.json");
+    let map_path = hubs.join(clones::FILE_NAME);
+    let mut reg = Registry::load(&reg_path).unwrap();
+    reg.entries[0].state = State::Revoked;
+    let mut map = CloneMap::load(&map_path).unwrap();
+    let (app_before, old_before) = (snapshot(&l.app), snapshot(&l.old));
+    let lock = SyncLock::acquire(&hubs, now()).unwrap();
+    let m = engagement::migrate(
+        &l.w.root.join("clones"),
+        &lock,
+        &mut reg,
+        &reg_path,
+        &mut map,
+        &map_path,
+        now(),
+    )
+    .unwrap();
+    assert!(!l.tmp.exists());
+    assert_eq!(m.tmp_removed.len(), 1);
+    assert!(m.tmp_failed.is_empty());
+    assert!(m.legacy.is_empty());
+    assert!(m.runtime_repoint);
+    assert_eq!(snapshot(&l.app), app_before);
+    assert_eq!(snapshot(&l.old), old_before);
+    assert!(!map.hubs.contains_key(&l.col));
+    let back = Registry::load(&reg_path).unwrap();
+    assert!(back.entries[0].pending_links.is_empty() && back.entries[0].code_links.is_empty());
+    // Idempotent: a second pass finds nothing to do.
+    let again = engagement::migrate(
+        &l.w.root.join("clones"),
+        &lock,
+        &mut reg,
+        &reg_path,
+        &mut map,
+        &map_path,
+        now(),
+    )
+    .unwrap();
+    assert_eq!(again, engagement::Migration::default());
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_never_deletes_through_a_symlink() {
+    let l = legacy_world();
+    let outside = l.w.root.join("outside");
+    let victim = outside.join(".tmp-victim");
+    fs::create_dir_all(&victim).unwrap();
+    fs::write(victim.join("keep"), "keep\n").unwrap();
+    std::os::unix::fs::symlink(&victim, l.hub.join("code/.tmp-link")).unwrap();
+    let r = cli_with(&l.w, &l.q, &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(victim.join("keep").is_file());
+    assert!(!l.tmp.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_never_enters_a_symlinked_code_dir() {
+    use std::os::unix::fs::PermissionsExt;
+    let l = legacy_world();
+    let code = l.hub.join("code");
+    let real = l.w.root.join("elsewhere");
+    fs::rename(&code, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &code).unwrap();
+    let r = cli_with(&l.w, &l.q, &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(real.join(".tmp-api").is_dir());
+    assert!(!r.out.contains("note: legacy_clone "), "{}", r.out);
+    let _ = fs::set_permissions(
+        real.join(".tmp-api/.git/objects/pack"),
+        fs::Permissions::from_mode(0o755),
+    );
+}
+
+// ------------------------------------------------------------- hub code
+
+/// `loam hub code ...` in process, against the World's pinned config dir.
+fn hub_code(argv: &[&str]) -> Ran {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code =
+        loam::hub_sync::code_cli::execute(argv.iter().map(|a| (*a).to_owned()), &mut out, &mut err);
+    Ran {
+        code,
+        out: String::from_utf8_lossy(&out).into_owned(),
+        err: String::from_utf8_lossy(&err).into_owned(),
+    }
+}
+
+fn path_arg(p: &std::path::Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+/// An engagement hub (`hub-e`, id 42) listing `urls`, synced once so the
+/// clone map carries its list; `extra` hubs list the same urls too.
+struct CodeWorld {
+    w: World,
+    q: FakeQmd,
+    col: String,
+    hub: PathBuf,
+    _remotes: Vec<Remote>,
+}
+
+fn code_world(urls: &[&str], extra: &[(u32, &str)]) -> CodeWorld {
+    let w = World::new();
+    cli_config(&w, &[ENG_SRC]);
+    let mut hubs = vec![(42, "hub-e")];
+    hubs.extend_from_slice(extra);
+    let remotes = cli_forge(&w, &hubs);
+    for r in &remotes {
+        r.commit(&[(".loam-hub.json", &marker_with(urls))]);
+    }
+    let q = FakeQmd::default();
+    let first = cli_with(&w, &q, &[]);
+    assert_eq!(first.code, 0, "{}{}", first.out, first.err);
+    let col = collection_of(&w, 42);
+    let reg = Registry::load(&w.root.join("config/hubs/registry.json")).unwrap();
+    let hub = PathBuf::from(
+        &reg.entries
+            .iter()
+            .find(|e| e.collection == col)
+            .unwrap()
+            .path,
+    );
+    CodeWorld {
+        w,
+        q,
+        col,
+        hub,
+        _remotes: remotes,
+    }
+}
+
+fn clone_map(w: &World) -> CloneMap {
+    CloneMap::load(&w.root.join("config/hubs").join(clones::FILE_NAME)).unwrap()
+}
+
+fn bound(w: &World) -> Vec<Record> {
+    clone_map(w)
+        .records
+        .into_iter()
+        .filter(|r| r.state == RecordState::Bound)
+        .collect()
+}
+
+#[test]
+fn hub_code_add_binds_an_exact_match_and_list_redacts_unless_verbose() {
+    let c = code_world(&[CLIENT_URL], &[]);
+    let app = user_clone(
+        &c.w,
+        "work/app",
+        "https://user:secret@github.com/clientorg/app.git",
+    );
+    // A subdirectory binds its toplevel.
+    fs::create_dir_all(app.join("src")).unwrap();
+    let r = hub_code(&["add", &path_arg(&app.join("src"))]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    let b = bound(&c.w);
+    assert_eq!(b.len(), 1, "{b:?}");
+    assert_eq!(b[0].path, clones::canonical_path(&app));
+    assert_eq!(b[0].collection, c.col);
+    assert_eq!(b[0].bound_by, BoundBy::Add);
+    assert_eq!(b[0].matched, MatchKind::Exact);
+    assert_eq!(b[0].remote_name, "origin");
+    assert!(chrono::DateTime::parse_from_rfc3339(&b[0].bound_at).is_ok());
+    assert_eq!(b[0].key, repo_key::canonicalize(CLIENT_URL).unwrap());
+    // Adding again is idempotent: still one record.
+    assert_eq!(hub_code(&["add", &path_arg(&app)]).code, 0);
+    assert_eq!(bound(&c.w).len(), 1);
+
+    let path = clones::canonical_path(&app);
+    let text = hub_code(&["list"]);
+    let json = hub_code(&["list", "--json"]);
+    for r in [&r, &text, &json] {
+        assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+        for leak in [
+            "clientorg",
+            "secret",
+            "work/app",
+            "work\\app",
+            path.as_str(),
+        ] {
+            assert!(!r.out.contains(leak), "{leak} leaked: {}", r.out);
+            assert!(!r.err.contains(leak), "{leak} leaked: {}", r.err);
+        }
+    }
+    assert!(text.out.contains("bound "), "{}", text.out);
+    assert!(text.out.contains("<restricted:"), "{}", text.out);
+    let doc = loam::json::parse(&json.out).unwrap();
+    assert_eq!(
+        doc.get("migration_pending"),
+        Some(&loam::json::Value::Bool(false))
+    );
+    let rows = doc.get("records").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get("state").and_then(|v| v.as_str()), Some("bound"));
+    assert_eq!(
+        rows[0].get("bound_by").and_then(|v| v.as_str()),
+        Some("add")
+    );
+    let loud = hub_code(&["list", "--verbose"]);
+    assert!(loud.out.contains(CLIENT_URL), "{}", loud.out);
+    assert!(loud.out.contains(path.as_str()), "{}", loud.out);
+    assert!(!loud.out.contains("secret"), "{}", loud.out);
+    let loud_json = hub_code(&["list", "--json", "--verbose"]);
+    assert!(loud_json.out.contains(CLIENT_URL), "{}", loud_json.out);
+    // The clone itself is untouched.
+    assert!(app.join(".git").is_dir() && app.join("README.md").is_file());
+}
+
+#[test]
+fn hub_code_add_refuses_non_git_loam_hub_tree_config_dir_and_no_match() {
+    let c = code_world(&[CLIENT_URL], &[]);
+    let plain = c.w.root.join("home/plain");
+    fs::create_dir_all(&plain).unwrap();
+    let r = hub_code(&["add", &path_arg(&plain)]);
+    assert_eq!(r.code, 1, "{}{}", r.out, r.err);
+    assert!(r.err.contains("code_clone_not_git"), "{}", r.err);
+
+    let loamy = user_clone(&c.w, "work/loamy", CLIENT_URL);
+    fs::create_dir_all(loamy.join("wiki")).unwrap();
+    fs::write(loamy.join("wiki/index.md"), "# Index\n").unwrap();
+    let r = hub_code(&["add", &path_arg(&loamy)]);
+    assert_eq!(r.code, 1, "{}{}", r.out, r.err);
+    assert!(r.err.contains("code_clone_is_loam"), "{}", r.err);
+
+    for p in [c.hub.clone(), c.hub.join("wiki"), c.w.root.join("config")] {
+        let r = hub_code(&["add", &path_arg(&p)]);
+        assert_eq!(r.code, 1, "{}: {}{}", p.display(), r.out, r.err);
+        assert!(r.err.contains("code_clone_path_refused"), "{}", r.err);
+    }
+
+    let other = user_clone(&c.w, "work/other", "https://github.com/clientorg/other");
+    let r = hub_code(&["add", &path_arg(&other)]);
+    assert_eq!(r.code, 3, "{}{}", r.out, r.err);
+    assert!(r.err.contains("code_clone_no_match"), "{}", r.err);
+    // A `--link` no live engagement hub lists binds nothing either.
+    let r = hub_code(&[
+        "add",
+        &path_arg(&other),
+        "--link",
+        "https://github.com/clientorg/other",
+    ]);
+    assert_eq!(r.code, 3, "{}{}", r.out, r.err);
+    assert!(r.err.contains("code_clone_no_match"), "{}", r.err);
+    // A malformed `--link` is refused by the marker link shape rule.
+    let r = hub_code(&[
+        "add",
+        &path_arg(&other),
+        "--link",
+        "https://github.com/clientorg/app/tree/main",
+    ]);
+    assert_eq!(r.code, 1, "{}{}", r.out, r.err);
+    assert!(r.err.contains("code_link_malformed"), "{}", r.err);
+    assert!(!r.err.contains("clientorg"), "{}", r.err);
+    assert!(clone_map(&c.w)
+        .records
+        .iter()
+        .all(|r| r.state != RecordState::Bound));
+}
+
+#[test]
+fn hub_code_add_accepts_hub_code_dir_one_level_deep() {
+    let c = code_world(&[CLIENT_URL], &[]);
+    let code = c.hub.join("code");
+    fs::create_dir_all(&code).unwrap();
+    let app = legacy_clone(&c.w, &code, "app", CLIENT_URL);
+    let r = hub_code(&["add", &path_arg(&app)]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert_eq!(bound(&c.w)[0].path, clones::canonical_path(&app));
+    // Two levels deep is refused.
+    let deep = code.join("app/nested");
+    fs::create_dir_all(&deep).unwrap();
+    let nested = legacy_clone(&c.w, &deep, "x", CLIENT_URL);
+    let r = hub_code(&["add", &path_arg(&nested)]);
+    assert_eq!(r.code, 1, "{}{}", r.out, r.err);
+    assert!(r.err.contains("code_clone_path_refused"), "{}", r.err);
+}
+
+#[cfg(unix)]
+#[test]
+fn hub_code_add_refuses_a_symlinked_hub_code_dir() {
+    let c = code_world(&[CLIENT_URL], &[]);
+    let real = user_clone(&c.w, "work/app", CLIENT_URL);
+    let code = c.hub.join("code");
+    fs::create_dir_all(&code).unwrap();
+    let link = code.join("app");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let r = hub_code(&["add", &path_arg(&link)]);
+    assert_eq!(r.code, 1, "{}{}", r.out, r.err);
+    assert!(r.err.contains("code_clone_path_refused"), "{}", r.err);
+    assert!(bound(&c.w).is_empty());
+}
+
+#[test]
+fn hub_code_add_and_remove_exit_6_while_a_sync_holds_the_lock() {
+    let c = code_world(&[CLIENT_URL], &[]);
+    let app = user_clone(&c.w, "work/app", CLIENT_URL);
+    let before = fs::read_to_string(c.w.root.join("config/hubs").join(clones::FILE_NAME)).unwrap();
+    {
+        let _held = SyncLock::acquire(&c.w.root.join("config/hubs"), now()).unwrap();
+        let app = path_arg(&app);
+        for argv in [["add", app.as_str()], ["remove", app.as_str()]] {
+            let r = hub_code(&argv);
+            assert_eq!(r.code, 6, "{argv:?}: {}{}", r.out, r.err);
+            assert!(r.err.contains("hub_sync_lock_busy"), "{}", r.err);
+        }
+        // `list` is lock-free.
+        assert_eq!(hub_code(&["list"]).code, 0);
+    }
+    let after = fs::read_to_string(c.w.root.join("config/hubs").join(clones::FILE_NAME)).unwrap();
+    assert_eq!(before, after);
+}
+
+#[test]
+fn hub_code_ssh_alias_binds_path_only_or_through_link() {
+    let c = code_world(&[CLIENT_URL, API_URL], &[]);
+    // A per-account host alias with the listed path: a path-only match.
+    let app = user_clone(&c.w, "work/app", "git@github-work:clientorg/app.git");
+    let r = hub_code(&["add", &path_arg(&app)]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    // An alias whose path matches nothing listed needs `--link`.
+    let api = user_clone(&c.w, "work/api", "git@work-alias:mirror/api-fork.git");
+    let r = hub_code(&["add", &path_arg(&api)]);
+    assert_eq!(r.code, 3, "{}{}", r.out, r.err);
+    let r = hub_code(&["add", &path_arg(&api), "--link", API_URL]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    let b = bound(&c.w);
+    let of = |p: &std::path::Path| {
+        b.iter()
+            .find(|r| r.path == clones::canonical_path(p))
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(of(&app).matched, MatchKind::PathOnly);
+    assert_eq!(of(&app).key, repo_key::canonicalize(CLIENT_URL).unwrap());
+    assert_eq!(of(&api).matched, MatchKind::Link);
+    assert_eq!(of(&api).remote_name, "");
+    assert_eq!(of(&api).key, repo_key::canonicalize(API_URL).unwrap());
+}
+
+#[test]
+fn hub_code_two_listing_hubs_are_ambiguous_until_hub_pins_one() {
+    let c = code_world(&[CLIENT_URL], &[(43, "hub-f")]);
+    let other = collection_of(&c.w, 43);
+    let app = user_clone(&c.w, "work/app", CLIENT_URL);
+    let r = hub_code(&["add", &path_arg(&app)]);
+    assert_eq!(r.code, 3, "{}{}", r.out, r.err);
+    assert!(r.err.contains("code_clone_ambiguous"), "{}", r.err);
+    assert!(
+        r.err.contains(&c.col) && r.err.contains(&other),
+        "{}",
+        r.err
+    );
+    assert!(bound(&c.w).is_empty());
+    let r = hub_code(&["add", &path_arg(&app), "--hub", "hub-nope"]);
+    assert_eq!(r.code, 3, "{}{}", r.out, r.err);
+    assert!(r.err.contains("code_clone_no_match"), "{}", r.err);
+    let r = hub_code(&["add", &path_arg(&app), "--hub", &other]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    let b = bound(&c.w);
+    assert_eq!(b.len(), 1);
+    assert_eq!(b[0].collection, other);
+}
+
+#[test]
+fn hub_code_remove_deletes_only_the_record() {
+    let c = code_world(&[CLIENT_URL], &[]);
+    let app = user_clone(&c.w, "work/app", CLIENT_URL);
+    assert_eq!(hub_code(&["add", &path_arg(&app)]).code, 0);
+    assert_eq!(bound(&c.w).len(), 1);
+    let r = hub_code(&["remove", &path_arg(&app)]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(clone_map(&c.w).records.is_empty());
+    assert!(app.join(".git").is_dir() && app.join("README.md").is_file());
+    // The listed repos survive; a second remove finds nothing.
+    assert!(!clone_map(&c.w).hubs[&c.col].listed.is_empty());
+    let r = hub_code(&["remove", &path_arg(&app)]);
+    assert_eq!(r.code, 1, "{}{}", r.out, r.err);
+    assert!(r.err.contains("code_clone_not_recorded"), "{}", r.err);
+    // A record whose clone is gone is still removable by its path.
+    assert_eq!(hub_code(&["add", &path_arg(&app)]).code, 0);
+    fs::remove_dir_all(&app).unwrap();
+    assert_eq!(hub_code(&["remove", &path_arg(&app)]).code, 0);
+    assert!(clone_map(&c.w).records.is_empty());
+    // Sync never re-binds it.
+    assert_eq!(cli_with(&c.w, &c.q, &[]).code, 0);
+    assert!(bound(&c.w).is_empty());
+}
+
+#[test]
+fn hub_code_list_reports_migration_pending_and_add_remove_refuse() {
+    let l = legacy_world();
+    let hubs = l.w.root.join("config/hubs");
+    let map_before = fs::read_to_string(hubs.join(clones::FILE_NAME)).unwrap();
+    let reg_before = fs::read_to_string(hubs.join("registry.json")).unwrap();
+    let list = hub_code(&["list"]);
+    assert_eq!(list.code, 0, "{}{}", list.out, list.err);
+    assert!(
+        list.out.contains("migration_pending: run hub sync"),
+        "{}",
+        list.out
+    );
+    let json = hub_code(&["list", "--json"]);
+    let doc = loam::json::parse(&json.out).unwrap();
+    assert_eq!(
+        doc.get("migration_pending"),
+        Some(&loam::json::Value::Bool(true))
+    );
+    let other = user_clone(&l.w, "work/app2", CLIENT_URL);
+    for argv in [["add", &path_arg(&other)], ["remove", &path_arg(&l.mine)]] {
+        let r = hub_code(&argv);
+        assert_eq!(r.code, 3, "{argv:?}: {}{}", r.out, r.err);
+        assert!(
+            r.err.contains("migration_pending: run hub sync"),
+            "{}",
+            r.err
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(hubs.join(clones::FILE_NAME)).unwrap(),
+        map_before
+    );
+    assert_eq!(
+        fs::read_to_string(hubs.join("registry.json")).unwrap(),
+        reg_before
+    );
+    assert!(l.tmp.exists());
+    // After the sync migrates, add works.
+    assert_eq!(cli_with(&l.w, &l.q, &[]).code, 0);
+    let r = hub_code(&["add", &path_arg(&other)]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+}
+
+#[test]
+fn hub_code_usage_errors_exit_1() {
+    let _c = code_world(&[CLIENT_URL], &[]);
+    for argv in [
+        &[][..],
+        &["frob"][..],
+        &["add"][..],
+        &["add", "a", "b"][..],
+        &["add", "a", "--link"][..],
+        &["remove"][..],
+        &["list", "--bogus"][..],
+        &["list", "extra"][..],
+    ] {
+        let r = hub_code(argv);
+        assert_eq!(r.code, 1, "{argv:?}: {}{}", r.out, r.err);
+        assert!(r.err.contains("Usage: loam hub code"), "{}", r.err);
+    }
+}
+
+#[test]
+fn hub_code_binary_dispatches_through_loam_hub_code() {
+    let c = code_world(&[CLIENT_URL], &[]);
+    let app = user_clone(&c.w, "work/app", CLIENT_URL);
+    let out = loam_bin(&c.w, &["hub", "code", "add", &path_arg(&app)]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = loam_bin(&c.w, &["hub", "code", "list", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("\"state\":\"bound\""), "{text}");
+    assert!(!text.contains("clientorg"), "{text}");
+}
+
+#[cfg(windows)]
+#[test]
+fn hub_code_add_stores_a_verbatim_path_in_dos_compatible_form() {
+    let c = code_world(&[CLIENT_URL], &[]);
+    let app = user_clone(&c.w, "work/app", CLIENT_URL);
+    let verbatim = fs::canonicalize(&app).unwrap();
+    assert!(verbatim.to_string_lossy().starts_with(r"\\?\"));
+    let r = hub_code(&["add", &path_arg(&verbatim)]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    let b = bound(&c.w);
+    assert!(!b[0].path.starts_with(r"\\?\"), "{}", b[0].path);
+    assert_eq!(b[0].path, clones::canonical_path(&app));
+    // Removing by the plain spelling finds the same record.
+    let r = hub_code(&["remove", &path_arg(&app)]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(clone_map(&c.w).records.is_empty());
+}
+
+#[test]
+fn hub_code_add_repins_a_clone_instead_of_binding_it_twice() {
+    let c = code_world(&[CLIENT_URL], &[(43, "hub-f")]);
+    let other = collection_of(&c.w, 43);
+    let app = user_clone(&c.w, "work/app", CLIENT_URL);
+    assert_eq!(hub_code(&["add", &path_arg(&app), "--hub", &other]).code, 0);
+    // Re-pinning to the other hub replaces the binding: one clone, one target.
+    let r = hub_code(&["add", &path_arg(&app), "--hub", &c.col]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(r.out.contains("replaced 1"), "{}", r.out);
+    let all = clone_map(&c.w).records;
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0].collection, c.col);
+    assert_eq!(all[0].state, RecordState::Bound);
+}
+
+#[test]
+fn hub_code_remove_of_a_deleted_nested_clone_keeps_the_enclosing_record() {
+    let c = code_world(&[CLIENT_URL, API_URL], &[]);
+    let outer = user_clone(&c.w, "work/outer", CLIENT_URL);
+    let inner = user_clone(&c.w, "work/outer/inner", API_URL);
+    assert_eq!(hub_code(&["add", &path_arg(&outer)]).code, 0);
+    assert_eq!(hub_code(&["add", &path_arg(&inner)]).code, 0);
+    assert_eq!(bound(&c.w).len(), 2);
+    fs::remove_dir_all(&inner).unwrap();
+    let r = hub_code(&["remove", &path_arg(&inner)]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    let left = bound(&c.w);
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].path, clones::canonical_path(&outer));
+}
+
+#[test]
+fn hub_code_a_bound_clone_is_never_reproposed_for_another_listed_repo() {
+    let c = code_world(&[CLIENT_URL, API_URL], &[]);
+    // `origin` matches one listed repo, `upstream` another: the user binds
+    // the second one by `--link`.
+    let app = user_clone(&c.w, "work/app", CLIENT_URL);
+    git_in(&app, &["remote", "add", "upstream", API_URL]);
+    let r = hub_code(&["add", &path_arg(&app)]);
+    assert_eq!(r.code, 3, "{}{}", r.out, r.err);
+    assert!(r.err.contains("code_clone_ambiguous"), "{}", r.err);
+    assert_eq!(
+        hub_code(&["add", &path_arg(&app), "--link", API_URL]).code,
+        0
+    );
+    seed_ledger(&c.w, &[&app]);
+    assert_eq!(cli_with(&c.w, &c.q, &[]).code, 0);
+    let all = clone_map(&c.w).records;
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0].state, RecordState::Bound);
+    assert_eq!(all[0].key, repo_key::canonicalize(API_URL).unwrap());
 }

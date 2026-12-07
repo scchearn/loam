@@ -1,4 +1,4 @@
-//! `loam lint --only hub`: the gate rules HUB001-HUB008.
+//! `loam lint --only hub`: the gate rules HUB001-HUB009.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1145,4 +1145,219 @@ fn changed_from_keeps_stray_capture_when_only_records_are_deleted() {
         )),
         "{found:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// HUB009 hub-local-path
+// ---------------------------------------------------------------------------
+
+fn number(line: &str, key: &str) -> usize {
+    let marker = format!("\"{key}\":");
+    let start = line.find(&marker).unwrap() + marker.len();
+    let end = line[start..].find(|c: char| !c.is_ascii_digit()).unwrap();
+    line[start..start + end].parse().unwrap()
+}
+
+/// `(file, line, detail)` of every HUB009 finding, with `context` asserted
+/// empty on each.
+fn local_hits(output: &Output) -> Vec<(String, usize, String)> {
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| field(line, "rule") == "HUB009")
+        .map(|line| {
+            assert_eq!(field(line, "context"), "", "{line}");
+            assert!(line.contains("\"rule_names\":[\"HUB009\",\"hub-local-path\"]"));
+            (
+                field(line, "file"),
+                number(line, "line"),
+                field(line, "detail"),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn hub009_flags_each_home_path_form_once_with_redacted_detail() {
+    let hub = clean();
+    hub.write(
+        "wiki/topics/paths.md",
+        &format!(
+            "---\ntitle: Paths\nsource: /home/jdoe/front\n{}---\n\n# Paths\n\nSee /home/jdoe/work/app for it.\n/Users/jdoe/src\nC:\\Users\\jdoe\\src\nC:/Users/jdoe/src\n\"C:\\\\Users\\\\jdoe\\\\src\"\nfile:///home/jdoe/x\n**~/work/app**\n~/work/app\nInline `/home/jdoe/inline` code.\n\n```sh\ncd /Users/jdoe/fenced\n```\n<!-- d:\\users\\JDOE\\x -->\n",
+            stamp()
+        ),
+    );
+    hub.index(&["topics/alpha", "entities/beta", "topics/paths"]);
+    let output = hub.lint(&[]);
+    assert_eq!(output.status.code(), Some(2));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("jdoe"), "{stdout}");
+    assert!(!stdout.contains("JDOE"), "{stdout}");
+    let file = "wiki/topics/paths.md".to_owned();
+    let home = "/home/<user>";
+    let users = "/Users/<user>";
+    let drive = "C:\\\\Users\\\\<user>"; // JSON-escaped in the lint line
+    let tilde = "~/";
+    let want: Vec<(usize, &str)> = vec![
+        (3, home),
+        (14, home),
+        (15, users),
+        (16, drive),
+        (17, drive),
+        (18, drive),
+        (19, home),
+        (20, tilde),
+        (21, tilde),
+        (22, home),
+        (25, users),
+        (27, drive),
+    ];
+    let got = local_hits(&output);
+    let want: Vec<(String, usize, String)> = want
+        .into_iter()
+        .map(|(n, kind)| (file.clone(), n, format!("line {n}: {kind}")))
+        .collect();
+    assert_eq!(got, want, "{stdout}");
+}
+
+#[test]
+fn hub009_ignores_placeholders_system_and_service_homes_urls_and_words() {
+    let hub = clean();
+    hub.page(
+        "topics/exempt.md",
+        "Exempt",
+        "/home/<user>/\n/Users/$USER/\nC:\\Users\\%USERNAME%\\\n/home/{user}/x\n/Users/Shared/\n/home/runner/work/app\nC:\\Users\\runneradmin\\AppData\n/Users/runner/x\n/home/node/app\n/home/linuxbrew/.linuxbrew\n/home/ubuntu/x /home/vscode/x /home/codespace/x /home/gitpod/x /home/ec2-user/x\n/home/user/x /home/username/x /Users/Example/x\nC:\\Users\\Public\\x C:\\Users\\Default\\x C:\\Users\\Default User\\x C:\\Users\\All Users\\x\n~/.config/loam\n~/Library/Caches\nhttps://example.com/home/jdoe/x\n<https://example.com/home/jdoe/x>\nssh://host/home/jdoe/x\nhttps://example.com/x?p=/home/jdoe\nhomework and a/home/jdoe and x~/work\n/home/ alone, /Users/ alone, ~/ alone\n/HOME/jdoe is not the Linux form\n",
+    );
+    hub.index(&["topics/alpha", "entities/beta", "topics/exempt"]);
+    let output = hub.lint(&[]);
+    assert_eq!(
+        local_hits(&output),
+        vec![],
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
+fn hub009_skips_checkpoints_and_counts_crlf_and_non_ascii_lines() {
+    let hub = clean();
+    hub.write(
+        "wiki/checkpoints/2026-12-07.md",
+        "# Checkpoint\n\ncwd /home/jdoe/work/app\n",
+    );
+    hub.write(
+        "wiki/topics/crlf.md",
+        &format!(
+            "---\r\ntitle: Crlf\r\n{}---\r\n\r\n# Crlf\r\n\r\nnaïve café ✓ — déjà\r\nthen ~/work/app\r\n",
+            stamp().replace('\n', "\r\n")
+        ),
+    );
+    hub.index(&["topics/alpha", "entities/beta", "topics/crlf"]);
+    let output = hub.lint(&[]);
+    assert_eq!(
+        local_hits(&output),
+        vec![(
+            "wiki/topics/crlf.md".to_owned(),
+            14,
+            "line 14: ~/".to_owned()
+        )],
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn hub009_alone_fails_the_gate() {
+    let hub = clean();
+    hub.page("topics/alpha.md", "Alpha", "Built in /home/jdoe/src.");
+    let output = hub.lint(&[]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(only_rule(&findings(&output), "HUB009"));
+}
+
+#[test]
+fn hub009_changed_from_drops_an_unchanged_red_page_and_keeps_a_changed_one() {
+    let hub = clean();
+    hub.page("topics/alpha.md", "Alpha", "Built in /home/jdoe/src.");
+    hub.index(&["topics/alpha", "entities/beta", "topics/new"]);
+    hub.write(".gitignore", ".config/\n.gitconfig-empty\n");
+    git(&hub.0, &["init", "-q", "-b", "main"]);
+    commit_all(&hub, "base");
+    assert_eq!(hub.lint(&[]).status.code(), Some(2));
+
+    hub.page("topics/new.md", "New", "clean");
+    commit_all(&hub, "clean change");
+    let output = hub.lint(&["--changed-from", "HEAD~1"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    hub.page("topics/new.md", "New", "now with ~/work/app");
+    commit_all(&hub, "red change");
+    let output = hub.lint(&["--changed-from", "HEAD~1"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        local_hits(&output),
+        vec![(
+            "wiki/topics/new.md".to_owned(),
+            13,
+            "line 13: ~/".to_owned()
+        )]
+    );
+}
+
+fn scan_paths(dir: &Path, files: &[&str]) -> Output {
+    let binary = std::env::var("CARGO_BIN_EXE_loam").unwrap();
+    Command::new(binary)
+        .args(["hub", "scan-paths"])
+        .args(files)
+        .current_dir(dir)
+        .env("LOAM_CONFIG_DIR", dir.join(".config"))
+        .env("LOAM_WORKSPACES", "off")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn hub_scan_paths_exits_0_clean_1_finding_2_usage_or_unreadable() {
+    let hub = Hub::new();
+    hub.write(
+        "clean.txt",
+        "nothing personal ~/.config/loam /home/<user>\n",
+    );
+    hub.write(
+        "body.txt",
+        "PR body\r\nsee ~/work/app\nand C:/Users/jdoe/src\n",
+    );
+    hub.write("branch.txt", "loam/promote/topic-x\n");
+    fs::write(hub.0.join("binary.txt"), [0xff, 0xfe, 0x00]).unwrap();
+
+    let clean = scan_paths(&hub.0, &["clean.txt", "branch.txt"]);
+    assert_eq!(clean.status.code(), Some(0));
+    assert!(clean.stdout.is_empty());
+
+    let found = scan_paths(&hub.0, &["clean.txt", "body.txt"]);
+    assert_eq!(found.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&found.stdout);
+    let stderr = String::from_utf8_lossy(&found.stderr);
+    assert_eq!(
+        stdout,
+        "HUB009 body.txt:2 ~/\nHUB009 body.txt:3 C:\\Users\\<user>\n"
+    );
+    assert!(!stdout.contains("jdoe") && !stderr.contains("jdoe"));
+    assert!(!stdout.contains("work/app") && !stderr.contains("work/app"));
+    assert!(!stdout.contains("Usage:") && !stderr.contains("Usage:"));
+
+    let usage = scan_paths(&hub.0, &[]);
+    assert_eq!(usage.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&usage.stderr).contains("Usage:"));
+
+    for bad in ["missing.txt", "binary.txt"] {
+        let output = scan_paths(&hub.0, &["body.txt", bad]);
+        assert_eq!(output.status.code(), Some(2), "{bad}");
+        assert!(output.stdout.is_empty(), "{bad}");
+    }
 }

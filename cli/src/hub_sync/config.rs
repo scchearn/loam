@@ -152,6 +152,19 @@ pub struct HubConfig {
     pub synced_roots: Vec<String>,
 }
 
+impl HubConfig {
+    /// Ids of 1.3.x `role: client-code` sources. They still parse but are
+    /// inert: never listed, never token-minted (sync notes each one as
+    /// `client_code_source_unused <id>`).
+    pub fn client_code_source_ids(&self) -> Vec<&str> {
+        self.sources
+            .iter()
+            .filter(|s| s.role == Role::ClientCode)
+            .map(|s| s.id.as_str())
+            .collect()
+    }
+}
+
 const HUB_KEYS: [&str; 5] = ["sources", "clone_root", "synced_roots", "local", "org"];
 const SOURCE_KEYS: [&str; 9] = [
     "id",
@@ -822,6 +835,18 @@ mod tests {
 
     fn with(from: &str, to: &str) -> String {
         GOOD.replace(from, to)
+    }
+
+    #[test]
+    fn client_code_sources_still_load_and_are_named_as_unused() {
+        let code = r#"{"id":"cc","forge":"github","host":"github.com","scope":"clientorg","account":"carol","role":"client-code","match":"none","tier":"engagement","engagement":"acme-gh/hub-1"}"#;
+        let cfg = parse(&wrap(&format!("{GOOD},{code}"))).unwrap();
+        assert_eq!(cfg.sources.len(), 2);
+        assert_eq!(cfg.client_code_source_ids(), ["cc"]);
+        assert!(parse(&wrap(GOOD))
+            .unwrap()
+            .client_code_source_ids()
+            .is_empty());
     }
 
     #[test]

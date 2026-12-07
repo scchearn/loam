@@ -49,7 +49,7 @@ pub(crate) fn aggregate(workspace: &Path, fast: bool) -> String {
     // wiki gate and reported by both the full and the minimal aggregate.
     let hcom_ready = hcom_readiness();
     let Some(wiki_root) = resolve_wiki_root(workspace) else {
-        return minimal_state(hcom_ready);
+        return minimal_state(hcom_ready, &engagement_for(workspace));
     };
 
     let has_schema = wiki_root.join("SCHEMA.md").is_file();
@@ -102,6 +102,11 @@ pub(crate) fn aggregate(workspace: &Path, fast: bool) -> String {
         .as_ref()
         .map(|hub| format!(",\"hub_tier\":\"{}\"", hub.tier))
         .unwrap_or_default();
+    let code_repos_json = hub
+        .as_ref()
+        .and_then(|hub| hub.code_repos.as_ref())
+        .map(|repos| format!(",\"code_repos\":{}", repos.to_json()))
+        .unwrap_or_default();
     let latest_json = latest_checkpoint.unwrap_or_else(|| "null".to_owned());
     let recent_json = format!("[{}]", recent_checkpoints.join(","));
     let git_json = git_status
@@ -118,7 +123,7 @@ pub(crate) fn aggregate(workspace: &Path, fast: bool) -> String {
         .unwrap_or_default();
 
     format!(
-        "{{\"version\":\"{}\",\"wiki_root\":\"{}\",\"exists\":true,\"has_schema\":{},\"has_index\":{},\"has_log\":{},\"has_overview\":{},\"qmd_ready\":{},\"hcom_ready\":{},\"collection\":\"{}\"{},\"metadata_status\":\"{}\",\"metadata_path\":\"{}\",\"latest_checkpoint\":{},\"recent_checkpoints\":{},\"checkpoint_count\":{},\"git_status\":{},\"drift_count\":{},\"seals\":{},\"hints\":{}}}",
+        "{{\"version\":\"{}\",\"wiki_root\":\"{}\",\"exists\":true,\"has_schema\":{},\"has_index\":{},\"has_log\":{},\"has_overview\":{},\"qmd_ready\":{},\"hcom_ready\":{},\"collection\":\"{}\"{}{},\"metadata_status\":\"{}\",\"metadata_path\":\"{}\",\"latest_checkpoint\":{},\"recent_checkpoints\":{},\"checkpoint_count\":{},\"git_status\":{},\"drift_count\":{},\"seals\":{},\"hints\":{}}}",
         runtime_version(),
         json_escape(&wiki_root.display().to_string()),
         has_schema,
@@ -129,6 +134,7 @@ pub(crate) fn aggregate(workspace: &Path, fast: bool) -> String {
         hcom_ready,
         json_escape(&collection),
         hub_tier_json,
+        code_repos_json,
         json_escape(&metadata.status),
         metadata_path,
         latest_json,
@@ -146,6 +152,9 @@ struct HubBinding {
     collection: String,
     tier: &'static str,
     qmd_ready: bool,
+    /// A live engagement hub's listed repos (`code_repos`); `None` for any
+    /// other hub or when the clone map cannot be read.
+    code_repos: Option<crate::json::Value>,
 }
 
 /// One registry file read, no subprocess. An absent registry or no matching
@@ -181,12 +190,250 @@ fn hub_binding(wiki_root: &Path, hints: &mut Vec<String>) -> Option<HubBinding> 
             "{}".to_owned(),
         );
     }
+    let code_repos = crate::hub_sync::engagement::live_engagement(entry)
+        .then(|| code_repos(entry, hints))
+        .flatten();
     Some(HubBinding {
         collection: entry.collection.clone(),
         tier: entry.tier.name(),
         // Revoked keeps its entry (and collection) but is never ready.
         qmd_ready: entry.progress.indexed_embed && entry.state != State::Revoked,
+        code_repos,
     })
+}
+
+/// `code_repos` for a live engagement hub: every repo its committed list
+/// carries, in list order, with this machine's bound and candidate paths.
+/// One clone-map read plus one stat per path; no subprocess, no write.
+fn code_repos(
+    entry: &crate::hub_sync::registry::Entry,
+    hints: &mut Vec<String>,
+) -> Option<crate::json::Value> {
+    use crate::hub_sync::clones::{self, CloneMap, RecordState};
+    use crate::json::Value;
+    let map = match CloneMap::default_path().and_then(|path| CloneMap::load(&path)) {
+        Ok(map) => map,
+        Err(error) => {
+            add_hint(
+                hints,
+                "code_clones_unreadable",
+                "maintenance",
+                "info",
+                "The clone map is unreadable; this hub's code repos are not listed.",
+                None,
+                format!("{{\"code\":\"{}\"}}", error.code()),
+            );
+            return None;
+        }
+    };
+    let legacy_root = Path::new(&entry.path).join("code");
+    let listed = map
+        .hubs
+        .get(&entry.collection)
+        .map(|hub| hub.listed.as_slice())
+        .unwrap_or_default();
+    let repos = listed
+        .iter()
+        .map(|repo| {
+            let mut bound: Vec<_> = map
+                .records
+                .iter()
+                .filter(|r| {
+                    r.collection == entry.collection
+                        && r.key == repo.key
+                        && r.state == RecordState::Bound
+                })
+                .collect();
+            // Newest binding first; loam-made 1.3.x clones under `<hub>/code/` last.
+            bound.sort_by(|a, b| {
+                let legacy =
+                    |r: &&clones::Record| clones::is_within(Path::new(&r.path), &legacy_root);
+                legacy(a)
+                    .cmp(&legacy(b))
+                    .then_with(|| b.bound_at.cmp(&a.bound_at))
+            });
+            let candidates = map.records.iter().filter(|r| {
+                r.collection == entry.collection
+                    && r.key == repo.key
+                    && r.state == RecordState::Candidate
+            });
+            let paths: Vec<(String, &str, bool, bool)> = bound
+                .iter()
+                .copied()
+                .chain(candidates)
+                .map(|r| {
+                    let path = Path::new(&r.path);
+                    (
+                        r.path.clone(),
+                        r.state.name(),
+                        fs::metadata(path).is_ok(),
+                        clones::is_within(path, &legacy_root),
+                    )
+                })
+                .collect();
+            let status = match paths.first() {
+                None => "not_cloned",
+                Some((_, "candidate", _, _)) => "candidate",
+                Some(_)
+                    if paths
+                        .iter()
+                        .any(|(_, state, exists, _)| *state == "bound" && *exists) =>
+                {
+                    "bound"
+                }
+                Some(_) => "missing",
+            };
+            Value::Object(vec![
+                ("url".to_owned(), Value::String(repo.url.clone())),
+                ("status".to_owned(), Value::String(status.to_owned())),
+                (
+                    "paths".to_owned(),
+                    Value::Array(
+                        paths
+                            .into_iter()
+                            .map(|(path, state, exists, legacy)| {
+                                Value::Object(vec![
+                                    ("path".to_owned(), Value::String(path)),
+                                    ("state".to_owned(), Value::String(state.to_owned())),
+                                    ("exists".to_owned(), Value::Bool(exists)),
+                                    ("legacy".to_owned(), Value::Bool(legacy)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ])
+        })
+        .collect();
+    Some(Value::Array(repos))
+}
+
+/// What the clone map says about a session outside any loam.
+enum Engagement {
+    None,
+    /// Bound with `hub code add` to a live engagement hub.
+    Hub {
+        path: String,
+        wiki_root: String,
+        collection: String,
+        tier: &'static str,
+    },
+    /// Unbound; its remotes match one repo that one live engagement hub lists.
+    Candidate {
+        url: String,
+        collection: String,
+        toplevel: String,
+    },
+    /// Unbound; its remotes match several listed repos, or one repo several
+    /// hubs list. Nothing routes until the user pins one.
+    Ambiguous {
+        urls: Vec<String>,
+        collections: Vec<String>,
+        toplevel: String,
+    },
+}
+
+/// Reads the sync registry and the clone map, stats up to the work tree's
+/// toplevel and reads its git config file. Runs no subprocess and writes
+/// nothing. Anything unreadable is `Engagement::None` (the session falls back
+/// to the no-wiki state).
+fn engagement_for(workspace: &Path) -> Engagement {
+    use crate::hub_sync::clones::{self, CloneMap};
+    use crate::hub_sync::engagement::live_engagement;
+    use crate::hub_sync::registry::Registry;
+    let Ok(registry) = Registry::default_path().and_then(|path| Registry::load(&path)) else {
+        return Engagement::None;
+    };
+    // No live engagement hub on this machine: nothing to bind or propose, and
+    // the clone map is not even read.
+    if !registry.entries.iter().any(live_engagement) {
+        return Engagement::None;
+    }
+    let Ok(map) = CloneMap::default_path().and_then(|path| CloneMap::load(&path)) else {
+        return Engagement::None;
+    };
+    let canonical = clones::canonical_path(workspace);
+    if let Some(record) = map.binding_for(Path::new(&canonical)) {
+        // A binding whose hub is revoked or unregistered routes nothing; the
+        // next `hub sync` releases it.
+        return registry
+            .entries
+            .iter()
+            .find(|e| live_engagement(e) && e.collection == record.collection)
+            .map_or(Engagement::None, |entry| Engagement::Hub {
+                path: entry.path.clone(),
+                wiki_root: entry.wiki_root.clone(),
+                collection: entry.collection.clone(),
+                tier: entry.tier.name(),
+            });
+    }
+    let Some(toplevel) = clones::toplevel(workspace) else {
+        return Engagement::None;
+    };
+    if clones::path_allowed(&toplevel, &registry).is_err() {
+        return Engagement::None;
+    }
+    let live: Vec<_> = registry
+        .entries
+        .iter()
+        .filter(|e| live_engagement(e))
+        .collect();
+    let mut keys = Vec::new();
+    for entry in &live {
+        for repo in map
+            .hubs
+            .get(&entry.collection)
+            .map(|hub| hub.listed.as_slice())
+            .unwrap_or_default()
+        {
+            if !keys.contains(&repo.key) {
+                keys.push(repo.key.clone());
+            }
+        }
+    }
+    let Ok(remotes) = clones::remotes(&toplevel) else {
+        return Engagement::None;
+    };
+    let matched = clones::match_remotes(&remotes, &keys);
+    let mut urls = Vec::new();
+    let mut collections: Vec<String> = Vec::new();
+    for (key, _, _) in &matched {
+        let listing: Vec<&str> = live
+            .iter()
+            .filter(|e| {
+                map.hubs
+                    .get(&e.collection)
+                    .is_some_and(|hub| hub.listed.iter().any(|l| &l.key == key))
+            })
+            .map(|e| e.collection.as_str())
+            .collect();
+        let Some(first) = listing.first() else {
+            continue;
+        };
+        urls.push(map.listed_url(first, key));
+        for collection in listing {
+            if !collections.iter().any(|c| c == collection) {
+                collections.push(collection.to_owned());
+            }
+        }
+    }
+    let toplevel = clones::canonical_path(&toplevel);
+    match (urls.len(), collections.len()) {
+        (0, _) | (_, 0) => Engagement::None,
+        (1, 1) => Engagement::Candidate {
+            url: urls.remove(0),
+            collection: collections.remove(0),
+            toplevel,
+        },
+        _ => {
+            collections.sort();
+            Engagement::Ambiguous {
+                urls,
+                collections,
+                toplevel,
+            }
+        }
+    }
 }
 
 /// The runtime's own compiled version, from the crate's `CARGO_PKG_VERSION`.
@@ -197,11 +444,104 @@ pub(crate) fn runtime_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-fn minimal_state(hcom_ready: bool) -> String {
+fn minimal_state(hcom_ready: bool, engagement: &Engagement) -> String {
+    use crate::json::Value;
+    let text = |value: &str| Value::String(value.to_owned());
+    let mut hints = Vec::new();
+    let field = match engagement {
+        Engagement::None => {
+            add_hint(
+                &mut hints,
+                "memory_missing",
+                "maintenance",
+                "info",
+                "No memory substrate found; scaffold a wiki to begin.",
+                Some("/loam::scaffolding-wiki <goal>"),
+                "{}".to_owned(),
+            );
+            String::new()
+        }
+        Engagement::Hub {
+            path,
+            wiki_root,
+            collection,
+            tier,
+        } => {
+            add_hint(
+                &mut hints,
+                "engagement_hub",
+                "maintenance",
+                "info",
+                "This repo is bound to an engagement hub; read and write memory through the hub's wiki and collection, never into this repo.",
+                None,
+                Value::Object(vec![("collection".to_owned(), text(collection))]).to_json(),
+            );
+            let value = Value::Object(vec![
+                ("path".to_owned(), text(path)),
+                ("wiki_root".to_owned(), text(wiki_root)),
+                ("collection".to_owned(), text(collection)),
+                ("tier".to_owned(), text(tier)),
+            ]);
+            format!(",\"engagement_hub\":{}", value.to_json())
+        }
+        Engagement::Candidate {
+            url,
+            collection,
+            toplevel,
+        } => {
+            add_hint(
+                &mut hints,
+                "engagement_candidate",
+                "maintenance",
+                "info",
+                "This clone matches a repo an engagement hub lists; ask the user before binding it. Write no loam files into it.",
+                Some("<native-runtime-command> hub code add <toplevel>"),
+                Value::Object(vec![("collection".to_owned(), text(collection))]).to_json(),
+            );
+            let value = Value::Object(vec![
+                ("url".to_owned(), text(url)),
+                (
+                    "collections".to_owned(),
+                    Value::Array(vec![text(collection)]),
+                ),
+                ("toplevel".to_owned(), text(toplevel)),
+            ]);
+            format!(",\"engagement_candidate\":{}", value.to_json())
+        }
+        Engagement::Ambiguous {
+            urls,
+            collections,
+            toplevel,
+        } => {
+            add_hint(
+                &mut hints,
+                "engagement_ambiguous",
+                "maintenance",
+                "info",
+                "This clone matches more than one engagement repo or hub; ask the user which one before binding it. Write no loam files into it.",
+                Some("<native-runtime-command> hub code add <toplevel> --link <url> --hub <collection>"),
+                Value::Object(vec![("collections".to_owned(), text(&collections.join(", ")))])
+                    .to_json(),
+            );
+            let value = Value::Object(vec![
+                (
+                    "urls".to_owned(),
+                    Value::Array(urls.iter().map(|u| text(u)).collect()),
+                ),
+                (
+                    "collections".to_owned(),
+                    Value::Array(collections.iter().map(|c| text(c)).collect()),
+                ),
+                ("toplevel".to_owned(), text(toplevel)),
+            ]);
+            format!(",\"engagement_ambiguous\":{}", value.to_json())
+        }
+    };
     format!(
-        "{{\"version\":\"{}\",\"wiki_root\":\"\",\"exists\":false,\"qmd_ready\":false,\"hcom_ready\":{},\"latest_checkpoint\":null,\"recent_checkpoints\":[],\"checkpoint_count\":0,\"git_status\":null,\"drift_count\":null,\"seals\":null,\"hints\":[{{\"kind\":\"memory_missing\",\"group\":\"maintenance\",\"severity\":\"info\",\"message\":\"No memory substrate found; scaffold a wiki to begin.\",\"command\":\"/loam::scaffolding-wiki <goal>\",\"evidence\":{{}}}}]}}",
+        "{{\"version\":\"{}\",\"wiki_root\":\"\",\"exists\":false,\"qmd_ready\":false,\"hcom_ready\":{}{field},\"latest_checkpoint\":null,\"recent_checkpoints\":[],\"checkpoint_count\":0,\"git_status\":null,\"drift_count\":null,\"seals\":null,\"hints\":[{}]}}",
         runtime_version(),
-        hcom_ready
+        hcom_ready,
+        hints.join(",")
     )
 }
 
@@ -1051,7 +1391,7 @@ mod tests {
         assert_eq!(runtime_version(), env!("CARGO_PKG_VERSION"));
         let needle = format!("\"version\":\"{}\"", env!("CARGO_PKG_VERSION"));
         // Present in both the wiki-less minimal state and a full aggregate.
-        assert!(minimal_state(false).contains(&needle));
+        assert!(minimal_state(false, &super::Engagement::None).contains(&needle));
         let tmp = std::env::temp_dir();
         assert!(aggregate(&tmp, true).contains("\"version\":\""));
     }
@@ -1191,7 +1531,7 @@ mod tests {
 
     #[test]
     fn seals_counts_minimal_state_carries_null() {
-        let parsed = json::parse(&minimal_state(false)).unwrap();
+        let parsed = json::parse(&minimal_state(false, &super::Engagement::None)).unwrap();
         assert!(parsed.get("seals").is_some_and(json::Value::is_null));
     }
 

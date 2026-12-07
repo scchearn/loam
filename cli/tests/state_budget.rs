@@ -565,3 +565,136 @@ fn budget_run(force_unsigned: bool) {
          {CHECKPOINTS} checkpoints, over the {BUDGET_SECONDS}s hook budget"
     );
 }
+
+/// An unbound non-loam workspace on a machine with many engagement hubs: the
+/// engagement detection pays one registry read, one clone-map read, a stat
+/// walk to the toplevel and one git config read, and must stay well inside
+/// the hook budget with no subprocess and no write.
+#[test]
+fn fast_state_budget_holds_for_an_unbound_non_loam_workspace() {
+    use loam::hub_check::Tier;
+    use loam::hub_sync::clones::{CloneMap, HubRepos, Listed, Shape};
+    use loam::hub_sync::registry::{Entry, Registry, State};
+    const HUBS: usize = 50;
+    const REPOS_PER_HUB: usize = 100;
+    const REMOTES: usize = 200;
+
+    let _guard = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("loam-state-budget-eng-{nonce}"));
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let config = root.join("config");
+    fs::create_dir_all(config.join("hubs")).expect("hubs dir");
+    let mut registry = Registry::default();
+    let mut map = CloneMap::default();
+    for hub in 0..HUBS {
+        let dir = root.join(format!("hubs/h{hub}"));
+        fs::create_dir_all(dir.join("wiki")).expect("hub dir");
+        let mut entry = Entry::new(
+            "acme-eng",
+            &format!("github:github.com:r_{hub}"),
+            "",
+            Tier::Engagement,
+            &dir,
+        )
+        .expect("entry");
+        entry.state = State::Live;
+        map.hubs.insert(
+            entry.collection.clone(),
+            HubRepos {
+                listed: (0..REPOS_PER_HUB)
+                    .map(|repo| {
+                        let url = format!("https://github.com/acme/h{hub}-r{repo}");
+                        Listed {
+                            key: loam::hub_sync::repo_key::canonicalize(&url).unwrap(),
+                            url,
+                            shape: Shape::Path,
+                        }
+                    })
+                    .collect(),
+                legacy_notes_shown: Vec::new(),
+                migrated: true,
+            },
+        );
+        registry.upsert(entry).expect("upsert");
+    }
+    fs::write(config.join("hubs/registry.json"), registry.render()).expect("registry");
+    fs::write(config.join("hubs/code-clones.json"), map.render()).expect("map");
+    let map_before = fs::read(config.join("hubs/code-clones.json")).expect("map bytes");
+
+    // A clone matching nothing listed, entered 12 directories deep.
+    let clone = root.join("work/app");
+    fs::create_dir_all(clone.join(".git")).expect("git dir");
+    let mut git_config = String::from("[core]\n\tbare = false\n");
+    for remote in 0..REMOTES {
+        git_config.push_str(&format!(
+            "[remote \"r{remote}\"]\n\turl = git@github.com:other/repo{remote}.git\n\tfetch = +refs/heads/*:refs/remotes/r{remote}/*\n"
+        ));
+    }
+    fs::write(clone.join(".git/config"), git_config).expect("git config");
+    let deep = (0..12).fold(clone.clone(), |dir, level| dir.join(format!("d{level}")));
+    fs::create_dir_all(&deep).expect("deep dir");
+
+    let stubs = root.join("stubs");
+    fs::create_dir_all(&stubs).expect("stubs");
+    #[cfg(unix)]
+    let calls = root.join("stub-calls.log");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let stub = stubs.join("git");
+        fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\necho \"git $*\" >> '{}'\nexit 1\n",
+                calls.display()
+            ),
+        )
+        .expect("stub");
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).expect("stub mode");
+    }
+
+    let binary = std::env::var("CARGO_BIN_EXE_loam").expect("loam binary");
+    let started = Instant::now();
+    let output = Command::new(binary)
+        .args(["state", "--fast", deep.to_str().unwrap()])
+        .env("PATH", &stubs)
+        .env_remove("HCOM_TOOL")
+        .env_remove("HCOM_INSTALL_DIR")
+        .env("HOME", &root)
+        .env("USERPROFILE", &root)
+        .env("LOAM_CONFIG_DIR", &config)
+        .env("LOAM_WORKSPACES", "off")
+        .output()
+        .expect("loam state runs");
+    let elapsed = started.elapsed();
+    assert!(output.status.success(), "{output:?}");
+    let state = loam::json::parse(String::from_utf8_lossy(&output.stdout).trim()).expect("JSON");
+    // No match: the ordinary no-wiki state, nothing engagement-shaped.
+    assert!(state.get("engagement_candidate").is_none());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("memory_missing"));
+    assert!(
+        elapsed.as_secs() < BUDGET_SECONDS,
+        "state --fast took {elapsed:?} for an unbound workspace"
+    );
+    assert_eq!(
+        fs::read(config.join("hubs/code-clones.json")).expect("map bytes"),
+        map_before,
+        "state wrote the clone map"
+    );
+    #[cfg(unix)]
+    assert!(
+        !calls.exists(),
+        "state spawned git: {}",
+        fs::read_to_string(&calls).unwrap_or_default()
+    );
+}

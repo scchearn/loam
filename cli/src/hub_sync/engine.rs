@@ -67,9 +67,6 @@ pub struct Options {
     /// Repos to confirm: a `forge_repo_id` or collection name. Only a repo
     /// already `held` is accepted.
     pub accept_holds: Vec<String>,
-    /// `--accept <hub>` / `<hub>:<url>`: pending client code links only
-    /// (see `engagement`); never confirms a hold.
-    pub accept_links: Vec<String>,
     /// Hubs `loam hub check` has verified; `AGENTS.md` is not held for them.
     verified_hubs: BTreeSet<String>,
     /// Bytes of git output kept per call (a longer `diff-tree` is held).
@@ -78,7 +75,7 @@ pub struct Options {
     /// Per git call.
     pub git_timeout: Duration,
     pub now: chrono::DateTime<chrono::FixedOffset>,
-    /// `--prune`: delete revoked hub clones and kept dirty client clones.
+    /// `--prune`: delete revoked hub clones (never a client code clone).
     pub prune: bool,
     /// `--accept-revocations <source>`: lets a capped run revoke for these
     /// source ids.
@@ -112,7 +109,6 @@ impl Options {
         Self {
             dry_run: false,
             accept_holds: Vec::new(),
-            accept_links: Vec::new(),
             verified_hubs: BTreeSet::new(),
             capture_cap: MAX_GIT_CAPTURE,
             git: GitPolicy::production(),
@@ -138,8 +134,9 @@ pub struct SourceListing {
     pub listing: Result<Listing, Unavailable>,
 }
 
-/// Lists every source. Returns the listings and the marker cache as the
-/// listings left it.
+/// Lists every `ours` source. `role: client-code` sources are inert: never
+/// listed and never handed to the forge runner (so no token is minted for
+/// them). Returns the listings and the marker cache as the listings left it.
 pub fn list_all<R: ForgeRunner>(
     runner: &R,
     config: &HubConfig,
@@ -149,6 +146,7 @@ pub fn list_all<R: ForgeRunner>(
     let listings = config
         .sources
         .iter()
+        .filter(|source| source.role != Role::ClientCode)
         .map(|source| SourceListing {
             listing: forge::list(runner, source, &mut cache),
             source: source.clone(),
@@ -203,6 +201,12 @@ pub struct Outcome {
     /// was cut off and cannot prove it did not: qmd must `cleanup` after its
     /// `update` so the deleted pages leave the index.
     pub deleted: bool,
+    /// For a hold that changes the marker's `code`/`client_shared` lists:
+    /// the links the held commit adds and removes. Each is the canonical
+    /// URL, or `refused:<code>` for a link the shape rule refuses (its text
+    /// is never repeated).
+    pub links_added: Vec<String>,
+    pub links_removed: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -681,6 +685,48 @@ fn lowered_patterns() -> Vec<String> {
         .collect()
 }
 
+/// The links one marker list pair adds and removes against another, each
+/// rendered safely: the canonical URL, or `refused:<code>` (never the raw
+/// text, which may carry a credential).
+fn link_diff(
+    old: &(Vec<String>, Vec<String>),
+    new: &(Vec<String>, Vec<String>),
+) -> (Vec<String>, Vec<String>) {
+    let shown = |raw: &String| match super::links::validate_marker_link(raw) {
+        Ok(link) => link.url,
+        Err(why) => format!("refused:{}", why.code()),
+    };
+    let all = |l: &(Vec<String>, Vec<String>)| -> Vec<String> {
+        l.0.iter().chain(&l.1).cloned().collect()
+    };
+    let (old, new) = (all(old), all(new));
+    let mut added: Vec<String> = Vec::new();
+    for raw in new.iter().filter(|r| !old.contains(r)) {
+        let s = shown(raw);
+        if !added.contains(&s) {
+            added.push(s);
+        }
+    }
+    let mut removed: Vec<String> = Vec::new();
+    for raw in old.iter().filter(|r| !new.contains(r)) {
+        let s = shown(raw);
+        if !removed.contains(&s) {
+            removed.push(s);
+        }
+    }
+    // A link only respelled (`.git` added, host case changed) renders the
+    // same canonical URL on both sides: it neither leaves nor joins the list.
+    // Refusals stay on both sides (two refused links may differ).
+    let respelled: Vec<String> = added
+        .iter()
+        .filter(|s| !s.starts_with("refused:") && removed.contains(s))
+        .cloned()
+        .collect();
+    added.retain(|s| !respelled.contains(s));
+    removed.retain(|s| !respelled.contains(s));
+    (added, removed)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum MarkerState {
     Absent,
@@ -908,7 +954,7 @@ impl<R: ForgeRunner> Engine<'_, R> {
         let mut out: BTreeMap<String, Desired> = BTreeMap::new();
         for input in inputs {
             if input.source.role == Role::ClientCode {
-                // Client code is cloned only from engagement markers (T7).
+                // Client code is never cloned; markers list it by URL only.
                 continue;
             }
             match &input.listing {
@@ -952,6 +998,8 @@ impl<R: ForgeRunner> Engine<'_, R> {
             held_oid: String::new(),
             detail: detail.to_owned(),
             deleted: false,
+            links_added: Vec::new(),
+            links_removed: Vec::new(),
         }
     }
 
@@ -1491,6 +1539,11 @@ impl<R: ForgeRunner> Engine<'_, R> {
             o.paths = held_paths;
             o.commits = commits;
             o.deleted = pin_deleted;
+            // An invalid marker follows no link, so for the report it lists
+            // none: a held fix of a broken marker shows every link it adds.
+            let shown_links = |m: &MarkerState| links_of(m).unwrap_or_default();
+            (o.links_added, o.links_removed) =
+                link_diff(&shown_links(&old_marker), &shown_links(&new_marker));
             return Ok(o);
         }
         if !same {
@@ -1606,6 +1659,36 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn list_all_never_lists_or_runs_for_client_code_sources() {
+        use super::super::config;
+        use std::cell::RefCell;
+        struct Recorder(RefCell<Vec<Vec<String>>>);
+        impl ForgeRunner for Recorder {
+            fn run(
+                &self,
+                _program: &str,
+                args: &[String],
+                _env: &[(String, String)],
+            ) -> Result<String, Fail> {
+                self.0.borrow_mut().push(args.to_vec());
+                Ok("[]".to_owned())
+            }
+        }
+        let text = r#"{"hub":{"sources":[
+            {"id":"ours","forge":"github","host":"github.com","scope":"acme","account":"alice","role":"ours","match":"prefix:hub","tier":"engagement"},
+            {"id":"cc","forge":"github","host":"github.com","scope":"clientorg","account":"carol","role":"client-code","match":"none","tier":"engagement","engagement":"ours/hub-1"}
+        ]}}"#;
+        let cfg = config::parse(text).unwrap();
+        let runner = Recorder(RefCell::new(Vec::new()));
+        let (listings, _) = list_all(&runner, &cfg, &MarkerCache::default());
+        let ids: Vec<&str> = listings.iter().map(|l| l.source.id.as_str()).collect();
+        assert_eq!(ids, ["ours"]);
+        assert!(runner.0.borrow().iter().all(|args| !args
+            .iter()
+            .any(|a| a.contains("clientorg") || a.contains("carol"))));
     }
 
     #[test]
@@ -1780,5 +1863,27 @@ mod tests {
         assert_eq!((kept.len(), cut), (100, true));
         let (kept, cut) = drain(Some(&data[..]), 20_000);
         assert_eq!((kept.len(), cut), (20_000, false));
+    }
+
+    #[test]
+    fn link_diff_ignores_respellings_and_never_repeats_raw_text() {
+        let list = |code: &[&str]| -> (Vec<String>, Vec<String>) {
+            (code.iter().map(|s| s.to_string()).collect(), Vec::new())
+        };
+        // `.git` and host case are respellings of the same repo.
+        let (added, removed) = link_diff(
+            &list(&["https://github.com/acme/app", "https://github.com/acme/old"]),
+            &list(&[
+                "https://GitHub.com/acme/app.git",
+                "https://u:secret@github.com/acme/x",
+            ]),
+        );
+        assert_eq!(added, ["refused:code_link_userinfo"]);
+        assert_eq!(removed, ["https://github.com/acme/old"]);
+        assert!(!format!("{added:?}{removed:?}").contains("secret"));
+        // A broken marker made valid lists everything it adds.
+        let (added, removed) = link_diff(&list(&[]), &list(&["https://github.com/acme/app"]));
+        assert_eq!(added, ["https://github.com/acme/app"]);
+        assert!(removed.is_empty());
     }
 }

@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile, appendFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
 import { commitMemoryWrites, readMemoryCommitConfig, runGit, snapshotMemory } from '../integration/memory-commit.mjs';
 import { createGitWorkspace } from './fixtures/git-workspace.mjs';
+import { writeCloneMap } from './fixtures/clone-map.mjs';
 
 // Ambient identity and loam toggles in the developer's shell must never change a result.
 const AMBIENT = ['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'EMAIL', 'LOAM_MEMORY_COMMITS'];
@@ -418,6 +422,120 @@ test('isHubWorkspace: a linked worktree (.git file) of a hub and a nested repo i
     assert.equal(await isHubWorkspace(nested), false);
     await ws.write('vendor/nested/.loam-hub.json', '{}\n');
     assert.equal(await isHubWorkspace(nested), true);
+  });
+});
+
+test('isHubWorkspace: bound and candidate engagement clones count, released ones do not, a bad map fails closed', async () => {
+  const { isHubWorkspace, isEngagementClone } = await import('../integration/hub.mjs');
+  await withWorkspace(async (ws) => {
+    const configDir = await ws.tempDir('config');
+    const env = { LOAM_CONFIG_DIR: configDir };
+    assert.equal(await isHubWorkspace(ws.root, { env }), false, 'no map means no clones');
+    assert.equal(await isHubWorkspace(ws.root, { env: {} }), false, 'no config root means no clones');
+    for (const state of ['bound', 'candidate']) {
+      await writeCloneMap(configDir, { records: [[ws.root, state]] });
+      assert.equal(await isHubWorkspace(ws.root, { env }), true, state);
+      assert.equal(await isHubWorkspace(ws.wiki, { env }), true, `${state} from a subdirectory`);
+    }
+    await writeCloneMap(configDir, { records: [[ws.root, 'released'], [join(ws.root, 'other'), 'bound']] });
+    assert.equal(await isHubWorkspace(ws.root, { env }), false, 'released and other paths are not skipped');
+    for (const text of ['', '{not json', '[]', '{"schema":"2","records":[]}', '{"schema":"1"}']) {
+      await writeCloneMap(configDir, { text });
+      assert.equal(await isHubWorkspace(ws.root, { env }), true, `fail closed on ${JSON.stringify(text)}`);
+    }
+    // Component-wise: separators and trailing slashes do not matter; case folds only on win32/darwin.
+    const spelled = `${ws.root.replaceAll('\\', '/')}//`;
+    await writeCloneMap(configDir, { records: [[spelled.toUpperCase(), 'bound']] });
+    assert.equal(await isEngagementClone(ws.root, { env, platform: 'darwin' }), true);
+    assert.equal(await isEngagementClone(ws.root, { env, platform: 'linux' }), ws.root.toUpperCase() === ws.root);
+    await writeCloneMap(configDir, { records: [[spelled, 'bound']] });
+    assert.equal(await isEngagementClone(ws.root, { env, platform: 'linux' }), true);
+    // Windows verbatim spellings fold to the plain drive and UNC forms.
+    for (const [stored, top] of [['\\\\?\\C:\\Work\\App', 'C:/work/app'], ['\\\\?\\UNC\\srv\\share\\app', '\\\\srv\\share\\app']]) {
+      await writeCloneMap(configDir, { records: [[stored, 'bound']] });
+      assert.equal(await isEngagementClone(top, { env, platform: 'win32' }), true, stored);
+    }
+    // A nested repo inside a clone is inside the client's tree; a sibling with a shared prefix is not.
+    await writeCloneMap(configDir, { records: [[ws.root, 'bound']] });
+    assert.equal(await isEngagementClone(join(ws.root, 'vendor', 'lib'), { env }), true, 'nested repo');
+    assert.equal(await isEngagementClone(`${ws.root}-sibling`, { env }), false, 'shared-prefix sibling');
+    // An unknown state (a later runtime's) or a malformed record fails closed.
+    await writeCloneMap(configDir, { records: [[ws.root, 'bound_missing']] });
+    assert.equal(await isHubWorkspace(ws.root, { env }), true, 'unknown state');
+    for (const records of [[null], [{ state: 'bound' }], [{ state: 'bound', path: '' }]]) {
+      await writeCloneMap(configDir, { text: JSON.stringify({ schema: '1', records }) });
+      assert.equal(await isEngagementClone(join(ws.root, '..', 'elsewhere'), { env }), true, JSON.stringify(records));
+    }
+  });
+});
+
+// Real writer → real reader: the native `hub code add` writes the map this reader parses.
+const repoRoot = join(import.meta.dirname, '..');
+const runtime = ['target/release/loam', 'target/debug/loam', 'target/release/loam.exe', 'target/debug/loam.exe']
+  .map((p) => join(repoRoot, p)).find((p) => existsSync(p));
+test('isHubWorkspace: reads the clone map `loam hub code add` writes and forgets it after remove', { skip: runtime ? false : 'no built runtime' }, async () => {
+  const { isHubWorkspace } = await import('../integration/hub.mjs');
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'loam-code-rt-')));
+  try {
+    const configDir = join(base, 'config');
+    const hubs = join(configDir, 'hubs');
+    await mkdir(hubs, { recursive: true });
+    const hubPath = join(base, 'clones', 'hub-e');
+    const repoId = 'github:github.com:42';
+    const collection = `hub-${createHash('sha256').update(repoId).digest('hex').slice(0, 8)}`;
+    await writeFile(join(hubs, 'registry.json'), `${JSON.stringify({
+      schema: '1',
+      entries: [{
+        sources: ['s-eng'], forge_repo_id: repoId, remote_digest: '', tier: 'engagement',
+        path: hubPath, wiki_root: join(hubPath, 'wiki'), collection, state: 'live',
+        pending_links: [], refusals: 0,
+        progress: { cloned: true, indexed_add: false, indexed_update: false, indexed_embed: false },
+      }],
+    })}\n`);
+    await writeFile(join(hubs, 'code-clones.json'), `${JSON.stringify({
+      schema: '1',
+      hubs: { [collection]: { listed: [{ key: { host: 'github.com', path: 'acme/app' }, url: 'https://github.com/acme/app', shape: 'path' }], legacy_notes_shown: [], migrated: true } },
+      records: [],
+      notes_shown: [],
+    })}\n`);
+    const clone = join(base, 'work', 'app');
+    await mkdir(clone, { recursive: true });
+    const git = (args) => spawnSync('git', args, { cwd: clone, encoding: 'utf8' });
+    assert.equal(git(['init', '-q']).status, 0);
+    assert.equal(git(['remote', 'add', 'origin', 'git@github.com:acme/app.git']).status, 0);
+    const env = { ...process.env, LOAM_CONFIG_DIR: configDir, LOAM_WORKSPACES: 'off' };
+    const loam = (args) => spawnSync(runtime, ['hub', 'code', ...args], { env, encoding: 'utf8' });
+    assert.equal(await isHubWorkspace(clone, { env }), false, 'unbound clone');
+    const added = loam(['add', clone]);
+    assert.equal(added.status, 0, `${added.stdout}${added.stderr}`);
+    const map = JSON.parse(await readFile(join(hubs, 'code-clones.json'), 'utf8'));
+    assert.equal(map.records[0].state, 'bound');
+    assert.match(map.updated_at, /[+-]\d\d:\d\d$|Z$/);
+    assert.equal(await isHubWorkspace(clone, { env }), true, 'bound clone');
+    assert.equal(await isHubWorkspace(join(base, 'work'), { env }), false, 'outside the clone');
+    const removed = loam(['remove', clone]);
+    assert.equal(removed.status, 0, `${removed.stdout}${removed.stderr}`);
+    assert.equal(await isHubWorkspace(clone, { env }), false, 'removed');
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('memory_commit: a bound engagement clone never receives a commit', async () => {
+  await withWorkspace(async (ws) => {
+    const configDir = await ws.tempDir('config');
+    await writeCloneMap(configDir, { records: [[ws.root, 'bound']] });
+    const env = { ...ws.env, LOAM_CONFIG_DIR: configDir };
+    const snapshot = await snapshotMemory({ wikiRoot: ws.wiki, config: { enabled: true }, env });
+    assert.deepEqual(snapshot, { skip: 'hub_workspace' });
+    await ws.write('wiki/topics/new.md', '# New\n');
+    const before = ws.commitCount();
+    const result = await commitMemoryWrites({ snapshot, kind: 'harvest', summary: 's', env });
+    assert.equal(result.memory_commit, 'commit_skipped:hub_workspace');
+    assert.equal(ws.commitCount(), before);
+    await writeCloneMap(configDir, { records: [[ws.root, 'released']] });
+    const released = await snapshotMemory({ wikiRoot: ws.wiki, config: { enabled: true }, env });
+    assert.equal(released.skip, undefined, 'a released record is not skipped');
   });
 });
 

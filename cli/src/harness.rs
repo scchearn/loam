@@ -996,8 +996,16 @@ fn workspace_state_section(workspace: &Path) -> String {
         if let Some(line) = hub_tier_line(state.get("hub_tier").and_then(Value::as_str)) {
             lines.push(line);
         }
+        if let Some(repos) = state.get("code_repos").and_then(Value::as_array) {
+            lines.extend(code_repo_lines(repos));
+        }
+    } else if let Some(hub) = state.get("engagement_hub") {
+        lines.extend(engagement_hub_lines(hub));
     } else {
         lines.push("Wiki: none".to_owned());
+        if let Some(line) = engagement_candidate_line(&state) {
+            lines.push(line);
+        }
     }
 
     // Detection-only optional integration: hcom is workspace-independent, so it
@@ -1064,6 +1072,178 @@ fn hub_tier_line(tier: Option<&str>) -> Option<String> {
         _ => return None,
     };
     Some(format!("Hub tier: {} — {rule}", tier?))
+}
+
+/// At most this many `Code repo:` lines; the rest are counted.
+const CODE_REPO_LINES: usize = 10;
+
+/// `path` with the home directory spelled `~`; unchanged outside it. State
+/// paths are canonical (symlinks resolved, `dos_compatible` on Windows), so
+/// `HOME` and `USERPROFILE` are tried both as given and canonicalized, and
+/// compared component-wise (case-insensitive on Windows and macOS): a
+/// symlinked home, a verbatim `\\?\` profile or a differently cased drive
+/// still renders `~`. Reads the environment and resolves the home path only.
+fn home_relative(path: &str) -> String {
+    let homes: Vec<PathBuf> = ["HOME", "USERPROFILE"]
+        .iter()
+        .filter_map(|var| std::env::var_os(var).filter(|home| !home.is_empty()))
+        .map(PathBuf::from)
+        .collect();
+    home_relative_to(path, &homes)
+}
+
+/// [`home_relative`] over explicit home candidates, tried in order.
+fn home_relative_to(path: &str, homes: &[PathBuf]) -> String {
+    use crate::hub_sync::clones;
+    let target = Path::new(path);
+    for given in homes {
+        // A filesystem root (`HOME=/` for a service account) is no home.
+        if !given.is_absolute() || given.parent().is_none() {
+            continue;
+        }
+        let given = given.clone();
+        let canonical = PathBuf::from(clones::canonical_path(&given));
+        for home in [given, canonical] {
+            if !clones::is_within(target, &home) {
+                continue;
+            }
+            let rest: PathBuf = target
+                .components()
+                .skip(home.components().count())
+                .collect();
+            return if rest.as_os_str().is_empty() {
+                "~".to_owned()
+            } else {
+                Path::new("~").join(rest).display().to_string()
+            };
+        }
+    }
+    path.to_owned()
+}
+
+fn field<'a>(value: &'a Value, key: &str) -> &'a str {
+    value.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+/// A state path, `~`-relative and cleaned for injection.
+fn shown_path(path: &str) -> String {
+    clean_text(&home_relative(path), CONTEXT_LIMIT)
+}
+
+/// The hub side: one `Code repo:` line per listed repo, capped.
+fn code_repo_lines(repos: &[Value]) -> Vec<String> {
+    let mut lines: Vec<String> = repos
+        .iter()
+        .take(CODE_REPO_LINES)
+        .map(|repo| {
+            let url = clean_text(field(repo, "url"), CONTEXT_LIMIT);
+            let paths = repo
+                .get("paths")
+                .and_then(Value::as_array)
+                .unwrap_or_default();
+            let target = match (field(repo, "status"), paths.first()) {
+                ("candidate", Some(first)) => {
+                    let path = shown_path(field(first, "path"));
+                    format!(
+                        "found at {path}, unconfirmed (ask the user, then: <native-runtime-command> hub code add {path})"
+                    )
+                }
+                ("bound" | "missing", Some(first)) => {
+                    // Point at a bound path that exists when there is one:
+                    // a newer binding whose folder was deleted must not hide
+                    // the clone that is still on disk.
+                    let exists = |p: &Value| matches!(p.get("exists"), Some(Value::Bool(true)));
+                    let bound = |p: &&Value| field(p, "state") == "bound";
+                    let shown = paths
+                        .iter()
+                        .filter(bound)
+                        .find(|p| exists(p))
+                        .unwrap_or(first);
+                    let mut text = shown_path(field(shown, "path"));
+                    if !exists(shown) {
+                        text.push_str(" (missing; run hub sync)");
+                    }
+                    if matches!(shown.get("legacy"), Some(Value::Bool(true))) {
+                        text.push_str(" (loam-made 1.3.x clone; may be stale)");
+                    }
+                    let more = paths.iter().filter(bound).count().saturating_sub(1);
+                    if more > 0 {
+                        text.push_str(&format!(" (+{more} more)"));
+                    }
+                    text
+                }
+                _ => format!(
+                    "not cloned here (git clone {url} anywhere; confirm it from a session there)"
+                ),
+            };
+            format!("Code repo: {url} → {target}")
+        })
+        .collect();
+    if repos.len() > CODE_REPO_LINES {
+        lines.push(format!(
+            "+{} more: <native-runtime-command> hub code list",
+            repos.len() - CODE_REPO_LINES
+        ));
+    }
+    lines
+}
+
+/// The repo side of a bound clone: the hub that holds its memory, then that
+/// hub's tier rule.
+fn engagement_hub_lines(hub: &Value) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Engagement hub: {} · {} · memory goes to the hub, never into this repo",
+        shown_path(field(hub, "path")),
+        clean_text(field(hub, "collection"), CONTEXT_LIMIT)
+    )];
+    lines.extend(hub_tier_line(hub.get("tier").and_then(Value::as_str)));
+    lines
+}
+
+/// The repo side of an unbound clone that matches listed repos: a proposal,
+/// never a binding.
+fn engagement_candidate_line(state: &Value) -> Option<String> {
+    let strings = |value: &Value, key: &str| -> Vec<String> {
+        value
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|item| clean_text(item, CONTEXT_LIMIT))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    if let Some(candidate) = state.get("engagement_candidate") {
+        return Some(format!(
+            "Possible engagement repo {} listed by {}; ask the user, then confirm with <native-runtime-command> hub code add {}",
+            clean_text(field(candidate, "url"), CONTEXT_LIMIT),
+            strings(candidate, "collections").join(", "),
+            shown_path(field(candidate, "toplevel"))
+        ));
+    }
+    let ambiguous = state.get("engagement_ambiguous")?;
+    let (urls, collections) = (
+        strings(ambiguous, "urls"),
+        strings(ambiguous, "collections"),
+    );
+    let mut confirm = format!(
+        "<native-runtime-command> hub code add {}",
+        shown_path(field(ambiguous, "toplevel"))
+    );
+    if urls.len() > 1 {
+        confirm.push_str(" --link <url>");
+    }
+    if collections.len() > 1 {
+        confirm.push_str(" --hub <collection>");
+    }
+    Some(format!(
+        "Possible engagement repo {} listed by {}; ambiguous, nothing is bound: ask the user which one, then confirm with {confirm}",
+        urls.join(", "),
+        collections.join(", ")
+    ))
 }
 
 /// `Seals: 14 citable · 2 drifted`, non-zero buckets in a fixed order. None
@@ -1633,6 +1813,124 @@ mod tests {
         );
         assert_eq!(super::hub_tier_line(Some("other")), None);
         assert_eq!(super::hub_tier_line(None), None);
+    }
+
+    #[test]
+    fn engagement_lines_pin_the_spec_text() {
+        let parse = |text: &str| crate::json::parse(text).unwrap();
+        // Paths outside any home directory render unchanged.
+        let hub = parse(
+            r#"{"path":"/srv/hubs/acme","wiki_root":"/srv/hubs/acme/wiki","collection":"hub-0123abcd","tier":"engagement"}"#,
+        );
+        assert_eq!(
+            super::engagement_hub_lines(&hub),
+            vec![
+                "Engagement hub: /srv/hubs/acme · hub-0123abcd · memory goes to the hub, never into this repo".to_owned(),
+                super::hub_tier_line(Some("engagement")).unwrap(),
+            ]
+        );
+        let candidate = parse(
+            r#"{"engagement_candidate":{"url":"https://github.com/acme/app","collections":["hub-0123abcd"],"toplevel":"/srv/work/app"}}"#,
+        );
+        assert_eq!(
+            super::engagement_candidate_line(&candidate).unwrap(),
+            "Possible engagement repo https://github.com/acme/app listed by hub-0123abcd; ask the user, then confirm with <native-runtime-command> hub code add /srv/work/app"
+        );
+        let ambiguous = parse(
+            r#"{"engagement_ambiguous":{"urls":["https://github.com/acme/app"],"collections":["hub-a","hub-b"],"toplevel":"/srv/work/app"}}"#,
+        );
+        assert_eq!(
+            super::engagement_candidate_line(&ambiguous).unwrap(),
+            "Possible engagement repo https://github.com/acme/app listed by hub-a, hub-b; ambiguous, nothing is bound: ask the user which one, then confirm with <native-runtime-command> hub code add /srv/work/app --hub <collection>"
+        );
+        assert_eq!(super::engagement_candidate_line(&parse("{}")), None);
+
+        let repos = parse(
+            r#"[
+              {"url":"https://github.com/acme/app","status":"bound","paths":[
+                {"path":"/srv/work/app","state":"bound","exists":true,"legacy":false},
+                {"path":"/srv/hubs/acme/code/app","state":"bound","exists":true,"legacy":true}]},
+              {"url":"https://github.com/acme/gone","status":"missing","paths":[
+                {"path":"/srv/work/gone","state":"bound","exists":false,"legacy":false}]},
+              {"url":"https://github.com/acme/old","status":"bound","paths":[
+                {"path":"/srv/hubs/acme/code/old","state":"bound","exists":true,"legacy":true}]},
+              {"url":"https://github.com/acme/cand","status":"candidate","paths":[
+                {"path":"/srv/work/cand","state":"candidate","exists":true,"legacy":false}]},
+              {"url":"https://github.com/acme/r5","status":"not_cloned","paths":[]},
+              {"url":"https://github.com/acme/r6","status":"not_cloned","paths":[]},
+              {"url":"https://github.com/acme/r7","status":"not_cloned","paths":[]},
+              {"url":"https://github.com/acme/r8","status":"not_cloned","paths":[]},
+              {"url":"https://github.com/acme/r9","status":"not_cloned","paths":[]},
+              {"url":"https://github.com/acme/r10","status":"not_cloned","paths":[]},
+              {"url":"https://github.com/acme/r11","status":"not_cloned","paths":[]},
+              {"url":"https://github.com/acme/r12","status":"not_cloned","paths":[]}
+            ]"#,
+        );
+        let lines = super::code_repo_lines(repos.as_array().unwrap());
+        assert_eq!(lines.len(), 11, "{lines:#?}");
+        assert_eq!(
+            lines[..5],
+            [
+                "Code repo: https://github.com/acme/app → /srv/work/app (+1 more)",
+                "Code repo: https://github.com/acme/gone → /srv/work/gone (missing; run hub sync)",
+                "Code repo: https://github.com/acme/old → /srv/hubs/acme/code/old (loam-made 1.3.x clone; may be stale)",
+                "Code repo: https://github.com/acme/cand → found at /srv/work/cand, unconfirmed (ask the user, then: <native-runtime-command> hub code add /srv/work/cand)",
+                "Code repo: https://github.com/acme/r5 → not cloned here (git clone https://github.com/acme/r5 anywhere; confirm it from a session there)",
+            ]
+        );
+        assert_eq!(lines[10], "+2 more: <native-runtime-command> hub code list");
+
+        // A newer binding whose folder is gone never hides the clone still on
+        // disk; the missing marker is for a repo with no bound path left.
+        let repos = parse(
+            r#"[{"url":"https://github.com/acme/app","status":"bound","paths":[
+                {"path":"/srv/work/moved","state":"bound","exists":false,"legacy":false},
+                {"path":"/srv/work/app","state":"bound","exists":true,"legacy":false}]}]"#,
+        );
+        assert_eq!(
+            super::code_repo_lines(repos.as_array().unwrap()),
+            ["Code repo: https://github.com/acme/app → /srv/work/app (+1 more)"]
+        );
+    }
+
+    #[test]
+    fn home_relative_matches_the_canonical_home_spelling() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("loam-home-rel-{}", std::process::id()));
+        let real = root.join("real");
+        fs::create_dir_all(real.join("work/app")).unwrap();
+        let canonical = |p: &Path| crate::hub_sync::clones::canonical_path(p);
+        let app = canonical(&real.join("work/app"));
+        let tilde = Path::new("~")
+            .join("work")
+            .join("app")
+            .display()
+            .to_string();
+        assert_eq!(
+            super::home_relative_to(&app, std::slice::from_ref(&real)),
+            tilde
+        );
+        assert_eq!(
+            super::home_relative_to(&canonical(&real), std::slice::from_ref(&real)),
+            "~"
+        );
+        // A filesystem root or a relative value is never a home.
+        let fs_root = real.ancestors().last().unwrap().to_path_buf();
+        assert_eq!(super::home_relative_to(&app, &[fs_root]), app);
+        assert_eq!(super::home_relative_to(&app, &[PathBuf::from("rel")]), app);
+        // The second candidate is used when the first does not contain the path.
+        assert_eq!(
+            super::home_relative_to(&app, &[root.join("other"), real.clone()]),
+            tilde
+        );
+        #[cfg(unix)]
+        {
+            // `HOME` reached through a symlink still renders `~`.
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert_eq!(super::home_relative_to(&app, &[link]), tilde);
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     use super::*;
