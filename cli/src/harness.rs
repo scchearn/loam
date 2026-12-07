@@ -1077,20 +1077,48 @@ fn hub_tier_line(tier: Option<&str>) -> Option<String> {
 /// At most this many `Code repo:` lines; the rest are counted.
 const CODE_REPO_LINES: usize = 10;
 
-/// `path` with the home directory spelled `~`; unchanged outside it. Reads
-/// the environment only.
+/// `path` with the home directory spelled `~`; unchanged outside it. State
+/// paths are canonical (symlinks resolved, `dos_compatible` on Windows), so
+/// `HOME` and `USERPROFILE` are tried both as given and canonicalized, and
+/// compared component-wise (case-insensitive on Windows and macOS): a
+/// symlinked home, a verbatim `\\?\` profile or a differently cased drive
+/// still renders `~`. Reads the environment and resolves the home path only.
 fn home_relative(path: &str) -> String {
-    let home = std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|home| !home.is_empty()));
-    let Some(home) = home else {
-        return path.to_owned();
-    };
-    match Path::new(path).strip_prefix(Path::new(&home)) {
-        Ok(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
-        Ok(rest) => Path::new("~").join(rest).display().to_string(),
-        Err(_) => path.to_owned(),
+    let homes: Vec<PathBuf> = ["HOME", "USERPROFILE"]
+        .iter()
+        .filter_map(|var| std::env::var_os(var).filter(|home| !home.is_empty()))
+        .map(PathBuf::from)
+        .collect();
+    home_relative_to(path, &homes)
+}
+
+/// [`home_relative`] over explicit home candidates, tried in order.
+fn home_relative_to(path: &str, homes: &[PathBuf]) -> String {
+    use crate::hub_sync::clones;
+    let target = Path::new(path);
+    for given in homes {
+        // A filesystem root (`HOME=/` for a service account) is no home.
+        if !given.is_absolute() || given.parent().is_none() {
+            continue;
+        }
+        let given = given.clone();
+        let canonical = PathBuf::from(clones::canonical_path(&given));
+        for home in [given, canonical] {
+            if !clones::is_within(target, &home) {
+                continue;
+            }
+            let rest: PathBuf = target
+                .components()
+                .skip(home.components().count())
+                .collect();
+            return if rest.as_os_str().is_empty() {
+                "~".to_owned()
+            } else {
+                Path::new("~").join(rest).display().to_string()
+            };
+        }
     }
+    path.to_owned()
 }
 
 fn field<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -1121,18 +1149,24 @@ fn code_repo_lines(repos: &[Value]) -> Vec<String> {
                     )
                 }
                 ("bound" | "missing", Some(first)) => {
-                    let mut text = shown_path(field(first, "path"));
-                    if !matches!(first.get("exists"), Some(Value::Bool(true))) {
+                    // Point at a bound path that exists when there is one:
+                    // a newer binding whose folder was deleted must not hide
+                    // the clone that is still on disk.
+                    let exists = |p: &Value| matches!(p.get("exists"), Some(Value::Bool(true)));
+                    let bound = |p: &&Value| field(p, "state") == "bound";
+                    let shown = paths
+                        .iter()
+                        .filter(bound)
+                        .find(|p| exists(p))
+                        .unwrap_or(first);
+                    let mut text = shown_path(field(shown, "path"));
+                    if !exists(shown) {
                         text.push_str(" (missing; run hub sync)");
                     }
-                    if matches!(first.get("legacy"), Some(Value::Bool(true))) {
+                    if matches!(shown.get("legacy"), Some(Value::Bool(true))) {
                         text.push_str(" (loam-made 1.3.x clone; may be stale)");
                     }
-                    let more = paths
-                        .iter()
-                        .skip(1)
-                        .filter(|p| field(p, "state") == "bound")
-                        .count();
+                    let more = paths.iter().filter(bound).count().saturating_sub(1);
                     if more > 0 {
                         text.push_str(&format!(" (+{more} more)"));
                     }
@@ -1845,6 +1879,58 @@ mod tests {
             ]
         );
         assert_eq!(lines[10], "+2 more: <native-runtime-command> hub code list");
+
+        // A newer binding whose folder is gone never hides the clone still on
+        // disk; the missing marker is for a repo with no bound path left.
+        let repos = parse(
+            r#"[{"url":"https://github.com/acme/app","status":"bound","paths":[
+                {"path":"/srv/work/moved","state":"bound","exists":false,"legacy":false},
+                {"path":"/srv/work/app","state":"bound","exists":true,"legacy":false}]}]"#,
+        );
+        assert_eq!(
+            super::code_repo_lines(repos.as_array().unwrap()),
+            ["Code repo: https://github.com/acme/app → /srv/work/app (+1 more)"]
+        );
+    }
+
+    #[test]
+    fn home_relative_matches_the_canonical_home_spelling() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("loam-home-rel-{}", std::process::id()));
+        let real = root.join("real");
+        fs::create_dir_all(real.join("work/app")).unwrap();
+        let canonical = |p: &Path| crate::hub_sync::clones::canonical_path(p);
+        let app = canonical(&real.join("work/app"));
+        let tilde = Path::new("~")
+            .join("work")
+            .join("app")
+            .display()
+            .to_string();
+        assert_eq!(
+            super::home_relative_to(&app, std::slice::from_ref(&real)),
+            tilde
+        );
+        assert_eq!(
+            super::home_relative_to(&canonical(&real), std::slice::from_ref(&real)),
+            "~"
+        );
+        // A filesystem root or a relative value is never a home.
+        let fs_root = real.ancestors().last().unwrap().to_path_buf();
+        assert_eq!(super::home_relative_to(&app, &[fs_root]), app);
+        assert_eq!(super::home_relative_to(&app, &[PathBuf::from("rel")]), app);
+        // The second candidate is used when the first does not contain the path.
+        assert_eq!(
+            super::home_relative_to(&app, &[root.join("other"), real.clone()]),
+            tilde
+        );
+        #[cfg(unix)]
+        {
+            // `HOME` reached through a symlink still renders `~`.
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert_eq!(super::home_relative_to(&app, &[link]), tilde);
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     use super::*;

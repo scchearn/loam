@@ -804,6 +804,29 @@ mod engagement {
     }
 
     #[test]
+    fn an_https_remote_on_another_forge_is_never_proposed() {
+        let world = World::new();
+        world.write();
+        fs::write(
+            world.clone.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://gitlab.example.com/acme/app.git\n",
+        )
+        .unwrap();
+        let state = world.state(&world.clone);
+        assert!(state.get("engagement_candidate").is_none());
+        assert!(state.get("engagement_ambiguous").is_none());
+        assert_eq!(hint_kinds(&state), vec!["memory_missing"]);
+        // The same path behind an ssh host alias is still proposed.
+        fs::write(
+            world.clone.join(".git/config"),
+            "[remote \"origin\"]\n\turl = git@github-work:acme/app.git\n",
+        )
+        .unwrap();
+        let state = world.state(&world.clone);
+        assert!(state.get("engagement_candidate").is_some(), "{state:?}");
+    }
+
+    #[test]
     fn a_bound_clone_names_its_hub_and_tier() {
         let mut world = World::new();
         let collection = world.registry.entries[0].collection.clone();

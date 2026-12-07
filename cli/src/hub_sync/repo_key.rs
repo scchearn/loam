@@ -220,6 +220,26 @@ pub fn matches(listed: &[RepoKey], remote: &RepoKey) -> Match {
     }
 }
 
+/// [`matches`] for a raw remote URL: canonicalizes it first (an unusable URL
+/// matches nothing) and allows a path-only match only for an ssh or scp-style
+/// remote, where a per-account host alias (`git@github-work:acme/app.git`)
+/// explains the unknown host. An `http(s)` remote names its real host, so a
+/// same path on another forge is a different repo, never a proposal.
+pub fn matches_url(listed: &[RepoKey], raw: &str) -> Match {
+    let Ok(key) = canonicalize(raw) else {
+        return Match::None;
+    };
+    match matches(listed, &key) {
+        Match::PathOnly(_) if is_http(raw) => Match::None,
+        found => found,
+    }
+}
+
+fn is_http(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,5 +441,28 @@ mod tests {
             matches(&[], &key("https://github.com/acme/app")),
             Match::None
         );
+    }
+
+    #[test]
+    fn path_only_from_a_raw_url_needs_an_ssh_or_scp_remote() {
+        let listed = [key("https://github.com/acme/app")];
+        for alias in [
+            "git@github-work:acme/app.git",
+            "ssh://git@github-work/acme/app.git",
+        ] {
+            assert_eq!(matches_url(&listed, alias), Match::PathOnly(0), "{alias}");
+        }
+        // An https remote on another forge is another repo, not an alias.
+        for other in [
+            "https://gitlab.example.com/acme/app.git",
+            "HTTP://bitbucket.example.org/acme/app",
+        ] {
+            assert_eq!(matches_url(&listed, other), Match::None, "{other}");
+        }
+        assert_eq!(
+            matches_url(&listed, "https://github.com/acme/app.git"),
+            Match::Exact(0)
+        );
+        assert_eq!(matches_url(&listed, "not a url"), Match::None);
     }
 }

@@ -248,10 +248,7 @@ fn match_clone(toplevel: &Path, listed: &[RepoKey]) -> Option<(RepoKey, MatchKin
     let mut path_only = None;
     for remote in &remotes {
         for url in &remote.urls {
-            let Ok(key) = repo_key::canonicalize(url) else {
-                continue;
-            };
-            match repo_key::matches(listed, &key) {
+            match repo_key::matches_url(listed, url) {
                 repo_key::Match::Exact(i) => {
                     return Some((listed[i].clone(), MatchKind::Exact, remote.name.clone()))
                 }
@@ -276,8 +273,7 @@ fn clone_matches_key(toplevel: &Path, listed: &[RepoKey], key: &RepoKey) -> bool
     remotes
         .iter()
         .flat_map(|r| &r.urls)
-        .filter_map(|url| repo_key::canonicalize(url).ok())
-        .any(|k| match repo_key::matches(listed, &k) {
+        .any(|url| match repo_key::matches_url(listed, url) {
             repo_key::Match::Exact(i) | repo_key::Match::PathOnly(i) => &listed[i] == key,
             repo_key::Match::None => false,
         })

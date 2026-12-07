@@ -1010,10 +1010,7 @@ pub fn match_remotes(remotes: &[Remote], listed: &[RepoKey]) -> Vec<(RepoKey, Ma
         (Vec::new(), Vec::new());
     for remote in remotes {
         for url in &remote.urls {
-            let Ok(key) = repo_key::canonicalize(url) else {
-                continue;
-            };
-            let (slot, i, kind) = match repo_key::matches(listed, &key) {
+            let (slot, i, kind) = match repo_key::matches_url(listed, url) {
                 repo_key::Match::Exact(i) => (&mut exact, i, MatchKind::Exact),
                 repo_key::Match::PathOnly(i) => (&mut path_only, i, MatchKind::PathOnly),
                 repo_key::Match::None => continue,
