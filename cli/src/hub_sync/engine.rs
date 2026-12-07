@@ -714,6 +714,16 @@ fn link_diff(
             removed.push(s);
         }
     }
+    // A link only respelled (`.git` added, host case changed) renders the
+    // same canonical URL on both sides: it neither leaves nor joins the list.
+    // Refusals stay on both sides (two refused links may differ).
+    let respelled: Vec<String> = added
+        .iter()
+        .filter(|s| !s.starts_with("refused:") && removed.contains(s))
+        .cloned()
+        .collect();
+    added.retain(|s| !respelled.contains(s));
+    removed.retain(|s| !respelled.contains(s));
     (added, removed)
 }
 
@@ -1529,9 +1539,11 @@ impl<R: ForgeRunner> Engine<'_, R> {
             o.paths = held_paths;
             o.commits = commits;
             o.deleted = pin_deleted;
-            if let (Some(old), Some(new)) = (links_of(&old_marker), links_of(&new_marker)) {
-                (o.links_added, o.links_removed) = link_diff(&old, &new);
-            }
+            // An invalid marker follows no link, so for the report it lists
+            // none: a held fix of a broken marker shows every link it adds.
+            let shown_links = |m: &MarkerState| links_of(m).unwrap_or_default();
+            (o.links_added, o.links_removed) =
+                link_diff(&shown_links(&old_marker), &shown_links(&new_marker));
             return Ok(o);
         }
         if !same {
@@ -1851,5 +1863,27 @@ mod tests {
         assert_eq!((kept.len(), cut), (100, true));
         let (kept, cut) = drain(Some(&data[..]), 20_000);
         assert_eq!((kept.len(), cut), (20_000, false));
+    }
+
+    #[test]
+    fn link_diff_ignores_respellings_and_never_repeats_raw_text() {
+        let list = |code: &[&str]| -> (Vec<String>, Vec<String>) {
+            (code.iter().map(|s| s.to_string()).collect(), Vec::new())
+        };
+        // `.git` and host case are respellings of the same repo.
+        let (added, removed) = link_diff(
+            &list(&["https://github.com/acme/app", "https://github.com/acme/old"]),
+            &list(&[
+                "https://GitHub.com/acme/app.git",
+                "https://u:secret@github.com/acme/x",
+            ]),
+        );
+        assert_eq!(added, ["refused:code_link_userinfo"]);
+        assert_eq!(removed, ["https://github.com/acme/old"]);
+        assert!(!format!("{added:?}{removed:?}").contains("secret"));
+        // A broken marker made valid lists everything it adds.
+        let (added, removed) = link_diff(&list(&[]), &list(&["https://github.com/acme/app"]));
+        assert_eq!(added, ["https://github.com/acme/app"]);
+        assert!(removed.is_empty());
     }
 }

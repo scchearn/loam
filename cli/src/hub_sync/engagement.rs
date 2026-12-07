@@ -260,6 +260,24 @@ fn match_clone(toplevel: &Path, listed: &[RepoKey]) -> Option<(RepoKey, MatchKin
     path_only
 }
 
+/// Whether any remote of the work tree at `toplevel` matches `key` among
+/// `listed` (exactly, or path-only by the same rule [`match_clone`] uses).
+/// Unlike [`match_clone`] it does not stop at the first matching remote, so a
+/// clone whose remotes match two listed repos keeps a candidate for each.
+fn clone_matches_key(toplevel: &Path, listed: &[RepoKey], key: &RepoKey) -> bool {
+    let Ok(remotes) = clones::remotes(toplevel) else {
+        return false;
+    };
+    remotes
+        .iter()
+        .flat_map(|r| &r.urls)
+        .filter_map(|url| repo_key::canonicalize(url).ok())
+        .any(|k| match repo_key::matches(listed, &k) {
+            repo_key::Match::Exact(i) | repo_key::Match::PathOnly(i) => &listed[i] == key,
+            repo_key::Match::None => false,
+        })
+}
+
 /// A recorded path that is still a work tree root on this machine.
 fn present(path: &str) -> bool {
     clones::is_work_tree(Path::new(path))
@@ -364,7 +382,7 @@ pub fn refresh_clones(
                 let still = present(&r.path)
                     && crate::state::resolve_wiki_root(path).is_none()
                     && clones::path_allowed(path, registry).is_ok()
-                    && match_clone(path, &keys).is_some_and(|(k, _, _)| k == r.key);
+                    && clone_matches_key(path, &keys, &r.key);
                 if !still {
                     forgotten = true;
                     continue;

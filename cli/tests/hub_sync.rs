@@ -2217,17 +2217,25 @@ impl GitRecorder {
         let calls = fs::read_to_string(&self.log).unwrap_or_default();
         assert!(!calls.is_empty(), "the recorder saw no git call");
         for repo in repos {
-            let repo = fs::canonicalize(repo)
+            // Both spellings: macOS temp dirs sit behind a `/var` symlink, so
+            // an argv path may be the raw one while `pwd -P` is canonical.
+            let canonical = fs::canonicalize(repo)
                 .unwrap_or_else(|_| repo.to_path_buf())
                 .to_string_lossy()
                 .into_owned();
+            let raw = repo.to_string_lossy().into_owned();
             for line in calls.lines() {
                 let (cwd, argv) = line.split_once('\t').unwrap_or((line, ""));
-                assert!(!cwd.starts_with(&repo), "git ran in a code repo: {line}");
-                assert!(
-                    !argv.contains(&repo),
-                    "git was pointed at a code repo: {line}"
-                );
+                for repo in [&canonical, &raw] {
+                    assert!(
+                        !cwd.starts_with(repo.as_str()),
+                        "git ran in a code repo: {line}"
+                    );
+                    assert!(
+                        !argv.contains(repo.as_str()),
+                        "git was pointed at a code repo: {line}"
+                    );
+                }
             }
         }
     }
@@ -2326,6 +2334,33 @@ fn code_sync_records_ledger_candidates_and_never_binds() {
     let again = e.code_with(&mut m, &inputs, &opts, &mut map, &ledger);
     assert_eq!(row(&again, API_URL).detail, "count=2");
     assert_eq!(map.records.len(), 2);
+}
+
+#[test]
+fn code_a_candidate_matching_a_second_remote_is_kept() {
+    let w = World::new();
+    let e = Engagement::new(&w, &[CLIENT_URL, API_URL]);
+    let mut m = Machine::new(&w);
+    let inputs = e.inputs();
+    let opts = m.options();
+    m.sync(&inputs, &opts);
+    let col = m.entry("1").collection.clone();
+    // `origin` is one listed repo, `upstream` another: the candidate recorded
+    // for the second must survive re-verification.
+    let fork = user_clone(&w, "work/fork", CLIENT_URL);
+    git_in(&fork, &["remote", "add", "upstream", API_URL]);
+    let mut map = CloneMap {
+        records: vec![record(RecordState::Candidate, API_URL, &fork, &col)],
+        ..CloneMap::default()
+    };
+    let report = e.code_with(&mut m, &inputs, &opts, &mut map, &[]);
+    assert!(
+        !report.notes.iter().any(|n| n == "code_candidate_forgotten"),
+        "{:?}",
+        report.notes
+    );
+    assert_eq!(row(&report, API_URL).status, "candidate");
+    assert_eq!(map.records.len(), 1);
 }
 
 #[test]
