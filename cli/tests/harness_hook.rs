@@ -855,6 +855,15 @@ mod engagement {
 
     const CURSOR: &str = r#"{"id":"cursor","key":"additional_context"}"#;
 
+    /// `~` joined with `rel`'s `/`-separated segments, as the renderer spells
+    /// it on this platform (`~\work\app` on Windows).
+    fn tilde(rel: &str) -> String {
+        rel.split('/')
+            .fold(PathBuf::from("~"), |p, s| p.join(s))
+            .display()
+            .to_string()
+    }
+
     /// A machine with one live engagement hub at `<root>/hubs/acme` and a
     /// user's clone at `<root>/work/app` (`origin` an scp remote). `HOME` is
     /// the root, so injected paths read `~/…`.
@@ -1045,7 +1054,7 @@ mod engagement {
         let path_env: Option<&str> = None;
 
         let proposed = machine.session(&machine.clone.join("src"), path_env);
-        let shown = Path::new("~").join("work/app").display().to_string();
+        let shown = tilde("work/app");
         assert!(
             proposed.contains(&format!(
                 "Possible engagement repo https://github.com/acme/app listed by {}; ask the user, then confirm with <native-runtime-command> hub code add {shown}",
@@ -1070,7 +1079,7 @@ mod engagement {
         machine.code_add(&machine.clone);
         let after_add = machine.map_bytes();
         let confirmed = machine.session(&machine.clone.join("src"), path_env);
-        let hub = Path::new("~").join("hubs/acme").display().to_string();
+        let hub = tilde("hubs/acme");
         assert!(
             confirmed.contains(&format!(
                 "Engagement hub: {hub} · {} · memory goes to the hub, never into this repo\nHub tier: engagement — ",
@@ -1153,7 +1162,7 @@ mod engagement {
             .filter(|l| l.starts_with("Code repo: "))
             .collect();
         assert_eq!(lines.len(), 10, "{body}");
-        let w = |rel: &str| Path::new("~").join(rel).display().to_string();
+        let w = tilde;
         assert_eq!(
             lines[0],
             format!("Code repo: https://github.com/acme/app → {}", w("work/app"))
