@@ -58,6 +58,9 @@ test('setup guide and skeleton describe user-kept client clones, not sync-made o
   assert.match(setup, /`legacy_clone`/);
   assert.doesNotMatch(setup, /<hub>:<url>|pending client (code )?links/, 'retired link accepts are gone');
   assert.match(setup, /hub sync \[--dry-run\] \[--accept <collection-or-repo-id>@<full-oid>\]\.\.\. /);
+  // Re-pinning to 1.4.0 turns on HUB009: clean existing hits first, index.md and log.md above all.
+  assert.match(setup, /unscoped `<native-runtime-command> lint --only hub <clone>` and clean every HUB009 hit/);
+  assert.match(setup, /`wiki\/index\.md` and `wiki\/log\.md`/);
 });
 
 test('PR template headings are filled by the promote script field matcher', () => {

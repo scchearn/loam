@@ -66,7 +66,7 @@ test('github template: every uses is a 40-hex SHA with a tag comment', () => {
 
 test('templates: runtime pin and manifest SHA-256 check', () => {
   for (const body of [ghBody, adoBody]) {
-    assert.match(body, /LOAM_RUNTIME_VERSION: "1\.2\.0"/);
+    assert.match(body, /LOAM_RUNTIME_VERSION: "1\.4\.0"/);
     assert.match(body, /releases\/download\/cli-v\$\{LOAM_RUNTIME_VERSION\}/);
     assert.match(body, /loam-runtime-manifest\.json/);
     assert.match(body, /sha256sum -c -/);

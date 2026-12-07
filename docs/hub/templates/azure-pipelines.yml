@@ -28,12 +28,12 @@ pool:
 
 variables:
   # Pinned runtime release (cli-v<version>); bump through a reviewed PR.
-  LOAM_RUNTIME_VERSION: "1.2.0"
+  LOAM_RUNTIME_VERSION: "1.4.0"
   LOAM_RUNTIME_TARGET: x86_64-unknown-linux-musl
   # SHA-256 of the loam-x86_64-unknown-linux-musl asset, from that release's
   # loam-runtime-manifest.json. Bump it together with LOAM_RUNTIME_VERSION.
   # The gate refuses to run while it is not 64 hex characters.
-  LOAM_RUNTIME_SHA256: 95b8bc8ff8c967eb05a63ef10ad082a2dee4bc3188429dbbef54651f9c337c3d
+  LOAM_RUNTIME_SHA256: 2fc80311bffa28a0059b2fac06beacba2e5940545d2cee8b06d6ef4ffb8ce9f7
   GITLEAKS_VERSION: "8.28.0"
   GITLEAKS_SHA256: a65b5253807a68ac0cafa4414031fd740aeb55f54fb7e55f386acb52e6a840eb
 
