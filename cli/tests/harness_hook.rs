@@ -1419,8 +1419,15 @@ mod hub_checkout {
         let before_config = snapshot(&machine.config);
         let proposed = machine.session(path_env);
         let shown = tilde("work/acme-hub");
+        // The command carries the full path, quoted for the platform.
+        let full = canonical_path(&machine.checkout);
+        let quoted = if cfg!(windows) {
+            format!("'{}'", full.replace('\'', "''"))
+        } else {
+            format!("'{}'", full.replace('\'', "'\\''"))
+        };
         let line = format!(
-            "Possible hub checkout: {shown} is a working copy of {} (org hub); ask the user, then run <native-runtime-command> hub checkout add {shown}",
+            "Possible hub checkout: {shown} is a working copy of {} (org hub); ask the user, then run <native-runtime-command> hub checkout add {quoted}",
             Machine::collection()
         );
         assert_eq!(proposed.matches(&line).count(), 1, "{proposed}");

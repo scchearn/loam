@@ -1211,6 +1211,80 @@ mod hub_checkout {
     }
 
     #[test]
+    fn a_checkout_inside_a_synced_root_proposes_nothing_as_add_refuses_it() {
+        let mut world = World::origin();
+        world.list("r_hub1", "https://github.com/acme/hub", Tier::Org);
+        world.write();
+        assert!(world.state(&world.checkout).get("hub_candidate").is_some());
+        let esc = |p: &Path| p.to_string_lossy().replace('\\', "\\\\");
+        fs::write(
+            world.config.join("config.json"),
+            format!(
+                "{{\"hub\":{{\"synced_roots\":[\"{}\"]}}}}",
+                esc(&world.root.join("work"))
+            ),
+        )
+        .unwrap();
+        let state = world.state(&world.checkout);
+        assert!(state.get("hub_candidate").is_none(), "{state:?}");
+        assert!(state.get("hub_candidate_ambiguous").is_none());
+    }
+
+    #[test]
+    fn an_exact_match_on_an_adopted_hub_hides_a_path_only_match_as_add_does() {
+        let mut world = World::new(
+            "[remote \"origin\"]\n\turl = git@github.com:acme/hub.git\n[remote \"work\"]\n\turl = git@gh-work:acme/other.git\n",
+        );
+        world.list("r_hub1", "https://github.com/acme/hub", Tier::Org);
+        world.list("r_other", "https://github.com/acme/other", Tier::Org);
+        let elsewhere = world.root.join("elsewhere/hub");
+        fs::create_dir_all(elsewhere.join("wiki")).unwrap();
+        world.adopt(
+            "r_hub1",
+            "https://github.com/acme/hub",
+            Tier::Org,
+            &elsewhere,
+        );
+        world.write();
+        let state = world.state(&world.checkout);
+        assert!(state.get("hub_candidate").is_none(), "{state:?}");
+        assert!(state.get("hub_candidate_ambiguous").is_none());
+    }
+
+    #[test]
+    fn two_matches_stay_ambiguous_when_one_hub_is_adopted_elsewhere() {
+        let mut world = World::new(
+            "[remote \"origin\"]\n\turl = git@github.com:acme/hub.git\n[remote \"upstream\"]\n\turl = https://github.com/acme/hub-mirror\n",
+        );
+        world.list("r_hub1", "https://github.com/acme/hub", Tier::Org);
+        let mirror = world.list(
+            "r_hub2",
+            "https://github.com/acme/hub-mirror",
+            Tier::Restricted,
+        );
+        let elsewhere = world.root.join("elsewhere/hub");
+        fs::create_dir_all(elsewhere.join("wiki")).unwrap();
+        world.adopt(
+            "r_hub1",
+            "https://github.com/acme/hub",
+            Tier::Org,
+            &elsewhere,
+        );
+        world.write();
+        let state = world.state(&world.checkout);
+        assert!(state.get("hub_candidate").is_none(), "{state:?}");
+        let ambiguous = state.get("hub_candidate_ambiguous").expect("ambiguous");
+        let collections: Vec<&str> = ambiguous
+            .get("collections")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(collections, vec![mirror.as_str()]);
+    }
+
+    #[test]
     fn an_unreadable_checkout_map_proposes_nothing_and_never_breaks_state() {
         let world = World::origin();
         fs::write(world.config.join("hubs/hub-checkouts.json"), "{not json").unwrap();

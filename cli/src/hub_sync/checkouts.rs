@@ -831,18 +831,20 @@ impl Checkouts {
         }
     }
 
-    /// Crash recovery: drops adopted records whose collection has no
-    /// registry entry (prune dropped the entry, then stopped before the
-    /// record). Candidates stay. Returns the dropped records.
+    /// Crash recovery: drops adopted records whose hub has no registry
+    /// entry pointing at the record's path: prune dropped the entry, `add`
+    /// saved the record but not the entry, or `remove` repointed the entry
+    /// but did not drop the record. Candidates stay. Returns the dropped
+    /// records.
     pub fn drop_orphans(&mut self, registry: &Registry) -> Vec<Record> {
         let (orphans, kept): (Vec<Record>, Vec<Record>) = std::mem::take(&mut self.records)
             .into_iter()
             .partition(|r| {
                 r.state == RecordState::Adopted
-                    && !registry
-                        .entries
-                        .iter()
-                        .any(|e| e.collection == r.collection)
+                    && !registry.entries.iter().any(|e| {
+                        e.collection == r.collection
+                            && same_path(Path::new(&e.path), Path::new(&r.path))
+                    })
             });
         self.records = kept;
         orphans
@@ -1396,7 +1398,14 @@ mod tests {
         let mut map = sample(base);
         let mut registry = Registry::default();
         registry.entries.push(entry(COMMERCIAL_ID));
-        // Every adopted record has its entry: nothing dropped.
+        // The hub's entry points elsewhere (`add` saved the record, then
+        // stopped before the entry; or `remove` repointed the entry, then
+        // stopped before the record): the record goes.
+        let mut stale = map.clone();
+        assert_eq!(stale.drop_orphans(&registry).len(), 1);
+        assert_eq!(stale.records.len(), 1);
+        // Every adopted record has its entry at its path: nothing dropped.
+        registry.entries[0].path = format!("{base}/commercial");
         assert!(map.drop_orphans(&registry).is_empty());
         assert_eq!(map.records.len(), 2);
         // Prune dropped the entry and stopped: the record goes, the

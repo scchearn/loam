@@ -1252,12 +1252,16 @@ fn engagement_candidate_line(state: &Value) -> Option<String> {
 /// An unbound loam that is the user's own working copy of a listed hub: a
 /// proposal, never a binding.
 fn hub_candidate_line(state: &Value) -> Option<String> {
+    // The command carries the full path, quoted for the platform's shell;
+    // the prose shows it `~`-relative.
+    let arg = |value: &Value| quote_arg(Path::new(field(value, "path")));
     if let Some(candidate) = state.get("hub_candidate") {
         let path = shown_path(field(candidate, "path"));
         return Some(format!(
-            "Possible hub checkout: {path} is a working copy of {} ({} hub); ask the user, then run <native-runtime-command> hub checkout add {path}",
+            "Possible hub checkout: {path} is a working copy of {} ({} hub); ask the user, then run <native-runtime-command> hub checkout add {}",
             clean_text(field(candidate, "collection"), CONTEXT_LIMIT),
-            clean_text(field(candidate, "tier"), CONTEXT_LIMIT)
+            clean_text(field(candidate, "tier"), CONTEXT_LIMIT),
+            arg(candidate)
         ));
     }
     let ambiguous = state.get("hub_candidate_ambiguous")?;
@@ -1274,8 +1278,9 @@ fn hub_candidate_line(state: &Value) -> Option<String> {
         })
         .unwrap_or_default();
     Some(format!(
-        "Possible hub checkout: {path} matches {}; ambiguous, nothing is bound: ask the user which one, then run <native-runtime-command> hub checkout add {path} --hub <collection>",
-        collections.join(", ")
+        "Possible hub checkout: {path} matches {}; ambiguous, nothing is bound: ask the user which one, then run <native-runtime-command> hub checkout add {} --hub <collection>",
+        collections.join(", "),
+        arg(ambiguous)
     ))
 }
 
@@ -1851,19 +1856,25 @@ mod tests {
     #[test]
     fn hub_candidate_lines_pin_the_text() {
         let parse = |text: &str| crate::json::parse(text).unwrap();
+        // The command quotes the path for the platform's shell.
+        let quoted = if cfg!(windows) {
+            "'/srv/my work/o''hub'"
+        } else {
+            "'/srv/my work/o'\\''hub'"
+        };
         let candidate = parse(
-            r#"{"hub_candidate":{"collection":"hub-0123abcd","tier":"org","match":"exact","path":"/srv/work/hub"}}"#,
+            r#"{"hub_candidate":{"collection":"hub-0123abcd","tier":"org","match":"exact","path":"/srv/my work/o'hub"}}"#,
         );
         assert_eq!(
             super::hub_candidate_line(&candidate).unwrap(),
-            "Possible hub checkout: /srv/work/hub is a working copy of hub-0123abcd (org hub); ask the user, then run <native-runtime-command> hub checkout add /srv/work/hub"
+            format!("Possible hub checkout: /srv/my work/o'hub is a working copy of hub-0123abcd (org hub); ask the user, then run <native-runtime-command> hub checkout add {quoted}")
         );
         let ambiguous = parse(
-            r#"{"hub_candidate_ambiguous":{"collections":["hub-a","hub-b"],"path":"/srv/work/hub"}}"#,
+            r#"{"hub_candidate_ambiguous":{"collections":["hub-a","hub-b"],"path":"/srv/my work/o'hub"}}"#,
         );
         assert_eq!(
             super::hub_candidate_line(&ambiguous).unwrap(),
-            "Possible hub checkout: /srv/work/hub matches hub-a, hub-b; ambiguous, nothing is bound: ask the user which one, then run <native-runtime-command> hub checkout add /srv/work/hub --hub <collection>"
+            format!("Possible hub checkout: /srv/my work/o'hub matches hub-a, hub-b; ambiguous, nothing is bound: ask the user which one, then run <native-runtime-command> hub checkout add {quoted} --hub <collection>")
         );
         assert_eq!(super::hub_candidate_line(&parse("{}")), None);
     }
