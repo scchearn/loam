@@ -3,7 +3,8 @@
 # Usage: scan-promotion.sh --runtime <loam> --repo <worktree> --base <ref> [--text <file>]... [--branch <name>] [--deny-file <file>] [--source-repo <dir>]
 #   --runtime   the native loam runtime; `hub scan-paths` checks the PR text, branch name and commit messages
 #               for home-directory paths (HUB009). A runtime without it blocks the scan.
-#   --source-repo the non-org source repository: its directory name, remote name and remote path are denied
+#   --source-repo the non-org source repository: its full remote path is denied. Its directory and repo
+#               names are not: client names may stay in the org hub (anonymous clients go in --deny-file).
 #   --text      drafted PR title/body files (scanned as text; also checked against the deny list)
 #   --deny-file one entry per line: a restricted name (case-insensitive, fixed string) or
 #               `figure:<number>` (matched after dropping separators, currency symbols and k/m suffixes)
@@ -63,9 +64,13 @@ case "$?" in 0) ;; 1) echo "FINDING: gitleaks reported a secret in the PR text o
 # 3. Restricted names and figures over diff, commit messages, PR text and branch name.
 if [ -n "$srcrepo" ]; then
   : >> "$work/deny-auto"
-  basename "$srcrepo" >> "$work/deny-auto"
   sr="$(gitenv -C "$srcrepo" remote get-url origin 2>/dev/null || true)"
-  [ -z "$sr" ] || { sr="${sr%.git}"; basename "$sr" >> "$work/deny-auto"; printf '%s\n' "${sr#*://}" >> "$work/deny-auto"; }
+  # Normalise any remote form to host/path: drop scheme, user and port, scp `:` to `/`, `.git`;
+  # an Azure DevOps SSH remote becomes its https path.
+  [ -z "$sr" ] || printf '%s\n' "$sr" | sed -E \
+    -e 's#^[A-Za-z][A-Za-z0-9+.-]*://##' -e 's#^[^/@]*@##' -e 's#^([^/:]+):[0-9]+/#\1/#' -e 's#^([^/:]+):#\1/#' \
+    -e 's#/+$##' -e 's#\.[Gg][Ii][Tt]$##' -e 's#^ssh\.dev\.azure\.com/v3/([^/]+)/([^/]+)/([^/]+)$#dev.azure.com/\1/\2/_git/\3#' \
+    >> "$work/deny-auto"
   if [ -n "$deny" ]; then cat "$deny" "$work/deny-auto" > "$work/deny-all"; else cp "$work/deny-auto" "$work/deny-all"; fi
   deny="$work/deny-all"
 fi

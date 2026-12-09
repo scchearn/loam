@@ -12,7 +12,7 @@
 
 ## Client detail
 
-<!-- Confirm client-identifying names, figures and restricted titles were stripped -->
+<!-- Client names may stay. Confirm money, deal terms, credentials, personal details, restricted titles and anonymous clients' names were stripped -->
 
 ## Links
 

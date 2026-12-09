@@ -16,7 +16,7 @@ Content may move from hub A to hub B only if B's readers are within A's readers,
 - Nothing from which one person's restricted value can be recovered.
 - No restricted titles or links in less-restricted hubs; titles leak by name.
 - Links run one way, from the more restricted page to the less restricted.
-- Engagement to org: generalize and strip client-identifying detail. The stamp `origin` is opaque for non-org sources.
+- Engagement to org: client names stay; strip what only the engagement's or the commercial hub's readers may know: money, deal and contract terms, credentials, people's personal details, restricted titles, and anything the client has not cleared. A client that must stay anonymous goes in the promotion's deny file. The stamp `origin` is opaque for non-org sources.
 - Nothing moves between engagement hubs.
 - Client-shared to engagement: only what the client permits.
 - Never restricted to local.

@@ -52,7 +52,7 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 for v in runtime clone page session forge origin_tier actor; do [ -n "${!v}" ] || die "missing --${v//_/-}"; done
-[ "$attest" -eq 1 ] || die "pass --attest-flow only after applying the hub flow rule and stripping client-identifying detail" 4
+[ "$attest" -eq 1 ] || die "pass --attest-flow only after applying the hub flow rule and stripping what only the source's readers may know" 4
 [ -f "$page" ] || die "no such page" 4
 [ -d "$clone/.git" ] || [ -f "$clone/.git" ] || die "not a git clone: --clone"
 case "$origin_tier" in
@@ -294,7 +294,7 @@ fill() {
     *ummary*|*hat*|*hange*) printf '%s (%s).' "${summary:-$title}" "$mode" ;;
     *rovenance*|*ource*|*rigin*|*tamp*) printf 'Origin %s, revision %s, actor %s, trust tier at promotion %s (claimed, not verified here).' "$origin" "$rev12" "$actor" "$tier" ;;
     *low*) printf 'Flow rule applied for %s to org; the promoting agent attests it generalized the content. Enforcement is judgment.' "${origin_tier/local/restricted}" ;;
-    *lient*|*dentif*|*eneraliz*) printf 'Client-identifying detail stripped; the restricted-name and figure scan found nothing.' ;;
+    *lient*|*dentif*|*eneraliz*) printf 'Client names kept; money, deal terms, credentials, personal details and restricted titles stripped; the restricted-name and figure scan found nothing.' ;;
     *ink*) printf '%s link(s) with no target in the hub were flattened to plain text.' "$nflat" ;;
     *rotected*|*onfig*) printf 'No protected paths touched. Changed files:\n%s' "$files" ;;
     *ecret*|*can*|*itleaks*) printf 'gitleaks (pinned config) is clean over the branch commits and this text.' ;;
