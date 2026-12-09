@@ -59,7 +59,12 @@ try {
     if ($DenyFile) { $entries += [System.IO.File]::ReadAllText($DenyFile, $utf8) -split "`r?`n" }
     if ($SourceRepo) {
         $sr = (& git -C $SourceRepo remote get-url origin 2>$null)
-        if ($LASTEXITCODE -eq 0 -and $sr) { $sr = $sr -replace '\.git$', ''; $entries += ($sr -replace '^[a-z]+://', '') }
+        if ($LASTEXITCODE -eq 0 -and $sr) {
+            # Same host/path normalisation as scan-promotion.sh.
+            $sr = "$sr".Trim() -replace '^[a-z][a-z0-9+.-]*://', '' -replace '^[^/@]*@', '' -replace '^([^/:]+):[0-9]+/', '$1/' -replace '^([^/:]+):', '$1/'
+            $sr = $sr -replace '/+$', '' -replace '\.git$', '' -replace '^ssh\.dev\.azure\.com/v3/([^/]+)/([^/]+)/([^/]+)$', 'dev.azure.com/$1/$2/_git/$3'
+            $entries += $sr
+        }
     }
     if ($entries.Count -gt 0) {
         $terms = @($entries | Where-Object { $_.Trim() -ne '' -and $_ -notmatch '^\s*#' -and $_ -notmatch '^figure:' })

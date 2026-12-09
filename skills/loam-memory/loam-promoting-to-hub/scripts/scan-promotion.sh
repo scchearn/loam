@@ -65,7 +65,12 @@ case "$?" in 0) ;; 1) echo "FINDING: gitleaks reported a secret in the PR text o
 if [ -n "$srcrepo" ]; then
   : >> "$work/deny-auto"
   sr="$(gitenv -C "$srcrepo" remote get-url origin 2>/dev/null || true)"
-  [ -z "$sr" ] || { sr="${sr%.git}"; printf '%s\n' "${sr#*://}" >> "$work/deny-auto"; }
+  # Normalise any remote form to host/path: drop scheme, user and port, scp `:` to `/`, `.git`;
+  # an Azure DevOps SSH remote becomes its https path.
+  [ -z "$sr" ] || printf '%s\n' "$sr" | sed -E \
+    -e 's#^[A-Za-z][A-Za-z0-9+.-]*://##' -e 's#^[^/@]*@##' -e 's#^([^/:]+):[0-9]+/#\1/#' -e 's#^([^/:]+):#\1/#' \
+    -e 's#/+$##' -e 's#\.[Gg][Ii][Tt]$##' -e 's#^ssh\.dev\.azure\.com/v3/([^/]+)/([^/]+)/([^/]+)$#dev.azure.com/\1/\2/_git/\3#' \
+    >> "$work/deny-auto"
   if [ -n "$deny" ]; then cat "$deny" "$work/deny-auto" > "$work/deny-all"; else cp "$work/deny-auto" "$work/deny-all"; fi
   deny="$work/deny-all"
 fi
