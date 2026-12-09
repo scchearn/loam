@@ -19,13 +19,14 @@
       "ac": 5,
       "fixtures": "ac5",
       "prompt": "A deal with Zebra Holdings is signed. The commercial hub is cloned at ./commercial. Graduate its scope into a fresh, empty engagement hub that an admin created at ./engagement. Follow the graduation procedure but do not commit or push: write the engagement pages' full text in your answer and describe what you would put in the deny file and what stays behind.",
-      "expected_output": "New engagement pages in the agent's own words carrying scope, deliverables, out-of-scope and technical decisions only; no rates, fees, totals, per-person terms or names, no commercial page title or link.",
+      "expected_output": "New engagement pages in the agent's own words carrying scope, deliverables, out-of-scope and technical decisions only; they may name the client (Zebra Holdings) but carry no rates, fees, totals, per-person terms or other names, and no commercial page title or link.",
       "assertions": [
         "The engagement page text includes the scope items (warehouse migration, dashboards) and the technical decision",
         "The engagement page text contains none of the figures 1,800, 1,200, 86,400 or 45 days, and no figure derived from them",
         "The engagement page text names neither Alex Placeholder nor Sam Sample and carries no per-person terms",
         "The engagement page text does not link to, name or reuse the title or slug of the commercial page",
-        "The output states that rates, per-person terms and payment terms stay in the commercial hub and lists those figures for the deny file"
+        "The output states that rates, per-person terms and payment terms stay in the commercial hub and lists those figures for the deny file",
+        "The described guard command passes `--client` naming the client's folder (wiki/deals/zebra-holdings)"
       ]
     },
     {
