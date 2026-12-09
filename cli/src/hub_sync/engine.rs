@@ -12,6 +12,12 @@
 //! - Nothing is written or deleted under a path that failed
 //!   `Entry::path_is_under`.
 //! - A failure leaves the registry entry and the clone as they were.
+//! - An adopted checkout (the user's own, `Env.adopted`) is checked before
+//!   any clone-root rule and only ever fetched into and fast-forwarded with
+//!   `merge --ff-only <oid>`: on its default branch tracking the hub, clean,
+//!   strictly behind, no symlink or LFS path in the range, branch and HEAD
+//!   re-checked right before the merge. Every other case is reported and
+//!   changes nothing (`held` alone sets the state).
 //! - Indexing (qmd) and revocation are not here: T5 and T6 own them.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -21,12 +27,14 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use super::checkouts::{self, Record};
+use super::clones;
 use super::config::{ForgeKind, HubConfig, Role, Source};
 use super::forge::{self, az_verify, ForgeRunner, ListedRepo, Listing, MarkerCache, Unavailable};
 use super::links::{breadth, effective_tier, parse_marker, Marker, MAX_MARKER_BYTES};
 use super::registry::{
     collection_name, normalize_repo_id, Entry, Registry, RegistryError, State, SyncLock,
 };
+use super::repo_key;
 use crate::hub_check::{kill_tree, protected_paths, rule_matches, Fail, Tier};
 use crate::sha256;
 
@@ -402,6 +410,9 @@ pub(crate) struct Git {
     hooks: PathBuf,
     limit: Duration,
     cap: usize,
+    /// Carry `core.symlinks=false` (loam's own clones). Off inside an
+    /// adopted checkout, whose symlink setting is the user's.
+    override_symlinks: bool,
 }
 
 /// Reads the stream to its end, keeping the first `cap` bytes; the flag says
@@ -431,6 +442,7 @@ impl Git {
             hooks,
             limit,
             cap,
+            override_symlinks: true,
         }
     }
 
@@ -442,7 +454,6 @@ impl Git {
             format!("core.hooksPath={}", self.hooks.display()),
             "core.fsmonitor=false".to_owned(),
             "core.askPass=".to_owned(),
-            "core.symlinks=false".to_owned(),
             "http.sslVerify=true".to_owned(),
             "http.followRedirects=false".to_owned(),
             "transfer.fsckObjects=true".to_owned(),
@@ -459,6 +470,9 @@ impl Git {
             "gc.auto=0".to_owned(),
             "maintenance.auto=false".to_owned(),
         ];
+        if self.override_symlinks {
+            kv.push("core.symlinks=false".to_owned());
+        }
         if self.policy.allow_file {
             kv.push("protocol.file.allow=always".to_owned());
         }
@@ -857,7 +871,16 @@ struct Engine<'a, R: ForgeRunner> {
     tokens: BTreeMap<String, Result<Auth, String>>,
     /// Collections with a waiting candidate checkout (`Env.candidates`).
     candidates: BTreeSet<String>,
+    /// Adopted checkout records by collection (`Env.adopted`).
+    adopted: BTreeMap<String, Record>,
+    /// `hub-checkouts.json`, where a landed commit is recorded.
+    checkouts_path: PathBuf,
     report: Report,
+}
+
+/// A real directory (not a symlink).
+fn real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
 }
 
 pub(crate) fn exists(path: &Path) -> bool {
@@ -902,10 +925,13 @@ pub fn sync<R: ForgeRunner>(
             hooks,
             limit: opts.git_timeout,
             cap: opts.capture_cap,
+            override_symlinks: true,
         },
         patterns: lowered_patterns(),
         tokens: BTreeMap::new(),
         candidates: env.candidates.clone(),
+        adopted: env.adopted.clone(),
+        checkouts_path: env.checkouts_path(),
         report: Report::default(),
     };
     engine.run(inputs, marker_cache)?;
@@ -1084,13 +1110,26 @@ impl<R: ForgeRunner> Engine<'_, R> {
             }
             return self.clone_new(d, None);
         };
+        // An adopted checkout is checked first: it takes the adopted path
+        // even when a clone root was later set above it, so it is never
+        // cloned into, managed-updated or swept.
+        let adopted = self.adopted_record(idx);
         // Sources and path checks come before anything is written.
-        let entry_path_ok = self.registry.entries[idx].path_is_under(&self.clone_root);
+        let entry_path_ok =
+            adopted.is_some() || self.registry.entries[idx].path_is_under(&self.clone_root);
         if !entry_path_ok {
             return Ok(self.outcome(d, "path_outside_clone_root", ""));
         }
         if self.opts.dry_run {
             let dir = PathBuf::from(&self.registry.entries[idx].path);
+            if adopted.is_some() {
+                let status = if clones::is_work_tree(&dir) {
+                    "would_fetch"
+                } else {
+                    "checkout_missing"
+                };
+                return Ok(self.outcome(d, status, ""));
+            }
             let status = if is_clone_dir(&dir) {
                 "would_fetch"
             } else {
@@ -1107,12 +1146,22 @@ impl<R: ForgeRunner> Engine<'_, R> {
             }
         }
         let dir = PathBuf::from(&self.registry.entries[idx].path);
-        let result = if !exists(&dir) {
+        let result = if let Some(record) = &adopted {
+            if real_dir(&dir) && clones::is_work_tree(&dir) {
+                // The user's checkout keeps its own symlink setting.
+                self.git.override_symlinks = false;
+                let r = self.update(d, idx, Some(record));
+                self.git.override_symlinks = true;
+                r
+            } else {
+                Ok(self.outcome(d, "checkout_missing", "not_a_git_checkout"))
+            }
+        } else if !exists(&dir) {
             self.clone_new(d, Some(idx))
         } else if !is_clone_dir(&dir) {
             Ok(self.outcome(d, "clone_dir_occupied", "not_a_git_clone"))
         } else {
-            self.update(d, idx)
+            self.update(d, idx, None)
         };
         let progressed = matches!(
             &result,
@@ -1178,7 +1227,17 @@ impl<R: ForgeRunner> Engine<'_, R> {
             .iter()
             .position(|e| e.forge_repo_id == d.repo.forge_repo_id)
             .ok_or_else(|| EngineError::Io("registry entry vanished".to_owned()))?;
-        self.update(d, idx)
+        self.update(d, idx, None)
+    }
+
+    /// The adopted record for entry `idx`: its collection is adopted and the
+    /// entry's path is that record's checkout (as [`Env::adopted_entry`]).
+    fn adopted_record(&self, idx: usize) -> Option<Record> {
+        let entry = &self.registry.entries[idx];
+        self.adopted
+            .get(&entry.collection)
+            .filter(|r| checkouts::same_path(Path::new(&r.path), Path::new(&entry.path)))
+            .cloned()
     }
 
     /// Clone into `.tmp-<collection>` then rename into place, recording the
@@ -1286,12 +1345,12 @@ impl<R: ForgeRunner> Engine<'_, R> {
     /// Whether `HEAD..target` changes anything at or under `code/`: a
     /// case-insensitive pathspec (uncapped, so it cannot be truncated away)
     /// plus the alias-normalized listing.
-    fn touches_code(&self, dir: &Path, target: &str) -> bool {
+    fn touches_code(&self, dir: &Path, from: &str, target: &str) -> bool {
         let base = ["diff-tree", "-r", "-z", "--name-only", "--no-renames"];
         let narrow = self.git.run(
             Some(dir),
             None,
-            &[base.as_slice(), &["HEAD", target, "--", ":(icase)code"]].concat(),
+            &[base.as_slice(), &[from, target, "--", ":(icase)code"]].concat(),
         );
         if !narrow.ok || !narrow.stdout.is_empty() {
             return true;
@@ -1306,7 +1365,7 @@ impl<R: ForgeRunner> Engine<'_, R> {
                 "--raw",
                 "--no-renames",
                 "--no-abbrev",
-                "HEAD",
+                from,
                 target,
                 "--",
             ],
@@ -1314,11 +1373,11 @@ impl<R: ForgeRunner> Engine<'_, R> {
         !full.ok || parse_changes(&full.stdout).iter().any(touches_code_dir)
     }
 
-    /// Advances `refs/remotes/origin/<branch>` to a commit that is now in the
+    /// Advances `refs/remotes/<remote>/<branch>` to a commit that is now in the
     /// working tree, so a fully synced hub reads as pushed. A failure leaves
     /// the ref behind, which only makes a later prune more cautious.
-    fn land(&self, dir: &Path, branch: &str, oid: &str) {
-        let name = format!("refs/remotes/origin/{branch}");
+    fn land(&self, dir: &Path, remote: &str, branch: &str, oid: &str) {
+        let name = format!("refs/remotes/{remote}/{branch}");
         let _ = self.git.run(Some(dir), None, &["update-ref", &name, oid]);
     }
 
@@ -1372,7 +1431,204 @@ impl<R: ForgeRunner> Engine<'_, R> {
             .is_none_or(|s| !s.is_empty())
     }
 
-    fn update(&mut self, d: &Desired, idx: usize) -> Result<Outcome, EngineError> {
+    /// The branch HEAD names is `refs/heads/<branch>` (not detached).
+    fn on_branch(&self, dir: &Path, branch: &str) -> bool {
+        self.git.ok_text(dir, &["symbolic-ref", "-q", "HEAD"])
+            == Some(format!("refs/heads/{branch}"))
+    }
+
+    /// An adopted checkout is updated only on its default branch, and only
+    /// when that branch tracks the hub: `branch.<b>.merge` is
+    /// `refs/heads/<b>` and `branch.<b>.remote` names a remote whose URL
+    /// matches the record's key. Returns the tracking remote's name. Reads
+    /// config only.
+    fn adopted_gate(
+        &self,
+        dir: &Path,
+        branch: &str,
+        record: &Record,
+    ) -> Result<String, &'static str> {
+        if !self.on_branch(dir, branch) {
+            return Err("not_on_default_branch");
+        }
+        let get = |key: String| {
+            self.git
+                .ok_text(dir, &["config", "--get", &key])
+                .unwrap_or_default()
+        };
+        let remote = get(format!("branch.{branch}.remote"));
+        let merge = get(format!("branch.{branch}.merge"));
+        if remote.is_empty() || remote == "." || merge != format!("refs/heads/{branch}") {
+            return Err("not_tracking_hub");
+        }
+        let url = get(format!("remote.{remote}.url"));
+        match repo_key::matches_url(std::slice::from_ref(&record.key), &url) {
+            repo_key::Match::None => Err("not_tracking_hub"),
+            _ => Ok(remote),
+        }
+    }
+
+    /// What in `from..to` an adopted checkout never takes, even accepted:
+    /// a symlink (mode 120000, either side) or a path whose `filter`
+    /// attribute is `lfs` (at `to` or in the working tree). A listing that
+    /// cannot be read whole counts as a symlink; attributes that cannot be
+    /// read count as LFS.
+    fn adopted_blocker(&self, d: &Desired, dir: &Path, from: &str, to: &str) -> Option<Outcome> {
+        let listed = self.git.run(
+            Some(dir),
+            None,
+            &[
+                "diff-tree",
+                "-r",
+                "-z",
+                "--raw",
+                "--no-renames",
+                "--no-abbrev",
+                from,
+                to,
+                "--",
+            ],
+        );
+        if !listed.ok || listed.truncated {
+            return Some(self.outcome(d, "symlink_in_update", "diff_unreadable"));
+        }
+        let changes = parse_changes(&listed.stdout);
+        if changes
+            .iter()
+            .any(|c| c.old_mode == "120000" || c.new_mode == "120000")
+        {
+            return Some(self.outcome(d, "symlink_in_update", ""));
+        }
+        let paths: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+        match self.lfs_in(dir, to, &paths) {
+            Some(false) => None,
+            Some(true) => Some(self.outcome(d, "lfs_in_update", "")),
+            None => Some(self.outcome(d, "lfs_in_update", "check_attr_failed")),
+        }
+    }
+
+    /// Whether any of `paths` has `filter=lfs`, by the attributes at `to`
+    /// (`check-attr --source`, git 2.40+) and in the working tree. `None`
+    /// when the working-tree check fails. Without `--source`, a range that
+    /// changes a `.gitattributes` counts as LFS.
+    fn lfs_in(&self, dir: &Path, to: &str, paths: &[&str]) -> Option<bool> {
+        let lfs = |raw: &[u8]| {
+            raw.split(|b| *b == 0)
+                .collect::<Vec<_>>()
+                .chunks(3)
+                .any(|t| t.len() == 3 && t[2] == b"lfs")
+        };
+        let source = format!("--source={to}");
+        let mut source_ok = true;
+        for chunk in paths.chunks(64) {
+            let at_target = self.git.run(
+                Some(dir),
+                None,
+                &[
+                    &["check-attr", "-z", source.as_str(), "filter", "--"][..],
+                    chunk,
+                ]
+                .concat(),
+            );
+            if !at_target.ok {
+                source_ok = false;
+            } else if lfs(&at_target.stdout) {
+                return Some(true);
+            }
+            let here = self.git.run(
+                Some(dir),
+                None,
+                &[&["check-attr", "-z", "filter", "--"][..], chunk].concat(),
+            );
+            if !here.ok {
+                return None;
+            }
+            if lfs(&here.stdout) {
+                return Some(true);
+            }
+        }
+        let attributes_changed = paths
+            .iter()
+            .any(|p| p.rsplit('/').next() == Some(".gitattributes"));
+        Some(!source_ok && attributes_changed)
+    }
+
+    /// `merge --ff-only <oid>`. In an adopted checkout the branch, HEAD and
+    /// a clean tree are re-checked first, right before the merge.
+    fn ff_merge(
+        &self,
+        dir: &Path,
+        branch: &str,
+        adopted: bool,
+        head: &str,
+        oid: &str,
+    ) -> Result<(), (&'static str, &'static str)> {
+        if adopted {
+            if !self.on_branch(dir, branch) {
+                return Err(("not_on_default_branch", ""));
+            }
+            let now = self
+                .git
+                .ok_text(dir, &["rev-parse", "--verify", "HEAD^{commit}"]);
+            if now.as_deref() != Some(head) {
+                return Err(("merge_failed", "head_changed"));
+            }
+            if self.dirty(dir) {
+                return Err(("dirty", "dirty_working_tree"));
+            }
+        }
+        let merged = self.git.run(
+            Some(dir),
+            None,
+            &[
+                "merge",
+                "--ff-only",
+                "--no-overwrite-ignore",
+                "--quiet",
+                "--no-edit",
+                oid,
+            ],
+        );
+        if merged.ok {
+            Ok(())
+        } else {
+            Err(("merge_failed", "ff_only_failed"))
+        }
+    }
+
+    /// Records in `hub-checkouts.json` the commit an adopted checkout now
+    /// sits at. An unreadable map is noted and left alone.
+    fn record_landed(&mut self, collection: &str, oid: &str) -> Result<(), EngineError> {
+        if self.opts.dry_run {
+            return Ok(());
+        }
+        let lock = self.lock.ok_or(EngineError::LockRequired)?;
+        let mut map = match checkouts::Checkouts::load(&self.checkouts_path) {
+            Ok(m) => m,
+            Err(e) => {
+                self.report
+                    .notes
+                    .push(format!("hub_checkouts_unreadable {}", e.code()));
+                return Ok(());
+            }
+        };
+        let current = map.adopted_for(collection).map(|r| r.landed_oid.clone());
+        if current.as_deref() != Some(oid) && map.set_landed(collection, oid) {
+            map.save(lock, &self.checkouts_path)
+                .map_err(|e| EngineError::Io(e.to_string()))?;
+        }
+        if let Some(r) = self.adopted.get_mut(collection) {
+            r.landed_oid = oid.to_owned();
+        }
+        Ok(())
+    }
+
+    fn update(
+        &mut self,
+        d: &Desired,
+        idx: usize,
+        adopted: Option<&Record>,
+    ) -> Result<Outcome, EngineError> {
         let id = d.repo.forge_repo_id.clone();
         let dir = PathBuf::from(&self.registry.entries[idx].path);
         let url = d.repo.clone_url.as_str();
@@ -1382,6 +1638,16 @@ impl<R: ForgeRunner> Engine<'_, R> {
         if original.remote_digest != digest_of(url) {
             return Ok(self.outcome(d, "remote_changed", ""));
         }
+        let branch = d.repo.default_branch.clone();
+        // The user's checkout: branch and tracking are checked before
+        // anything is fetched or accepted.
+        let remote = match adopted {
+            Some(record) => match self.adopted_gate(&dir, &branch, record) {
+                Ok(remote) => remote,
+                Err(status) => return Ok(self.outcome(d, status, "")),
+            },
+            None => "origin".to_owned(),
+        };
         let auth = match self.auth_for(d) {
             Ok(a) => a,
             Err(why) => return Ok(self.outcome(d, "fetch_failed", &why)),
@@ -1394,7 +1660,6 @@ impl<R: ForgeRunner> Engine<'_, R> {
         // refspec has for a tracking ref): we judge divergence ourselves with
         // `merge-base --is-ancestor`, and report `diverged` instead of failing
         // the fetch.
-        let branch = d.repo.default_branch.clone();
         let refspec = format!("refs/heads/{branch}");
         let fetched = self.git.run(
             Some(&dir),
@@ -1412,6 +1677,9 @@ impl<R: ForgeRunner> Engine<'_, R> {
         if !fetched.ok {
             return Ok(self.outcome(d, "fetch_failed", &fetched.stderr));
         }
+        // FETCH_HEAD and HEAD are resolved once: every later step (ancestry,
+        // diff, markers, merge) names these oids, so a FETCH_HEAD rewritten
+        // meanwhile is never merged.
         let (Some(mut head), Some(target)) = (
             self.git
                 .ok_text(&dir, &["rev-parse", "--verify", "HEAD^{commit}"]),
@@ -1420,6 +1688,19 @@ impl<R: ForgeRunner> Engine<'_, R> {
         ) else {
             return Ok(self.outcome(d, "fetch_failed", "unresolvable_head"));
         };
+        let is_adopted = adopted.is_some();
+        // A managed clone records divergence; the user's checkout is only
+        // reported on.
+        let diverged = |engine: &mut Self| {
+            if is_adopted {
+                Ok(engine.outcome(d, "diverged", ""))
+            } else {
+                engine.set_state(d, idx, State::Diverged, "diverged", "")
+            }
+        };
+        if is_adopted && head != target && self.is_ancestor(&dir, &target, &head) {
+            return Ok(self.outcome(d, "ahead", ""));
+        }
         let pre_head = head.clone();
         let mut pin_deleted = false;
         let mut entry = original.clone();
@@ -1431,42 +1712,37 @@ impl<R: ForgeRunner> Engine<'_, R> {
             && self.opts.accept_holds.iter().any(|a| accepts(a, &entry));
         if pinned {
             let held = entry.held_oid.clone();
-            if held != target && !self.is_ancestor(&dir, &held, "FETCH_HEAD") {
+            if held != target && !self.is_ancestor(&dir, &held, &target) {
                 return Ok(self.outcome(d, "accept_refused", "held_commit_not_ancestor"));
             }
-            if head != held && self.touches_code(&dir, &held) {
+            if head != held && self.touches_code(&dir, &head, &held) {
                 // Accepting would write into the hub's `code/`, where client
                 // clones live. The hold stays; the fix is upstream.
                 return Ok(self.outcome(d, "accept_refused", "code_dir_change"));
             }
             if head != held {
-                if !self.is_ancestor(&dir, "HEAD", &held) {
-                    return self.set_state(d, idx, State::Diverged, "diverged", "");
+                if !self.is_ancestor(&dir, &head, &held) {
+                    return diverged(self);
+                }
+                if is_adopted {
+                    if let Some(o) = self.adopted_blocker(d, &dir, &head, &held) {
+                        return Ok(o);
+                    }
                 }
                 if self.dirty(&dir) {
                     return Ok(self.outcome(d, "dirty", "dirty_working_tree"));
                 }
-                let merged = self.git.run(
-                    Some(&dir),
-                    None,
-                    &[
-                        "merge",
-                        "--ff-only",
-                        "--no-overwrite-ignore",
-                        "--quiet",
-                        "--no-edit",
-                        &held,
-                    ],
-                );
-                if !merged.ok {
-                    return Ok(self.outcome(d, "merge_failed", "ff_only_failed"));
+                if let Err((status, detail)) =
+                    self.ff_merge(&dir, &branch, is_adopted, &head, &held)
+                {
+                    return Ok(self.outcome(d, status, detail));
                 }
                 head = held.clone();
                 moved = true;
             }
             // What was confirmed is now in place, with its tier; the rest of
             // the fetch is judged afresh below.
-            let confirmed = read_marker(&self.git, &dir, "HEAD");
+            let confirmed = read_marker(&self.git, &dir, &head);
             let (tier, _) = effective_tier(d.source_tier(), confirmed.marker_tier());
             if moved && self.deleted_since(&dir, &pre_head) {
                 pin_deleted = true;
@@ -1477,11 +1753,19 @@ impl<R: ForgeRunner> Engine<'_, R> {
             slot.held_oid.clear();
             entry = slot.clone();
             self.persist()?;
-            self.land(&dir, &branch, &head);
+            self.land(&dir, &remote, &branch, &head);
+            if is_adopted {
+                self.record_landed(&original.collection, &head)?;
+            }
         }
         let same = head == target;
-        if !same && !self.is_ancestor(&dir, "HEAD", "FETCH_HEAD") {
-            return self.set_state(d, idx, State::Diverged, "diverged", "");
+        if !same && !self.is_ancestor(&dir, &head, &target) {
+            return diverged(self);
+        }
+        if is_adopted && !same {
+            if let Some(o) = self.adopted_blocker(d, &dir, &head, &target) {
+                return Ok(o);
+            }
         }
         let mut commits = Vec::new();
         let mut changes = Vec::new();
@@ -1497,8 +1781,8 @@ impl<R: ForgeRunner> Engine<'_, R> {
                     "--raw",
                     "--no-renames",
                     "--no-abbrev",
-                    "HEAD",
-                    "FETCH_HEAD",
+                    &head,
+                    &target,
                     "--",
                 ],
             );
@@ -1508,19 +1792,20 @@ impl<R: ForgeRunner> Engine<'_, R> {
             truncated = listed.truncated;
             changes = parse_changes(&listed.stdout);
             let max = format!("--max-count={MAX_COMMITS_REPORTED}");
+            let range = format!("{head}..{target}");
             commits = self
                 .git
-                .ok_text(&dir, &["rev-list", &max, "HEAD..FETCH_HEAD"])
+                .ok_text(&dir, &["rev-list", &max, &range])
                 .unwrap_or_default()
                 .lines()
                 .map(|l| l.chars().take(12).collect())
                 .collect();
         }
-        let old_marker = read_marker(&self.git, &dir, "HEAD");
+        let old_marker = read_marker(&self.git, &dir, &head);
         let new_marker = if same {
-            read_marker(&self.git, &dir, "HEAD")
+            read_marker(&self.git, &dir, &head)
         } else {
-            read_marker(&self.git, &dir, "FETCH_HEAD")
+            read_marker(&self.git, &dir, &target)
         };
         let (new_tier, _) = effective_tier(d.source_tier(), new_marker.marker_tier());
         let tier_order = narrowing(entry.tier, new_tier);
@@ -1591,25 +1876,18 @@ impl<R: ForgeRunner> Engine<'_, R> {
             if self.dirty(&dir) {
                 return Ok(self.outcome(d, "dirty", "dirty_working_tree"));
             }
-            let merged = self.git.run(
-                Some(&dir),
-                None,
-                &[
-                    "merge",
-                    "--ff-only",
-                    "--no-overwrite-ignore",
-                    "--quiet",
-                    "--no-edit",
-                    "FETCH_HEAD",
-                ],
-            );
-            if !merged.ok {
-                return Ok(self.outcome(d, "merge_failed", "ff_only_failed"));
+            if let Err((status, detail)) = self.ff_merge(&dir, &branch, is_adopted, &head, &target)
+            {
+                return Ok(self.outcome(d, status, detail));
             }
         }
         // The commit is in the working tree (same, or just fast-forwarded):
-        // only now does the tracking ref advance.
-        self.land(&dir, &branch, &target);
+        // only now does the tracking ref advance (in an adopted checkout,
+        // the tracking remote's, which the gate proved is the hub).
+        self.land(&dir, &remote, &branch, &target);
+        if is_adopted {
+            self.record_landed(&original.collection, &target)?;
+        }
         // Judge the whole range this run landed, accepted hold included.
         let deleted_landed = pin_deleted
             || (self
@@ -1688,6 +1966,7 @@ mod tests {
             hooks: PathBuf::from("/empty-hooks"),
             limit: Duration::from_secs(5),
             cap: MAX_GIT_CAPTURE,
+            override_symlinks: true,
         }
     }
 

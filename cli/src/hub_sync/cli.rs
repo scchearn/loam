@@ -772,7 +772,12 @@ fn exit_reasons(o: &Outputs<'_>) -> Vec<&'static str> {
         || o.report.outcomes.iter().any(|x| {
             matches!(
                 x.status,
-                "held" | "diverged" | "accept_refused" | "candidate"
+                "held"
+                    | "diverged"
+                    | "accept_refused"
+                    | "candidate"
+                    | "symlink_in_update"
+                    | "lfs_in_update"
             )
         });
     if awaiting {
@@ -1410,10 +1415,20 @@ pub fn execute<R: ForgeRunner, Q: QmdRunner, W: Write, E: Write>(
     // The 1.3.x migration runs before anything else can save the registry,
     // so its `code_links` are read before the rewrite drops them and a
     // leftover `code/.tmp-*` is gone before prune looks for nested clones.
+    // Adopted checkouts are known before the migration, so no
+    // clone-root rule (a `code/.tmp-*` sweep) ever reaches one, even under
+    // a clone root. An unreadable checkout map skips the migration (it is
+    // retried next run) rather than guess.
+    let early_adopted = Checkouts::load(&hubs.join(checkouts::FILE_NAME))
+        .ok()
+        .map(|m| m.adopted_map());
     let mut migration = engagement::Migration::default();
-    if let (Some(lock), Some(map)) = (lock.as_ref(), clone_map.as_mut()) {
+    if let (Some(lock), Some(map), Some(adopted)) =
+        (lock.as_ref(), clone_map.as_mut(), early_adopted.as_ref())
+    {
         match engagement::migrate(
             &clone_root,
+            adopted,
             lock,
             &mut registry,
             &registry_path,
@@ -1481,7 +1496,7 @@ pub fn execute<R: ForgeRunner, Q: QmdRunner, W: Write, E: Write>(
             None
         }
     };
-    let env = Env {
+    let mut env = Env {
         clone_root,
         registry_path: registry_path.clone(),
         adopted: checkouts
@@ -1521,6 +1536,13 @@ pub fn execute<R: ForgeRunner, Q: QmdRunner, W: Write, E: Write>(
         Ok(r) => r,
         Err(e) => return fail_recorded(err, recorded, &at, engine_code(&e), e.to_string()),
     };
+    // The engine records each adopted checkout's landed commit; the
+    // engagement pass reads markers there, so pick those up.
+    if checkouts.is_some() && lock_ref.is_some() {
+        if let Ok(map) = Checkouts::load(&checkouts_path) {
+            env.adopted = map.adopted_map();
+        }
+    }
     let mut code = match engagement::sync_code(&env, lock_ref, &registry, &listings, &opts) {
         Ok(r) => r,
         Err(e) => return fail_recorded(err, recorded, &at, engine_code(&e), e.to_string()),

@@ -30,6 +30,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use super::checkouts;
 use super::clones::{self, CloneMap, HubRepos, Listed, MatchKind, Record, RecordState};
 use super::config::{normalize, Role, Source};
 use super::engine::{
@@ -112,7 +113,21 @@ fn source_tier(sources: &[&Source]) -> Tier {
 struct Runner {
     git: Git,
     clone_root: PathBuf,
+    /// Adopted checkout records by collection (`Env.adopted`).
+    adopted: BTreeMap<String, checkouts::Record>,
     report: CodeReport,
+}
+
+/// The adopted record for `entry` (its collection is adopted at exactly the
+/// entry's path), as `Env::adopted_entry`. An adopted checkout is checked
+/// before any clone-root rule: it is never swept, even under a clone root.
+fn adopted_entry<'a>(
+    adopted: &'a BTreeMap<String, checkouts::Record>,
+    entry: &super::registry::Entry,
+) -> Option<&'a checkouts::Record> {
+    adopted
+        .get(&entry.collection)
+        .filter(|r| checkouts::same_path(Path::new(&r.path), Path::new(&entry.path)))
 }
 
 /// Reads every registered engagement hub's committed repo list. Call it
@@ -134,6 +149,7 @@ pub fn sync_code(
     let mut pass = Runner {
         git: Git::new(opts.git, hooks, opts.git_timeout, opts.capture_cap),
         clone_root,
+        adopted: env.adopted.clone(),
         report: CodeReport::default(),
     };
     pass.run(registry, inputs);
@@ -174,11 +190,30 @@ impl Runner {
 
     fn hub(&mut self, entry: &super::registry::Entry, source_tier: Tier) {
         let hub_dir = PathBuf::from(&entry.path);
-        if !entry.path_is_under(&self.clone_root) || !is_clone_dir(&hub_dir) {
-            self.report.notes.push("hub_path_refused".to_owned());
-            return;
-        }
-        let marker = match read_marker(&self.git, &hub_dir, "HEAD") {
+        // An adopted checkout is read at the commit sync last landed there,
+        // never at HEAD (the user's own commits are not the hub's list).
+        let treeish = match adopted_entry(&self.adopted, entry) {
+            Some(record) => {
+                if !clones::is_work_tree(&hub_dir) {
+                    self.report.notes.push("hub_path_refused".to_owned());
+                    return;
+                }
+                if record.landed_oid.is_empty() {
+                    // Nothing landed yet: keep the list the map holds.
+                    self.report.notes.push("hub_not_landed".to_owned());
+                    return;
+                }
+                record.landed_oid.clone()
+            }
+            None => {
+                if !entry.path_is_under(&self.clone_root) || !is_clone_dir(&hub_dir) {
+                    self.report.notes.push("hub_path_refused".to_owned());
+                    return;
+                }
+                "HEAD".to_owned()
+            }
+        };
+        let marker = match read_marker(&self.git, &hub_dir, &treeish) {
             MarkerState::Valid(m) => m,
             MarkerState::Absent => Default::default(),
             MarkerState::Invalid(why) => {
@@ -598,11 +633,30 @@ fn real_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
 }
 
-/// `<hub>/code` when the hub sits under the clone root and `code` is a real
-/// directory; the migration reads and deletes nowhere else.
-fn legacy_code_dir(clone_root: &Path, entry: &super::registry::Entry) -> Option<PathBuf> {
+/// `<hub>/code` when the hub is not an adopted checkout, sits under the
+/// clone root and `code` is a real directory; the migration reads and
+/// deletes nowhere else. An adopted checkout is never loam-made (1.3.x
+/// never cloned into one), so it has no legacy clones to report.
+fn legacy_code_dir(
+    clone_root: &Path,
+    adopted: &BTreeMap<String, checkouts::Record>,
+    entry: &super::registry::Entry,
+) -> Option<PathBuf> {
+    if adopted_entry(adopted, entry).is_some() {
+        return None;
+    }
     let code = Path::new(&entry.path).join(CODE_DIR);
     (entry.path_is_under(clone_root) && real_dir(&code)).then_some(code)
+}
+
+/// The hub's `code/.tmp-*` may be removed: never in an adopted checkout,
+/// only under the clone root.
+fn tmp_sweep_allowed(
+    clone_root: &Path,
+    adopted: &BTreeMap<String, checkouts::Record>,
+    entry: &super::registry::Entry,
+) -> bool {
+    adopted_entry(adopted, entry).is_none() && entry.path_is_under(clone_root)
 }
 
 /// The registry or map still needs the 1.3.x migration: an entry carries
@@ -624,14 +678,21 @@ pub fn migration_pending(registry: &Registry, map: &CloneMap) -> bool {
 /// one-time note, and marks `runtime_repoint` shown when any 1.3.x client
 /// code state exists. Binds nothing; reads directory entries and git config
 /// files only. Idempotent: notes already marked shown are not returned again.
-pub fn migrate_map(clone_root: &Path, registry: &Registry, map: &mut CloneMap) -> Migration {
+/// `adopted` (the hub checkout map's adopted records) is checked before any
+/// clone-root rule.
+pub fn migrate_map(
+    clone_root: &Path,
+    adopted: &BTreeMap<String, checkouts::Record>,
+    registry: &Registry,
+    map: &mut CloneMap,
+) -> Migration {
     let mut out = Migration::default();
     let mut found_legacy = false;
     for entry in &registry.entries {
         if !entry.pending_links.is_empty() || !entry.code_links.is_empty() {
             found_legacy = true;
         }
-        let code = legacy_code_dir(clone_root, entry);
+        let code = legacy_code_dir(clone_root, adopted, entry);
         let mut released_dirs: BTreeSet<&str> = BTreeSet::new();
         for rec in entry.code_links.iter().filter(|r| r.revoked) {
             let Some(code) = &code else { continue };
@@ -751,8 +812,10 @@ fn limited_clone(path: &Path) -> bool {
 /// step finds its own work, so a run killed between any two is completed
 /// by the next. A hub whose `.tmp-*` could not all be removed stays
 /// unmigrated and is retried next run.
+#[allow(clippy::too_many_arguments)]
 pub fn migrate(
     clone_root: &Path,
+    adopted: &BTreeMap<String, checkouts::Record>,
     lock: &SyncLock,
     registry: &mut Registry,
     registry_path: &Path,
@@ -761,7 +824,7 @@ pub fn migrate(
     now: chrono::DateTime<chrono::FixedOffset>,
 ) -> Result<Migration, MigrationError> {
     let before = map.clone();
-    let mut out = migrate_map(clone_root, registry, map);
+    let mut out = migrate_map(clone_root, adopted, registry, map);
     if *map != before {
         map.save(lock, map_path, now).map_err(MigrationError::Map)?;
     }
@@ -773,7 +836,8 @@ pub fn migrate(
         if hub.migrated {
             continue;
         }
-        if entry.path_is_under(clone_root) {
+        // An adopted checkout is marked migrated without any delete.
+        if tmp_sweep_allowed(clone_root, adopted, entry) {
             let (removed, failed) = super::revoke::remove_code_tmp(Path::new(&entry.path));
             let text = |p: PathBuf| p.to_string_lossy().into_owned();
             out.tmp_removed.extend(removed.into_iter().map(text));
@@ -788,7 +852,7 @@ pub fn migrate(
     // its leftover `code/.tmp-*` would make `--prune` refuse it as a nested
     // clone forever: remove them each run (idempotent, guarded the same way).
     for entry in registry.entries.iter().filter(|e| revoked_engagement(e)) {
-        if entry.path_is_under(clone_root) {
+        if tmp_sweep_allowed(clone_root, adopted, entry) {
             let (removed, failed) = super::revoke::remove_code_tmp(Path::new(&entry.path));
             let text = |p: PathBuf| p.to_string_lossy().into_owned();
             out.tmp_removed.extend(removed.into_iter().map(text));
