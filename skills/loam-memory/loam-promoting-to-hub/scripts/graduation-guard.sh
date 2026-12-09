@@ -32,14 +32,19 @@ while IFS= read -r v; do unset "$v"; done < <(compgen -e | grep '^GIT_' || true)
 gitenv() { git --no-replace-objects "$@"; }
 
 eng=""; com=""; deny=""; client=""; texts=()
+needval() { # <argc> <flag> <value>: a missing value or another flag in its place stops the run
+  [ "$1" -ge 2 ] || block "$2 needs a value"
+  case "$3" in --*) block "$2 needs a value" ;; esac
+}
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --engagement) [ "$#" -ge 2 ] || block "--engagement needs a value"; eng="$2"; shift 2 ;;
-    --commercial) [ "$#" -ge 2 ] || block "--commercial needs a value"; com="$2"; shift 2 ;;
-    --client) [ "$#" -ge 2 ] || block "--client needs a value"; client="$2"; shift 2 ;;
-    --deny-file) [ "$#" -ge 2 ] || block "--deny-file needs a value"; deny="$2"; shift 2 ;;
-    --text) [ "$#" -ge 2 ] || block "--text needs a value"; texts+=("$2"); shift 2 ;;
-    *) block "unknown argument: $1" ;;
+    --engagement) needval "$#" "$1" "${2:-}"; eng="$2"; shift 2 ;;
+    --commercial) needval "$#" "$1" "${2:-}"; com="$2"; shift 2 ;;
+    --client) needval "$#" "$1" "${2:-}"; client="$2"; shift 2 ;;
+    --deny-file) needval "$#" "$1" "${2:-}"; deny="$2"; shift 2 ;;
+    --text) needval "$#" "$1" "${2:-}"; texts+=("$2"); shift 2 ;;
+    --*) block "unknown argument: $1" ;;
+    *) block "unexpected argument" ;;
   esac
 done
 [ -n "$eng" ] && [ -n "$com" ] && [ -n "$client" ] && [ -n "$deny" ] || block "usage: graduation-guard.sh --engagement <repo> --commercial <repo> --client <dir> --deny-file <file> [--text <file>]..."
@@ -57,17 +62,25 @@ bad_client="--client must name a folder strictly inside the commercial clone, wi
 com_real="$(cd "$com" && pwd -P)" || block "cannot resolve the commercial clone"
 case "$client" in *$'\n'*|*$'\r'*) block "$bad_client" ;; esac
 case "$client" in
-  "$com_real"/*) client_rel="${client#"$com_real"/}" ;;
-  "$com"/*) client_rel="${client#"$com"/}" ;;
-  /*) block "$bad_client" ;;
+  /*) if [[ "$client" == "$com_real"/* ]]; then client_rel="${client#"$com_real"/}"
+      elif [[ "$com" == /* && "$client" == "$com"/* ]]; then client_rel="${client#"$com"/}"
+      else block "$bad_client"; fi ;;
   *) client_rel="$client" ;;
 esac
-client_rel="$(printf '%s' "$client_rel" | sed -e 's#//*#/#g' -e 's#/*$##')" || block "$bad_client"
+client_rel="$(printf '%s' "$client_rel" | sed -e 's#//*#/#g' -e 's#^/*##' -e 's#/*$##')" || block "$bad_client"
+while [ "${client_rel#./}" != "$client_rel" ]; do client_rel="${client_rel#./}"; done
 [ -n "$client_rel" ] || block "$bad_client"
 case "/$client_rel/" in */./*|*/../*|*/.git/*) block "$bad_client" ;; esac
+# Each segment must exist exactly as spelled on disk (a case-insensitive or normalizing file
+# system would otherwise accept another spelling that matches no commercial page path).
 prefix=""
 IFS=/ read -r -a segs <<< "$client_rel"
 for s in "${segs[@]}"; do
+  found=0
+  for e in "$com/${prefix:+$prefix/}"* "$com/${prefix:+$prefix/}".*; do
+    [ "${e##*/}" = "$s" ] && { found=1; break; }
+  done
+  [ "$found" -eq 1 ] || block "$bad_client"
   prefix="${prefix:+$prefix/}$s"
   [ ! -L "$com/$prefix" ] || block "$bad_client"
 done
@@ -152,12 +165,18 @@ leaks "$work/dumpdir" "git objects"
 norm() { LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -cs 'a-z0-9\200-\377' ' '; }
 : > "$work/terms"; : > "$work/sterms"; : > "$work/figures"
 skipped=0
+strict_ok() { # <normalized value>: true when add_term would keep it as a commercial name
+  case "$1" in ''|index|log|readme|wiki|clients|client|pages|docs|notes|overview|proposal|scope) return 1 ;; esac
+  [ "${#1}" -ge 4 ]
+}
 cname="$(printf '%s' "$(basename "$client_rel")" | norm | sed 's/^ *//;s/ *$//')" || block "normalization failed"
+# A short or structural client name is never a term, so there is nothing to exempt.
+cname_strict=0; strict_ok "$cname" && cname_strict=1
 exempted=0
 is_cname() { # <value>: true when it normalizes to the client folder's own name
   local t
   t="$(printf '%s' "$1" | norm | sed 's/^ *//;s/ *$//')" || block "normalization failed"
-  [ -n "$cname" ] && [ "$t" = "$cname" ]
+  [ "$cname_strict" -eq 1 ] && [ "$t" = "$cname" ]
 }
 add_term() { # <value> <strict: 1 for commercial names>
   local t sq
@@ -166,10 +185,7 @@ add_term() { # <value> <strict: 1 for commercial names>
     [ "$2" = 1 ] && return 0
     block "a deny-file entry has no letters or digits"
   fi
-  if [ "$2" = 1 ]; then
-    case "$t" in index|log|readme|wiki|clients|client|pages|docs|notes|overview|proposal|scope) skipped=$((skipped + 1)); return 0 ;; esac
-    if [ "${#t}" -lt 4 ]; then skipped=$((skipped + 1)); return 0; fi
-  fi
+  if [ "$2" = 1 ] && ! strict_ok "$t"; then skipped=$((skipped + 1)); return 0; fi
   printf ' %s \n' "$t" >> "$work/terms"
   case "$t" in *' '*) sq="${t// /}"; [ "${#sq}" -lt 6 ] || printf '%s\n' "$sq" >> "$work/sterms" ;; esac
 }
@@ -187,7 +203,7 @@ while IFS= read -r -d '' f; do
   if [ "$own" -eq 1 ] && is_cname "$b"; then exempted=1; else add_term "$b" 1; fi
   d="$(dirname "$rel")"
   while [ "$d" != "." ] && [ "$d" != "/" ]; do
-    if [ "$d" = "$client_rel" ]; then exempted=1; else add_term "$(basename "$d")" 1; fi
+    if [ "$d" = "$client_rel" ] && [ "$cname_strict" -eq 1 ]; then exempted=1; else add_term "$(basename "$d")" 1; fi
     d="$(dirname "$d")"
   done
   awk "$title_awk" "$f" > "$work/titles" || block "reading a commercial page failed"
@@ -195,8 +211,9 @@ while IFS= read -r -d '' f; do
     if [ "$own" -eq 1 ] && is_cname "$line"; then exempted=1; else add_term "$line" 1; fi
   done < "$work/titles"
 done < "$work/com-pages"
-[ "$exempted" -eq 1 ] || block "the client folder matched no commercial page path; pass it as spelled on disk"
-echo "NOTE: the graduating client's own name was exempt." >&2
+# Backstop: the path checks above should make this unreachable.
+[ "$cname_strict" -eq 0 ] || [ "$exempted" -eq 1 ] || block "the client folder matched no commercial page path; pass it as spelled on disk"
+[ "$exempted" -eq 0 ] || echo "NOTE: the graduating client's own name was exempt." >&2
 add_term "$(basename "$com")" 1
 cr="$(gitenv -C "$com" remote get-url origin 2>/dev/null || true)"
 [ -z "$cr" ] || { cr="${cr%.git}"; add_term "$(basename "$cr")" 1; add_term "${cr#*://}" 1; }
@@ -232,8 +249,31 @@ check() { # <label> <file> [<figure view file>]
     [ -z "$hit" ] || { echo "FINDING: restricted figure present in $1" >&2; status=1; }
   fi
 }
+# A file's own path may hold a term: label it by number then (the path check reports the name).
+label_hits() { # <label>
+  local rc
+  printf ' %s ' "$(printf '%s' "$1" | norm)" > "$work/l1" || block "normalizing a label failed"
+  rc=0; grep -a -q -F -f "$work/terms" "$work/l1" || rc=$?
+  case "$rc" in 0) return 0 ;; 1) ;; *) block "term scan failed on a label" ;; esac
+  if [ -s "$work/sterms" ]; then
+    LC_ALL=C tr -d ' ' < "$work/l1" > "$work/l2" || block "normalizing a label failed"
+    rc=0; grep -a -q -F -f "$work/sterms" "$work/l2" || rc=$?
+    case "$rc" in 0) return 0 ;; 1) ;; *) block "term scan failed on a label" ;; esac
+  fi
+  if [ -s "$work/figures" ]; then
+    printf '%s\n' "$1" > "$work/l3" || block "writing a label failed"
+    hit="$(LC_ALL=C awk -f "$here/figure-match.awk" "$work/figures" "$work/l3")" || block "figure scan failed on a label"
+    [ -z "$hit" ] || return 0
+  fi
+  return 1
+}
 find "$work/tree" -type f -print0 > "$work/tree-files" || block "listing the tree failed"
-while IFS= read -r -d '' f; do check "${f#"$work"/tree/}" "$f"; done < "$work/tree-files"
+fileno=0
+while IFS= read -r -d '' f; do
+  fileno=$((fileno + 1)); label="${f#"$work"/tree/}"
+  if label_hits "$label"; then label="tree file #$fileno"; fi
+  check "$label" "$f"
+done < "$work/tree-files"
 check "paths and symlink targets" "$work/paths.txt" "$work/pathsfig.txt"
 check "git objects" "$work/dumpdir/objects.txt" "$work/figview.txt"
 for f in "$work"/stage/text-*.txt; do [ -f "$f" ] && check "$(basename "$f")" "$f"; done

@@ -420,6 +420,9 @@ test('bad --client fails closed', { skip }, async () => {
     ['symlink escaping', [...base, '--client', 'clients/escape']],
     ['no pages', [...base, '--client', 'clients/zebra-empty']],
     ['newline before a symlink', [...base, '--client', 'clients\nescape']],
+    ['case mismatch', [...base, '--client', 'clients/Zebra-Holdings']],
+    ['flag as value', [...base, '--client', '--text', 'zebra-x']],
+    ['stray positional', [...base, '--client', 'clients/zebra-holdings', 'zebra-stray']],
   ];
   for (const [label, a] of cases) {
     const r = guard(a);
@@ -433,10 +436,57 @@ test('bad --client fails closed', { skip }, async () => {
 test('--client is accepted absolute and with slashes', { skip }, async () => {
   const f = await fixture();
   await writeFile(join(f.eng, 'notes.md'), 'Client: Zebra Holdings\n');
-  for (const c of [join(f.com, 'clients', 'zebra-holdings'), 'clients//zebra-holdings/']) {
+  for (const c of [join(f.com, 'clients', 'zebra-holdings'), 'clients//zebra-holdings/', `${f.com}//clients/zebra-holdings`, './clients/zebra-holdings']) {
     const r = guard(args(f, [], c));
     assert.equal(r.status, 0, `${c}: ${r.stderr}`);
   }
+});
+
+for (const [label, setup] of [
+  ['a sibling folder sharing the prefix', async (f) => {
+    await mkdir(join(f.com, 'clients', 'zebra-holdings-old'), { recursive: true });
+    await writeFile(join(f.com, 'clients', 'zebra-holdings-old', 'zebra-holdings.md'), 'Old.\n');
+  }],
+  ['a title elsewhere', async (f) => {
+    await mkdir(join(f.com, 'partners'), { recursive: true });
+    await writeFile(join(f.com, 'partners', 'p.md'), '# Zebra Holdings\n');
+  }],
+  ['the commercial remote', async (f) => {
+    git(f.com, ['remote', 'add', 'origin', 'https://example.invalid/org/zebra-holdings.git']);
+  }],
+  ['a nested folder of the same name', async (f) => {
+    await mkdir(join(f.com, 'clients', 'zebra-holdings', 'zebra-holdings'), { recursive: true });
+    await writeFile(join(f.com, 'clients', 'zebra-holdings', 'zebra-holdings', 'x.md'), 'Nested.\n');
+  }],
+]) {
+  test(`the client name from ${label} is still caught`, { skip }, async () => {
+    const f = await fixture();
+    await setup(f);
+    await writeFile(join(f.eng, 'notes.md'), 'Client: Zebra Holdings\n');
+    const r = guard(argsZ(f));
+    assert.equal(r.status, 1, r.stderr);
+    noNames(r);
+  });
+}
+
+test('a finding in a tree file named after a term does not echo the file name', { skip }, async () => {
+  const f = await fixture();
+  await writeFile(join(f.eng, 'proposal-quokka.md'), 'Cost: 150000\n');
+  const r = guard(argsZ(f));
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /tree file #\d+/);
+  assert.ok(!r.stderr.toLowerCase().includes('quokka'), r.stderr);
+});
+
+test('a short client name exempts nothing and prints no NOTE', { skip }, async () => {
+  const f = await fixture();
+  await mkdir(join(f.com, 'clients', 'abc'), { recursive: true });
+  await writeFile(join(f.com, 'clients', 'abc', 'p.md'), 'Page.\n');
+  git(f.com, ['add', '-A']);
+  git(f.com, ['commit', '-q', '-m', 'abc']);
+  const r = guard(args(f, [], 'clients/abc'));
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!r.stderr.includes('own name was exempt'), r.stderr);
 });
 
 test('graduation.md passes --client in both command forms and allows the client\'s own name', async () => {
