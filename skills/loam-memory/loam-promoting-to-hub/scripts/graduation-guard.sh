@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 # Graduation guard: proves nothing commercial crossed into a fresh engagement hub. Fail closed.
-# Usage: graduation-guard.sh --engagement <repo> --commercial <repo> --deny-file <file> [--text <file>]...
+# Usage: graduation-guard.sh --engagement <repo> --commercial <repo> --client <dir> --deny-file <file> [--text <file>]...
 #   --engagement  the engagement hub working tree (a git repo; may be empty, may hold uncommitted files)
 #   --commercial  the commercial hub clone (read only)
+#   --client      required. The graduating client's folder, relative to the commercial clone (e.g.
+#                 `clients/<name>`) or absolute inside it: a real directory strictly below the root,
+#                 with no symlink, `.` , `..` or `.git` on its path and at least one page below it.
+#                 Only that folder's own name is exempt: its basename, and a page basename or title
+#                 inside it exactly equal to that basename. The same name from any other source,
+#                 including the deny file, is still banned.
 #   --deny-file   required. One entry per line: a restricted name (every entry is matched, however
 #                 short), or `figure:<number>` (separators, spaces between 3-digit groups, currency
 #                 symbols, decimal comma and k/m suffixes are ignored when matching). At least one
@@ -25,17 +31,18 @@ block() { echo "BLOCKED: $1" >&2; exit 2; }
 while IFS= read -r v; do unset "$v"; done < <(compgen -e | grep '^GIT_' || true)
 gitenv() { git --no-replace-objects "$@"; }
 
-eng=""; com=""; deny=""; texts=()
+eng=""; com=""; deny=""; client=""; texts=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --engagement) eng="${2:-}"; shift 2 ;;
-    --commercial) com="${2:-}"; shift 2 ;;
-    --deny-file) deny="${2:-}"; shift 2 ;;
-    --text) texts+=("${2:-}"); shift 2 ;;
+    --engagement) [ "$#" -ge 2 ] || block "--engagement needs a value"; eng="$2"; shift 2 ;;
+    --commercial) [ "$#" -ge 2 ] || block "--commercial needs a value"; com="$2"; shift 2 ;;
+    --client) [ "$#" -ge 2 ] || block "--client needs a value"; client="$2"; shift 2 ;;
+    --deny-file) [ "$#" -ge 2 ] || block "--deny-file needs a value"; deny="$2"; shift 2 ;;
+    --text) [ "$#" -ge 2 ] || block "--text needs a value"; texts+=("$2"); shift 2 ;;
     *) block "unknown argument: $1" ;;
   esac
 done
-[ -n "$eng" ] && [ -n "$com" ] && [ -n "$deny" ] || block "usage: graduation-guard.sh --engagement <repo> --commercial <repo> --deny-file <file> [--text <file>]..."
+[ -n "$eng" ] && [ -n "$com" ] && [ -n "$client" ] && [ -n "$deny" ] || block "usage: graduation-guard.sh --engagement <repo> --commercial <repo> --client <dir> --deny-file <file> [--text <file>]..."
 while [ "${#eng}" -gt 1 ] && [ "${eng%/}" != "$eng" ]; do eng="${eng%/}"; done
 while [ "${#com}" -gt 1 ] && [ "${com%/}" != "$com" ]; do com="${com%/}"; done
 command -v gitleaks >/dev/null 2>&1 || block "gitleaks is not installed; nothing can graduate unscanned."
@@ -44,6 +51,29 @@ command -v gitleaks >/dev/null 2>&1 || block "gitleaks is not installed; nothing
 for t in "${texts[@]+"${texts[@]}"}"; do [ -f "$t" ] || block "no such text file: $t"; done
 gitenv -C "$eng" rev-parse --git-dir >/dev/null 2>&1 || block "not a git repo: $eng"
 gitenv -C "$com" rev-parse --git-dir >/dev/null 2>&1 || block "not a git repo: $com"
+
+# The graduating client's folder. Every problem stops here, before any scan; the path is never echoed.
+bad_client="--client must name a folder strictly inside the commercial clone, with no symlink, .. or .git on its path"
+com_real="$(cd "$com" && pwd -P)" || block "cannot resolve the commercial clone"
+case "$client" in *$'\n'*|*$'\r'*) block "$bad_client" ;; esac
+case "$client" in
+  "$com_real"/*) client_rel="${client#"$com_real"/}" ;;
+  "$com"/*) client_rel="${client#"$com"/}" ;;
+  /*) block "$bad_client" ;;
+  *) client_rel="$client" ;;
+esac
+client_rel="$(printf '%s' "$client_rel" | sed -e 's#//*#/#g' -e 's#/*$##')" || block "$bad_client"
+[ -n "$client_rel" ] || block "$bad_client"
+case "/$client_rel/" in */./*|*/../*|*/.git/*) block "$bad_client" ;; esac
+prefix=""
+IFS=/ read -r -a segs <<< "$client_rel"
+for s in "${segs[@]}"; do
+  prefix="${prefix:+$prefix/}$s"
+  [ ! -L "$com/$prefix" ] || block "$bad_client"
+done
+[ -d "$com/$client_rel" ] || block "$bad_client"
+first_md="$(find "$com/$client_rel" -name .git -prune -o -type f -name '*.md' -print -quit 2>/dev/null)" || block "listing the client folder failed"
+[ -n "$first_md" ] || block "--client names a folder with no commercial page below it"
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/loam-grad-XXXXXX")" || block "mktemp failed"
 trap 'rm -rf "$work"' EXIT
@@ -122,6 +152,13 @@ leaks "$work/dumpdir" "git objects"
 norm() { LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -cs 'a-z0-9\200-\377' ' '; }
 : > "$work/terms"; : > "$work/sterms"; : > "$work/figures"
 skipped=0
+cname="$(printf '%s' "$(basename "$client_rel")" | norm | sed 's/^ *//;s/ *$//')" || block "normalization failed"
+exempted=0
+is_cname() { # <value>: true when it normalizes to the client folder's own name
+  local t
+  t="$(printf '%s' "$1" | norm | sed 's/^ *//;s/ *$//')" || block "normalization failed"
+  [ -n "$cname" ] && [ "$t" = "$cname" ]
+}
 add_term() { # <value> <strict: 1 for commercial names>
   local t sq
   t="$(printf '%s' "$1" | norm | sed 's/^ *//;s/ *$//')" || block "normalization failed"
@@ -145,12 +182,21 @@ find "$com" -name .git -prune -o -type f -name '*.md' -print0 > "$work/com-pages
 [ -s "$work/com-pages" ] || block "no commercial pages found in $com; check --commercial"
 while IFS= read -r -d '' f; do
   rel="${f#"$com"/}"
-  add_term "$(basename "$rel" .md)" 1
+  own=0; case "$rel" in "$client_rel"/*) own=1 ;; esac
+  b="$(basename "$rel" .md)"
+  if [ "$own" -eq 1 ] && is_cname "$b"; then exempted=1; else add_term "$b" 1; fi
   d="$(dirname "$rel")"
-  while [ "$d" != "." ] && [ "$d" != "/" ]; do add_term "$(basename "$d")" 1; d="$(dirname "$d")"; done
+  while [ "$d" != "." ] && [ "$d" != "/" ]; do
+    if [ "$d" = "$client_rel" ]; then exempted=1; else add_term "$(basename "$d")" 1; fi
+    d="$(dirname "$d")"
+  done
   awk "$title_awk" "$f" > "$work/titles" || block "reading a commercial page failed"
-  while IFS= read -r line; do add_term "$line" 1; done < "$work/titles"
+  while IFS= read -r line; do
+    if [ "$own" -eq 1 ] && is_cname "$line"; then exempted=1; else add_term "$line" 1; fi
+  done < "$work/titles"
 done < "$work/com-pages"
+[ "$exempted" -eq 1 ] || block "the client folder matched no commercial page path; pass it as spelled on disk"
+echo "NOTE: the graduating client's own name was exempt." >&2
 add_term "$(basename "$com")" 1
 cr="$(gitenv -C "$com" remote get-url origin 2>/dev/null || true)"
 [ -z "$cr" ] || { cr="${cr%.git}"; add_term "$(basename "$cr")" 1; add_term "${cr#*://}" 1; }

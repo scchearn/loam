@@ -43,6 +43,8 @@ async function fixture() {
   await mkdir(join(com, 'clients', 'zebra-holdings'), { recursive: true });
   await writeFile(join(com, 'clients', 'zebra-holdings', 'proposal-quokka.md'),
     '---\ntitle: Quokka Platform Proposal\n---\n\n# Quokka Platform Proposal\n\nRate is 150000 per month.\n');
+  await mkdir(join(com, 'clients', 'acme-corp'), { recursive: true });
+  await writeFile(join(com, 'clients', 'acme-corp', 'kickoff.md'), '# Acme Kickoff\n');
   git(base, ['init', '-q', com]);
   git(com, ['add', '-A']);
   git(com, ['commit', '-q', '-m', 'commercial history']);
@@ -53,7 +55,8 @@ async function fixture() {
   await writeFile(deny, 'figure:150000\n');
   return { base, com, eng, deny };
 }
-const args = (f, extra = []) => ['--engagement', f.eng, '--commercial', f.com, '--deny-file', f.deny, ...extra];
+const args = (f, extra = [], client = 'clients/acme-corp') => ['--engagement', f.eng, '--commercial', f.com, '--deny-file', f.deny, '--client', client, ...extra];
+const argsZ = (f, extra = []) => args(f, extra, 'clients/zebra-holdings');
 
 test('clean graduation passes', { skip }, async () => {
   const f = await fixture();
@@ -270,7 +273,7 @@ test('no commercial pages blocks, a trailing slash is accepted', { skip }, async
   const emptyCom = join(f.base, 'emptycom');
   git(f.base, ['init', '-q', emptyCom]);
   assert.equal(guard(['--engagement', f.eng, '--commercial', emptyCom, '--deny-file', f.deny]).status, 2);
-  assert.equal(guard(['--engagement', `${f.eng}/`, '--commercial', `${f.com}/`, '--deny-file', f.deny]).status, 0);
+  assert.equal(guard(['--engagement', `${f.eng}/`, '--commercial', `${f.com}/`, '--deny-file', f.deny, '--client', 'clients/acme-corp']).status, 0);
 });
 
 test('an LFS filter is refused', { skip }, async () => {
@@ -312,4 +315,126 @@ test('a commit id containing the figure digits does not match; USD150000 still d
   assert.equal(guard(args(f)).status, 0);
   await writeFile(join(f.eng, 'refs.md'), 'Budget USD150000 total.\n');
   assert.equal(guard(args(f)).status, 1);
+});
+
+const noNames = (r) => {
+  const all = (r.stdout + r.stderr).toLowerCase();
+  assert.ok(!all.includes('zebra') && !all.includes('acme'), `a client name was echoed: ${r.stderr}`);
+};
+
+test('own folder name is allowed', { skip }, async () => {
+  const f = await fixture();
+  await writeFile(join(f.eng, 'notes.md'), 'Client: Zebra Holdings\n');
+  const r = guard(argsZ(f));
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /NOTE: the graduating client's own name was exempt\./);
+  assert.equal(r.stderr.split('own name was exempt').length, 2, 'the NOTE is printed once');
+  noNames(r);
+});
+
+test('own overview page title is allowed', { skip }, async () => {
+  const f = await fixture();
+  await writeFile(join(f.com, 'clients', 'zebra-holdings', 'index.md'), '# Zebra Holdings\n');
+  await writeFile(join(f.com, 'clients', 'zebra-holdings', 'zebra-holdings.md'), '---\ntitle: Zebra Holdings\n---\n\nOverview.\n');
+  await writeFile(join(f.eng, 'notes.md'), 'Client: Zebra Holdings (zebra-holdings, ZebraHoldings)\n');
+  const r = guard(argsZ(f));
+  assert.equal(r.status, 0, r.stderr);
+  noNames(r);
+});
+
+test('a longer client page title is still caught', { skip }, async () => {
+  const f = await fixture();
+  await writeFile(join(f.com, 'clients', 'zebra-holdings', 'deal.md'), '# Zebra Holdings deal\n');
+  await writeFile(join(f.eng, 'notes.md'), 'The Zebra Holdings deal closed.\n');
+  const r = guard(argsZ(f));
+  assert.equal(r.status, 1, r.stderr);
+  noNames(r);
+});
+
+test('a page slug inside the client folder is still caught', { skip }, async () => {
+  const f = await fixture();
+  await writeFile(join(f.eng, 'notes.md'), 'see proposal-quokka\n');
+  const r = guard(argsZ(f));
+  assert.equal(r.status, 1, r.stderr);
+});
+
+test('a deny-file entry equal to the client name is still caught', { skip }, async () => {
+  const f = await fixture();
+  await denyWith(f, 'figure:none\nZebra Holdings\n');
+  await writeFile(join(f.eng, 'notes.md'), 'Client: Zebra Holdings\n');
+  const r = guard(argsZ(f));
+  assert.equal(r.status, 1, r.stderr);
+  noNames(r);
+});
+
+test('the client name from another source is still caught', { skip }, async () => {
+  const f = await fixture();
+  await mkdir(join(f.com, 'partners'), { recursive: true });
+  await writeFile(join(f.com, 'partners', 'zebra-holdings.md'), 'Partner page.\n');
+  await writeFile(join(f.eng, 'notes.md'), 'Client: Zebra Holdings\n');
+  const r = guard(argsZ(f));
+  assert.equal(r.status, 1, r.stderr);
+  noNames(r);
+});
+
+test('the commercial hub name is caught', { skip }, async () => {
+  const f = await fixture();
+  await writeFile(join(f.eng, 'notes.md'), 'Moved from the commercial hub.\n');
+  const r = guard(argsZ(f));
+  assert.equal(r.status, 1, r.stderr);
+});
+
+test('the commercial remote is caught', { skip }, async () => {
+  const f = await fixture();
+  git(f.com, ['remote', 'add', 'origin', 'https://example.invalid/org/pangolin-hub.git']);
+  await writeFile(join(f.eng, 'notes.md'), 'From Pangolin Hub.\n');
+  const r = guard(argsZ(f));
+  assert.equal(r.status, 1, r.stderr);
+});
+
+test('bad --client fails closed', { skip }, async () => {
+  const f = await fixture();
+  const outside = join(f.base, 'outside-acme');
+  await mkdir(outside, { recursive: true });
+  await writeFile(join(outside, 'zebra-holdings.md'), '# Zebra Holdings\n');
+  await symlink('acme-corp', join(f.com, 'clients', 'zebra'));
+  await symlink(outside, join(f.com, 'clients', 'escape'));
+  await mkdir(join(f.com, 'clients', 'zebra-empty', 'sub'), { recursive: true });
+  await writeFile(join(f.com, 'clients', 'zebra-empty', 'sub', 'note.txt'), 'x\n');
+  await writeFile(join(f.eng, 'notes.md'), 'Client: Zebra Holdings\n');
+  const base = ['--engagement', f.eng, '--commercial', f.com, '--deny-file', f.deny];
+  const cases = [
+    ['absent', base],
+    ['trailing flag', [...base, '--client']],
+    ['empty', [...base, '--client', '']],
+    ['a file', [...base, '--client', 'clients/acme-corp/kickoff.md']],
+    ['root', [...base, '--client', '.']],
+    ['root absolute', [...base, '--client', f.com]],
+    ['root absolute slash', [...base, '--client', `${f.com}/`]],
+    ['missing', [...base, '--client', 'clients/zebra-missing']],
+    ['parent', [...base, '--client', '../x']],
+    ['outside absolute', [...base, '--client', outside]],
+    ['.git', [...base, '--client', '.git']],
+    ['dot-dot inside', [...base, '--client', 'clients/../clients/zebra-holdings']],
+    ['symlink inside', [...base, '--client', 'clients/zebra']],
+    ['symlink escaping', [...base, '--client', 'clients/escape']],
+    ['no pages', [...base, '--client', 'clients/zebra-empty']],
+    ['newline before a symlink', [...base, '--client', 'clients\nescape']],
+  ];
+  for (const [label, a] of cases) {
+    const r = guard(a);
+    assert.equal(r.status, 2, `${label}: ${r.stdout}${r.stderr}`);
+    assert.match(r.stderr, /BLOCKED:/, label);
+    assert.ok(!r.stderr.toLowerCase().includes('zebra') && !r.stderr.toLowerCase().includes('acme'), `${label} echoed a client name: ${r.stderr}`);
+    assert.ok(!/FINDING|GRADUATION CLEAN/.test(r.stdout + r.stderr), `${label} scanned`);
+  }
+});
+
+test('--client is accepted absolute and with slashes', { skip }, async () => {
+  const f = await fixture();
+  await writeFile(join(f.eng, 'notes.md'), 'Client: Zebra Holdings\n');
+  for (const c of [join(f.com, 'clients', 'zebra-holdings'), 'clients//zebra-holdings/']) {
+    const r = guard(args(f, [], c));
+    assert.equal(r.status, 0, `${c}: ${r.stderr}`);
+  }
 });
