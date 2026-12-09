@@ -29,10 +29,17 @@
 //!   followed: a link is removed as a link and a tree walk never enters one.
 //! - Read-only attributes (Windows pack files) are cleared and the delete
 //!   retried once; a partial delete is reported and the entry kept.
+//! - An adopted checkout (`Env::adopted_entry`: the user's own working copy)
+//!   is never deleted, moved or written. Revoke probes the record's
+//!   `clone_url` (only when its digest is the entry's `remote_digest`), never
+//!   the checkout's own origin; prune unindexes, drops the registry entry,
+//!   then the record, and reports `adopted_checkout_kept`. A crash between
+//!   the two leaves an orphan record the next locked sync drops.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use super::checkouts::Checkouts;
 use super::config::{normalize, Role, Source};
 use super::engine::{
     clone_url_ok, digest_of, exists, is_clone_dir, mint_token, Auth, EngineError, Env, Git,
@@ -58,7 +65,8 @@ pub struct RevokeOutcome {
     pub link: Option<String>,
     /// `would_probe`, `refused`, `unmatched`, `probe_inconclusive`,
     /// `probe_skipped`, `revoked`, `revocation_capped`, `pruned`,
-    /// `would_prune`, `prune_refused`, `prune_partial`, `prune_unindex_pending`.
+    /// `would_prune`, `prune_refused`, `prune_partial`, `prune_unindex_pending`,
+    /// `adopted_checkout_kept`.
     pub status: &'static str,
     pub detail: String,
 }
@@ -198,7 +206,7 @@ pub fn revoke<R: ForgeRunner, Q: QmdRunner>(
         git: Git::new(opts.git, hooks.clone(), opts.git_timeout, opts.capture_cap),
         scan: Git::new(opts.git, hooks, opts.git_timeout, 64 * 1024 * 1024),
         clone_root,
-        registry_path: env.registry_path.clone(),
+        env,
         lock,
         opts,
         tokens: BTreeMap::new(),
@@ -222,7 +230,7 @@ struct Pass<'a, R: ForgeRunner, Q: QmdRunner> {
     /// Same hardened git with a larger capture, for `ls-files -v`.
     scan: Git,
     clone_root: PathBuf,
-    registry_path: PathBuf,
+    env: &'a Env,
     lock: Option<&'a SyncLock>,
     opts: &'a Options,
     tokens: BTreeMap<String, Result<Auth, String>>,
@@ -427,7 +435,7 @@ impl<R: ForgeRunner, Q: QmdRunner> Pass<'_, R, Q> {
             return Ok(());
         }
         let lock = self.lock.ok_or(EngineError::LockRequired)?;
-        registry.save(lock, &self.registry_path, self.opts.now)?;
+        registry.save(lock, &self.env.registry_path, self.opts.now)?;
         Ok(())
     }
 
@@ -562,16 +570,25 @@ impl<R: ForgeRunner, Q: QmdRunner> Pass<'_, R, Q> {
                 continue;
             }
             let dir = PathBuf::from(&entry.path);
+            // An adopted checkout is the user's: probe the record's URL
+            // (never the checkout's own origin), and never look inside it.
+            let adopted_url = self.env.adopted_entry(&entry).map(|r| r.clone_url.clone());
             let layout_ok = entry.path_is_under(&self.clone_root)
                 && dir == self.clone_root.join(&entry.collection);
-            if !layout_ok {
+            if adopted_url.is_none() && !layout_ok {
                 self.say(&hub, None, "probe_skipped", "no_usable_clone".to_owned());
                 continue;
             }
             // A clone that is gone leaves nothing to probe: listing absence
             // alone counts, under the same spacing.
-            let missing = !exists(&dir);
-            let result = if missing {
+            let missing = adopted_url.is_none() && !exists(&dir);
+            let result = if let Some(url) = adopted_url {
+                if digest_of(&url) != entry.remote_digest {
+                    self.say(&hub, None, "probe_skipped", "remote_changed".to_owned());
+                    continue;
+                }
+                self.probe(&url, &granting)
+            } else if missing {
                 Probe::Refused
             } else {
                 let Some(origin) = is_clone_dir(&dir).then(|| self.origin_of(&dir)).flatten()
@@ -880,6 +897,12 @@ impl<R: ForgeRunner, Q: QmdRunner> Pass<'_, R, Q> {
                 continue;
             }
             let hub = entry.forge_repo_id.clone();
+            if self.env.adopted_entry(&entry).is_some() {
+                if !self.prune_adopted(registry, idx)? {
+                    idx += 1;
+                }
+                continue;
+            }
             let dir = PathBuf::from(&entry.path);
             // Only a directory loam itself created: `<clone root>/<collection>`.
             let layout_ok = entry.path_is_under(&self.clone_root)
@@ -969,6 +992,54 @@ impl<R: ForgeRunner, Q: QmdRunner> Pass<'_, R, Q> {
             self.say(&hub, None, "pruned", entry.collection.clone());
         }
         Ok(())
+    }
+
+    /// Prunes a revoked ADOPTED hub without touching its checkout: unindex,
+    /// drop the registry entry, then the checkout record. Returns whether
+    /// the entry at `idx` was removed.
+    fn prune_adopted(&mut self, registry: &mut Registry, idx: usize) -> Result<bool, EngineError> {
+        const KEPT: &str = "adopted_checkout_kept";
+        let hub = registry.entries[idx].forge_repo_id.clone();
+        let collection = registry.entries[idx].collection.clone();
+        if self.opts.dry_run {
+            self.say(&hub, None, "would_prune", KEPT.to_owned());
+            return Ok(false);
+        }
+        // The map must be readable before the entry goes, so the record can
+        // follow it (an unreadable map keeps the entry for a later run).
+        let path = self.env.checkouts_path();
+        let mut map = match Checkouts::load(&path) {
+            Ok(map) => map,
+            Err(e) => {
+                self.say(&hub, None, "prune_refused", e.code().to_owned());
+                return Ok(false);
+            }
+        };
+        let p = registry.entries[idx].progress;
+        if p.indexed_add || p.indexed_update || p.indexed_embed {
+            unindex(self.qmd, &mut registry.entries[idx]);
+        }
+        let p = registry.entries[idx].progress;
+        if p.indexed_add || p.indexed_update || p.indexed_embed {
+            self.persist(registry)?;
+            self.say(&hub, None, "prune_unindex_pending", String::new());
+            return Ok(false);
+        }
+        registry.marker_cache.remove(&hub);
+        registry.entries.remove(idx);
+        self.persist(registry)?;
+        let record_path = map.adopted_for(&collection).map(|r| PathBuf::from(&r.path));
+        if let Some(record_path) = record_path {
+            map.remove(&record_path);
+            let lock = self.lock.ok_or(EngineError::LockRequired)?;
+            if let Err(e) = map.save(lock, &path) {
+                // The entry is gone; the next locked sync drops the orphan.
+                self.say(&hub, None, "prune_partial", format!("{KEPT} {}", e.code()));
+                return Ok(true);
+            }
+        }
+        self.say(&hub, None, KEPT, collection);
+        Ok(true)
     }
 }
 
