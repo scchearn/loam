@@ -5817,3 +5817,176 @@ fn hub_code_a_bound_clone_is_never_reproposed_for_another_listed_repo() {
     assert_eq!(all[0].state, RecordState::Bound);
     assert_eq!(all[0].key, repo_key::canonicalize(API_URL).unwrap());
 }
+
+// ---------------------------------------------------------------------------
+// T3: hub sync records listed keys and ledger candidates before cloning
+// ---------------------------------------------------------------------------
+
+const HUB_A_URL: &str = "https://github.com/acme/hub-a";
+
+/// The user's own checkout of a hub: a git work tree with a wiki.
+fn hub_checkout(w: &World, rel: &str, origin: &str) -> PathBuf {
+    let dir = user_clone(w, rel, origin);
+    fs::create_dir_all(dir.join("wiki")).unwrap();
+    fs::write(dir.join("wiki/index.md"), "# Hub\n").unwrap();
+    dir
+}
+
+fn checkout_map(w: &World) -> Checkouts {
+    Checkouts::load(&w.root.join("config/hubs").join(checkouts::FILE_NAME)).unwrap()
+}
+
+fn hub_a_collection() -> String {
+    loam::hub_sync::registry::collection_name("github:github.com:42")
+}
+
+#[test]
+fn candidate_first_sync_records_listed_and_waits_instead_of_cloning() {
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    cli_forge(&w, &[(42, "hub-a")]);
+    let mine = hub_checkout(&w, "work/hub-a", HUB_A_URL);
+    seed_ledger(&w, &[&mine.join("wiki")]);
+    let r = cli_with(&w, &FakeQmd::default(), &[]);
+    assert_eq!(r.code, 3, "{}{}", r.out, r.err);
+    assert!(r.out.contains(": candidate"), "{}", r.out);
+    assert!(r.out.contains("awaiting_user"), "{}", r.out);
+    let col = hub_a_collection();
+    assert!(!w.root.join("clones").join(&col).exists());
+    let reg = Registry::load(&w.root.join("config/hubs/registry.json")).unwrap();
+    assert!(reg.entries.is_empty(), "{:?}", reg.entries);
+    let map = checkout_map(&w);
+    let listed = map.listed.get(&col).expect("listed");
+    assert_eq!(listed.key, repo_key::canonicalize(HUB_A_URL).unwrap());
+    assert_eq!(listed.tier, Tier::Org);
+    assert_eq!(listed.forge_repo_id, "github:github.com:42");
+    assert_eq!(listed.sources, vec!["s-alice".to_owned()]);
+    assert_eq!(listed.clone_url, "https://github.com/acme/hub-a.git");
+    assert_eq!(map.records.len(), 1, "{:?}", map.records);
+    let rec = &map.records[0];
+    assert_eq!(rec.state, checkouts::RecordState::Candidate);
+    assert_eq!(rec.collection, col);
+    assert_eq!(rec.path, clones::canonical_path(&mine));
+    // The path is local: hidden unless --verbose.
+    assert!(!r.out.contains(&rec.path), "{}", r.out);
+    let loud = cli_with(&w, &FakeQmd::default(), &["--verbose"]);
+    assert_eq!(loud.code, 3, "{}", loud.out);
+    assert!(loud.out.contains(&rec.path), "{}", loud.out);
+    assert!(!w.root.join("clones").join(&col).exists());
+}
+
+#[test]
+fn candidate_none_in_the_ledger_clones_as_today_and_writes_listed() {
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    cli_forge(&w, &[(42, "hub-a")]);
+    let other = user_clone(&w, "work/other", "https://github.com/acme/other");
+    seed_ledger(&w, &[&other]);
+    let r = cli_with(&w, &FakeQmd::default(), &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(r.out.contains("cloned"), "{}", r.out);
+    let map = checkout_map(&w);
+    assert!(map.listed.contains_key(&hub_a_collection()));
+    assert!(map.records.is_empty(), "{:?}", map.records);
+}
+
+#[test]
+fn candidate_that_stops_matching_is_forgotten_and_the_hub_clones() {
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    cli_forge(&w, &[(42, "hub-a")]);
+    let mine = hub_checkout(&w, "work/hub-a", HUB_A_URL);
+    seed_ledger(&w, &[&mine]);
+    let q = FakeQmd::default();
+    assert_eq!(cli_with(&w, &q, &[]).code, 3);
+    assert_eq!(checkout_map(&w).records.len(), 1);
+    git_in(
+        &mine,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/acme/else",
+        ],
+    );
+    let r = cli_with(&w, &q, &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(r.out.contains("cloned"), "{}", r.out);
+    assert!(checkout_map(&w).records.is_empty());
+    assert!(mine.join("wiki/index.md").is_file());
+}
+
+#[test]
+fn candidate_ambiguous_checkout_records_nothing() {
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    cli_forge(&w, &[(42, "hub-a"), (43, "hub-b")]);
+    let mine = hub_checkout(&w, "work/both", HUB_A_URL);
+    git_in(
+        &mine,
+        &["remote", "add", "upstream", "https://github.com/acme/hub-b"],
+    );
+    seed_ledger(&w, &[&mine]);
+    let r = cli_with(&w, &FakeQmd::default(), &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(r.out.contains("hub_candidate_ambiguous"), "{}", r.out);
+    assert!(!r.out.contains(&clones::canonical_path(&mine)), "{}", r.out);
+    assert!(checkout_map(&w).records.is_empty());
+    assert!(w.root.join("clones").join(hub_a_collection()).is_dir());
+}
+
+#[test]
+fn candidate_is_not_recorded_for_a_hub_already_adopted() {
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    cli_forge(&w, &[(42, "hub-a")]);
+    let q = FakeQmd::default();
+    assert_eq!(cli_with(&w, &q, &[]).code, 0);
+    let col = collection_of(&w, 42);
+    let hubs = w.root.join("config/hubs");
+    let map_path = hubs.join(checkouts::FILE_NAME);
+    let adopted = w.root.join("work/adopted");
+    fs::create_dir_all(&adopted).unwrap();
+    let mut map = checkout_map(&w);
+    map.records.push(adopted_record(&adopted, &col));
+    {
+        let lock = SyncLock::acquire(&hubs, now()).unwrap();
+        map.save(&lock, &map_path).unwrap();
+    }
+    let mine = hub_checkout(&w, "work/hub-a", HUB_A_URL);
+    seed_ledger(&w, &[&mine]);
+    let r = cli_with(&w, &q, &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    let after = checkout_map(&w);
+    assert_eq!(after.records.len(), 1, "{:?}", after.records);
+    assert_eq!(after.records[0].state, checkouts::RecordState::Adopted);
+}
+
+#[test]
+fn candidate_inside_the_clone_root_is_never_recorded() {
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    cli_forge(&w, &[(42, "hub-a")]);
+    let q = FakeQmd::default();
+    assert_eq!(cli_with(&w, &q, &[]).code, 0);
+    let ours = w.root.join("clones").join(hub_a_collection());
+    seed_ledger(&w, &[&ours]);
+    let r = cli_with(&w, &q, &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(checkout_map(&w).records.is_empty());
+}
+
+#[test]
+fn candidate_dry_run_reports_it_and_writes_nothing() {
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    cli_forge(&w, &[(42, "hub-a")]);
+    let mine = hub_checkout(&w, "work/hub-a", HUB_A_URL);
+    seed_ledger(&w, &[&mine]);
+    let r = cli_with(&w, &FakeQmd::default(), &["--dry-run"]);
+    assert!(r.out.contains(": candidate"), "{}", r.out);
+    assert!(!r.out.contains("would_clone"), "{}", r.out);
+    assert!(!w.root.join("clones").exists());
+    assert!(!w.root.join("config/hubs").exists());
+}
+// ----------------------------------------------------------------- end T3

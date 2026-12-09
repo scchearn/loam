@@ -218,7 +218,8 @@ pub struct Outcome {
     pub name: String,
     /// `cloned`, `updated`, `unchanged`, `held`, `diverged`, `would_clone`,
     /// `would_fetch`, `clone_failed`, `fetch_failed`, `remote_changed`,
-    /// `path_outside_clone_root`, `clone_dir_occupied`, `refused`.
+    /// `path_outside_clone_root`, `clone_dir_occupied`, `refused`,
+    /// `candidate` (not cloned: a checkout awaits `hub checkout add`).
     pub status: &'static str,
     pub state: Option<State>,
     /// Protected paths an update touches (held), sanitized.
@@ -854,6 +855,8 @@ struct Engine<'a, R: ForgeRunner> {
     git: Git,
     patterns: Vec<String>,
     tokens: BTreeMap<String, Result<Auth, String>>,
+    /// Collections with a waiting candidate checkout (`Env.candidates`).
+    candidates: BTreeSet<String>,
     report: Report,
 }
 
@@ -902,6 +905,7 @@ pub fn sync<R: ForgeRunner>(
         },
         patterns: lowered_patterns(),
         tokens: BTreeMap::new(),
+        candidates: env.candidates.clone(),
         report: Report::default(),
     };
     engine.run(inputs, marker_cache)?;
@@ -1067,11 +1071,16 @@ impl<R: ForgeRunner> Engine<'_, R> {
             .position(|e| &e.forge_repo_id == id);
         let clone_dir = self.clone_root.join(collection_name(id));
         let Some(idx) = position else {
+            // The user's own checkout is waiting for `hub checkout add`:
+            // neither clone nor take over an orphan while they decide.
+            if self.candidates.contains(&collection_name(id)) {
+                return Ok(self.outcome(d, "candidate", ""));
+            }
             if self.opts.dry_run {
                 return Ok(self.outcome(d, "would_clone", ""));
             }
             if exists(&clone_dir) {
-                return self.adopt(d, &clone_dir);
+                return self.take_over_orphan(d, &clone_dir);
             }
             return self.clone_new(d, None);
         };
@@ -1128,7 +1137,7 @@ impl<R: ForgeRunner> Engine<'_, R> {
     /// A clone directory with no registry entry (a run died between rename and
     /// registration, or the registry was lost): take it over only if its
     /// `origin` is exactly this repo's URL.
-    fn adopt(&mut self, d: &Desired, dir: &Path) -> Result<Outcome, EngineError> {
+    fn take_over_orphan(&mut self, d: &Desired, dir: &Path) -> Result<Outcome, EngineError> {
         let origin = self
             .git
             .ok_text(dir, &["config", "--get", "remote.origin.url"])
