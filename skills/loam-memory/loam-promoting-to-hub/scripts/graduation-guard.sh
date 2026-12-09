@@ -238,11 +238,11 @@ check() { # <label> <file> [<figure view file>]
   figfile="${3:-$2}"
   norm < "$2" > "$work/n1" || block "normalizing $1 failed"
   { printf ' '; cat "$work/n1"; printf ' '; } > "$work/n2" || block "normalizing $1 failed"
-  rc=0; grep -a -q -F -f "$work/terms" "$work/n2" || rc=$?
+  rc=0; LC_ALL=C grep -a -q -F -f "$work/terms" "$work/n2" || rc=$?
   case "$rc" in 0) echo "FINDING: commercial title, slug or restricted name present in $1" >&2; status=1 ;; 1) ;; *) block "term scan failed on $1" ;; esac
   if [ -s "$work/sterms" ]; then
     LC_ALL=C tr -d ' ' < "$work/n1" > "$work/n3" || block "normalizing $1 failed"
-    rc=0; grep -a -q -F -f "$work/sterms" "$work/n3" || rc=$?
+    rc=0; LC_ALL=C grep -a -q -F -f "$work/sterms" "$work/n3" || rc=$?
     case "$rc" in 0) echo "FINDING: commercial title, slug or restricted name present in $1 (spaces removed)" >&2; status=1 ;; 1) ;; *) block "term scan failed on $1" ;; esac
   fi
   if [ -s "$work/figures" ]; then
@@ -254,11 +254,11 @@ check() { # <label> <file> [<figure view file>]
 label_hits() { # <label>
   local rc
   printf ' %s ' "$(printf '%s' "$1" | norm)" > "$work/l1" || block "normalizing a label failed"
-  rc=0; grep -a -q -F -f "$work/terms" "$work/l1" || rc=$?
+  rc=0; LC_ALL=C grep -a -q -F -f "$work/terms" "$work/l1" || rc=$?
   case "$rc" in 0) return 0 ;; 1) ;; *) block "term scan failed on a label" ;; esac
   if [ -s "$work/sterms" ]; then
     LC_ALL=C tr -d ' ' < "$work/l1" > "$work/l2" || block "normalizing a label failed"
-    rc=0; grep -a -q -F -f "$work/sterms" "$work/l2" || rc=$?
+    rc=0; LC_ALL=C grep -a -q -F -f "$work/sterms" "$work/l2" || rc=$?
     case "$rc" in 0) return 0 ;; 1) ;; *) block "term scan failed on a label" ;; esac
   fi
   if [ -s "$work/figures" ]; then
