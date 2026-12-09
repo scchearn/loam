@@ -3,7 +3,7 @@ name: loam::promoting-to-hub
 description: "Promote a durable, verified finding from a project loam into the org hub as a scanned, provenance-stamped pull request that the hub's owners review. Use when the user says to push this to the team hub, share it org-wide, promote this page, or amend a hub page with new findings. Searches the hub first and amends instead of duplicating; refuses public repos, engagement or restricted hubs and wrong accounts; scans for secrets and restricted names before anything is pushed. Also graduates a signed deal's scope from a commercial hub into a fresh engagement hub (`references/graduation.md`). Not for routine adds, corrections or session learnings; use /loam::adding-to-memory, /loam::amending-memory or /loam::learning-from-session."
 allowed-tools: Read Glob Grep Write Edit Bash
 metadata:
-  version: "1.2.0"
+  version: "1.3.0"
   author: scchearn
   argument-hint: <page path> [--repo <owner/name>]
 ---
@@ -63,7 +63,7 @@ When a sibling promotion merged first (squash or otherwise) and your branch conf
 
 ## Graduation
 
-For a signed deal moving scope from a commercial hub to a fresh engagement hub, follow `references/graduation.md`: new pages in an empty engagement repo, money and people terms stay behind, `scripts/graduation-guard.sh` (Windows twin through the same pinned `powershell.exe` form) must pass before and after the user-approved commit, and the commercial page's link to the engagement hub is a separate commit in the commercial hub.
+For a signed deal moving scope from a commercial hub to a fresh engagement hub, follow `references/graduation.md`: new pages in an empty engagement repo, money and people terms stay behind, `scripts/graduation-guard.sh` with `--client <client folder>` (Windows twin through the same pinned `powershell.exe` form) must pass before and after the user-approved commit, and the commercial page's link to the engagement hub is a separate commit in the commercial hub.
 
 ## Rules
 
