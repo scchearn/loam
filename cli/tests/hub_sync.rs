@@ -4373,19 +4373,19 @@ fn cli_an_unreadable_checkout_map_with_an_entry_outside_its_managed_dir_fails_cl
     // adopted checkout looks without its map.
     let mine = w.root.join("work/mine");
     fs::create_dir_all(mine.parent().unwrap()).unwrap();
-    let managed = fs::read_dir(w.root.join("clones"))
-        .ok()
-        .and_then(|mut d| d.find_map(|e| e.ok().map(|e| e.path()).filter(|p| p.ends_with(&live))));
     let registry_path = hubs.join("registry.json");
-    let text = fs::read_to_string(&registry_path).unwrap();
-    if let Some(managed) = managed {
-        fs::rename(&managed, &mine).unwrap();
-        let from = managed.to_str().unwrap().replace('\\', "\\\\");
-        let to = mine.to_str().unwrap().replace('\\', "\\\\");
-        assert!(text.contains(&from), "{text}");
-        fs::write(&registry_path, text.replace(&from, &to)).unwrap();
-    } else {
-        panic!("managed clone for {live} not found under clones/");
+    {
+        let lock = SyncLock::acquire(&hubs, now()).unwrap();
+        let mut reg = Registry::load(&registry_path).unwrap();
+        let e = reg
+            .entries
+            .iter_mut()
+            .find(|e| e.collection == live)
+            .expect("managed entry");
+        fs::rename(&e.path, &mine).unwrap();
+        e.path = mine.to_string_lossy().into_owned();
+        e.wiki_root = mine.join("wiki").to_string_lossy().into_owned();
+        reg.save(&lock, &registry_path, now()).unwrap();
     }
     let before = fs::read(&registry_path).unwrap();
     let map_path = hubs.join(checkouts::FILE_NAME);
