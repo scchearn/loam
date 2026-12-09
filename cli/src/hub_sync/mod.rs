@@ -1,6 +1,7 @@
 //! Hub sync foundations: the source config (`hub.sources` in `config.json`),
 //! the clone root, and the machine-local sync registry and lock under
 //! `<configRoot>/hubs/`. Nothing here writes into a clone's working tree.
+pub mod checkout_cli;
 pub mod checkouts;
 pub mod cli;
 pub mod clones;
