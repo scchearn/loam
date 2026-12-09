@@ -309,9 +309,9 @@ impl Setup {
         }]
     }
 
-    fn sync_with(&mut self, opts: &Options) -> Outcome {
+    fn sync_report(&mut self, opts: &Options) -> engine::Report {
         let inputs = self.inputs();
-        let report = engine::sync(
+        engine::sync(
             &TokenRunner,
             &self.env,
             Some(&self.lock),
@@ -320,8 +320,11 @@ impl Setup {
             MarkerCache::new(),
             opts,
         )
-        .unwrap();
-        report
+        .unwrap()
+    }
+
+    fn sync_with(&mut self, opts: &Options) -> Outcome {
+        self.sync_report(opts)
             .outcomes
             .into_iter()
             .find(|o| o.repo == ID)
@@ -580,6 +583,9 @@ if [ -f "$race/target" ] && [ "$(pwd -P)" = "$(cat "$race/target")" ]; then
     sub=$a
     break
   done
+  if [ -n "$sub" ] && [ -f "$race/on-$sub" ]; then
+    sh "$race/on-$sub" >>"$race/on.log" 2>&1
+  fi
   if [ "$sub" = symbolic-ref ]; then
     n=$(( $(cat "$race/count" 2>/dev/null || echo 0) + 1 ))
     echo "$n" > "$race/count"
@@ -631,10 +637,22 @@ exec '{git}' "$@"
         }
     }
 
+    impl Race {
+        /// Also runs `script` (plain sh) on every `git <sub>` in the target.
+        pub fn on(&self, sub: &str, script: &str) {
+            fs::write(self.dir.join(format!("on-{sub}")), script).unwrap();
+        }
+    }
+
     impl Drop for Race {
         fn drop(&mut self) {
             let _ = fs::remove_file(self.dir.join("target"));
             let _ = fs::remove_file(self.dir.join("action"));
+            for item in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+                if item.file_name().to_string_lossy().starts_with("on-") {
+                    let _ = fs::remove_file(item.path());
+                }
+            }
         }
     }
 }
@@ -909,4 +927,158 @@ fn adopted_checkout_under_a_later_clone_root_takes_only_the_adopted_path() {
     assert_eq!(o.status, "updated", "{o:?}");
     assert!(s.checkout.join("code/.tmp-x/file").is_file());
     assert!(s.checkout.join("wiki/new.md").is_file());
+}
+
+// ------------------------------------------------ accept, then the rest
+
+/// Points the checkout's `origin/main` at the bare remote's `main`, as a
+/// user's own `git fetch` would.
+fn user_fetch(s: &Setup) -> String {
+    s.git(
+        &s.checkout,
+        &[
+            "fetch",
+            "-q",
+            s.bare.to_str().unwrap(),
+            "+main:refs/remotes/origin/main",
+        ],
+    );
+    s.git(&s.checkout, &["rev-parse", "refs/remotes/origin/main"])
+}
+
+#[test]
+fn adopted_accept_then_a_symlink_in_the_rest_keeps_the_landed_accept() {
+    let mut s = Setup::new();
+    let held = s.push(&[(".claude/settings.json", Some("{}\n"))]);
+    assert_eq!(s.sync().status, "held");
+    s.push_symlink("wiki/link.md", "../README.md");
+    {
+        let p = &mut s.registry.entries[0].progress;
+        p.indexed_add = true;
+        p.indexed_update = true;
+        p.indexed_embed = true;
+    }
+    let mut opts = s.options();
+    opts.accept_holds = vec![s.registry.entries[0].collection.clone()];
+    let o = s.sync_with(&opts);
+    assert_eq!(o.status, "symlink_in_update", "{o:?}");
+    assert_eq!(s.head(&s.checkout), held);
+    assert_eq!(s.landed(), held);
+    // The accepted hold is gone, in memory and on disk, and the moved
+    // checkout is re-indexed.
+    let disk = Registry::load(&s.env.registry_path).unwrap();
+    for e in [&s.registry.entries[0], &disk.entries[0]] {
+        assert_eq!(e.state, State::Live, "{e:?}");
+        assert!(e.held_oid.is_empty(), "{e:?}");
+        assert!(!e.progress.indexed_update, "{e:?}");
+    }
+    assert!(!o.deleted);
+}
+
+#[test]
+fn adopted_accept_with_a_deletion_then_a_symlink_arms_cleanup() {
+    let mut s = Setup::with(Tier::Org, &[("wiki/gone.md", "x\n")]);
+    let held = s.push(&[
+        (".claude/settings.json", Some("{}\n")),
+        ("wiki/gone.md", None),
+    ]);
+    assert_eq!(s.sync().status, "held");
+    s.push_symlink("wiki/link.md", "../README.md");
+    let mut opts = s.options();
+    opts.accept_holds = vec![s.registry.entries[0].collection.clone()];
+    let o = s.sync_with(&opts);
+    assert_eq!(o.status, "symlink_in_update", "{o:?}");
+    assert_eq!(s.head(&s.checkout), held);
+    assert!(o.deleted, "{o:?}");
+    let disk = Registry::load(&s.env.registry_path).unwrap();
+    for e in [&s.registry.entries[0], &disk.entries[0]] {
+        assert!(e.progress.cleanup_pending, "{e:?}");
+        assert!(!e.progress.indexed_update, "{e:?}");
+    }
+}
+
+#[test]
+fn adopted_accept_never_moves_the_tracking_ref_backward() {
+    let mut s = Setup::new();
+    let held = s.push(&[(".claude/settings.json", Some("{}\n"))]);
+    assert_eq!(s.sync().status, "held");
+    let newer = s.push(&[(".claude/other.json", Some("{}\n"))]);
+    // The user fetched the newer commit themselves.
+    assert_eq!(user_fetch(&s), newer);
+    let mut opts = s.options();
+    opts.accept_holds = vec![s.registry.entries[0].collection.clone()];
+    let o = s.sync_with(&opts);
+    assert_eq!(o.status, "held", "{o:?}");
+    assert_eq!(o.held_oid, newer);
+    assert_eq!(s.head(&s.checkout), held);
+    assert_eq!(
+        s.git(&s.checkout, &["rev-parse", "refs/remotes/origin/main"]),
+        newer
+    );
+}
+
+#[test]
+fn adopted_default_tracking_a_same_path_mirror_is_not_tracking_hub() {
+    let mut s = Setup::new();
+    s.push(&[("wiki/new.md", Some("# New\n"))]);
+    s.git(&s.checkout, &["config", "branch.main.remote", "mirror"]);
+    s.git(
+        &s.checkout,
+        &["remote", "add", "mirror", "git@mirror.corp:acme/hub-42.git"],
+    );
+    s.assert_report_only("not_tracking_hub");
+    s.git(
+        &s.checkout,
+        &[
+            "remote",
+            "set-url",
+            "mirror",
+            "ssh://git@mirror.corp:2222/acme/hub-42.git",
+        ],
+    );
+    s.assert_report_only("not_tracking_hub");
+    // A per-account SSH host alias for the hub's forge still tracks it.
+    s.git(
+        &s.checkout,
+        &[
+            "remote",
+            "set-url",
+            "mirror",
+            "git@github-work:acme/hub-42.git",
+        ],
+    );
+    let o = s.sync();
+    assert_eq!(o.status, "updated", "{o:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn adopted_landed_oid_save_failure_is_a_note_and_the_sync_finishes() {
+    let mut s = Setup::new();
+    let target = s.push(&[("wiki/new.md", Some("# New\n"))]);
+    let hubs = s.env.registry_path.parent().unwrap().to_path_buf();
+    let race = race::Race::arm(&s.checkout, &s.home, "true\n");
+    // The map's directory turns read-only right as the tracking ref lands
+    // (just before `landed_oid` is saved) and writable again at the next
+    // git call.
+    race.on("update-ref", &format!("chmod 500 '{}'\n", hubs.display()));
+    race.on("rev-parse", &format!("chmod 700 '{}'\n", hubs.display()));
+    let opts = s.options();
+    let report = s.sync_report(&opts);
+    drop(race);
+    let o = report.outcomes.iter().find(|o| o.repo == ID).unwrap();
+    assert_eq!(o.status, "updated", "{o:?}");
+    assert_eq!(s.head(&s.checkout), target);
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.starts_with("landed_oid_unsaved ")),
+        "{:?}",
+        report.notes
+    );
+    assert!(s.landed().is_empty());
+    // The next sync re-derives it.
+    assert_eq!(s.sync().status, "unchanged");
+    assert_eq!(s.landed(), target);
 }

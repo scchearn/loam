@@ -1454,6 +1454,25 @@ pub fn execute<R: ForgeRunner, Q: QmdRunner, W: Write, E: Write>(
     let early_adopted = Checkouts::load(&hubs.join(checkouts::FILE_NAME))
         .ok()
         .map(|m| m.adopted_map());
+    // An adopted checkout at or under the clone root would sit where clone
+    // root rules (and an older runtime's managed update) apply: refuse the
+    // whole sync, writing nothing, until the clone root or the checkout
+    // moves. `hub checkout add` refuses the same overlap.
+    if let Some(adopted) = early_adopted.as_ref() {
+        let root = config::normalize(&clone_root);
+        if adopted
+            .values()
+            .any(|r| clones::is_within(std::path::Path::new(&r.path), &root))
+        {
+            return fail_recorded(
+                err,
+                recorded,
+                &at,
+                "hub_clone_root_contains_adopted",
+                "hub_clone_root_contains_adopted: the hub clone root contains an adopted hub checkout; move the clone root (hub.clone_root) or the checkout (hub checkout remove, then add it elsewhere), then sync again".to_owned(),
+            );
+        }
+    }
     let mut migration = engagement::Migration::default();
     if let (Some(lock), Some(map), Some(adopted)) =
         (lock.as_ref(), clone_map.as_mut(), early_adopted.as_ref())
