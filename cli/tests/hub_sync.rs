@@ -5235,7 +5235,12 @@ fn migration_a_run_killed_between_the_map_and_the_registry_completes_on_rerun() 
     // and the registry rewrite did not.
     let reg = Registry::load(&reg_path).unwrap();
     let mut map = CloneMap::load(&map_path).unwrap();
-    let step1 = engagement::migrate_map(&l.w.root.join("clones"), &reg, &mut map);
+    let step1 = engagement::migrate_map(
+        &l.w.root.join("clones"),
+        &Default::default(),
+        &reg,
+        &mut map,
+    );
     assert_eq!(step1.legacy.len(), 1);
     {
         let lock = SyncLock::acquire(&hubs, now()).unwrap();
@@ -5284,6 +5289,7 @@ fn migration_clears_tmp_from_a_hub_revoked_before_the_upgrade() {
     let lock = SyncLock::acquire(&hubs, now()).unwrap();
     let m = engagement::migrate(
         &l.w.root.join("clones"),
+        &Default::default(),
         &lock,
         &mut reg,
         &reg_path,
@@ -5305,6 +5311,7 @@ fn migration_clears_tmp_from_a_hub_revoked_before_the_upgrade() {
     // Idempotent: a second pass finds nothing to do.
     let again = engagement::migrate(
         &l.w.root.join("clones"),
+        &Default::default(),
         &lock,
         &mut reg,
         &reg_path,
