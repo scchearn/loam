@@ -819,6 +819,7 @@ impl Machine {
             env: Env {
                 clone_root: w.root.join("clones"),
                 registry_path: hubs.join("registry.json"),
+                ..Env::default()
             },
             lock,
             registry: Registry::default(),
@@ -4120,6 +4121,7 @@ fn revoke_dry_run_leaves_the_in_memory_registry_untouched_too() {
 
 // ------------------------------------------------------------------- CLI
 
+use loam::hub_sync::checkouts::{self, Checkouts};
 use loam::hub_sync::cli::{self, Args, Deps};
 
 const ORG_SRC: &str = r#"{"id":"s-alice","forge":"github","host":"github.com","scope":"acme","account":"alice","role":"ours","match":"property:loam-hub=true","tier":"org"}"#;
@@ -4313,6 +4315,78 @@ fn cli_dry_run_touches_nothing_and_never_calls_qmd() {
     assert!(q.calls().is_empty());
     assert!(!w.root.join("clones").exists());
     assert!(!w.root.join("config/hubs").exists());
+}
+
+fn adopted_record(path: &std::path::Path, collection: &str) -> checkouts::Record {
+    checkouts::Record {
+        state: checkouts::RecordState::Adopted,
+        path: clones::canonical_path(path),
+        collection: collection.to_owned(),
+        key: repo_key::canonicalize("https://github.com/acme/mine").unwrap(),
+        matched: checkouts::MatchKind::Exact,
+        adopted_by: checkouts::AdoptedBy::Add,
+        adopted_at: "2026-12-09T09:00:00+02:00".to_owned(),
+        superseded_note_shown: false,
+        clone_url: "https://github.com/acme/mine.git".to_owned(),
+        landed_oid: String::new(),
+    }
+}
+
+#[test]
+fn cli_an_unreadable_checkout_map_is_kept_and_sync_runs_as_today() {
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    cli_forge(&w, &[(42, "hub-a")]);
+    let hubs = w.root.join("config/hubs");
+    fs::create_dir_all(&hubs).unwrap();
+    let map_path = hubs.join(checkouts::FILE_NAME);
+    fs::write(&map_path, "{\"schema\":\"9\"}").unwrap();
+    let r = cli_with(&w, &FakeQmd::default(), &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(r.out.contains("cloned"), "{}", r.out);
+    assert!(
+        r.out
+            .contains("hub_checkouts_unreadable hub_checkouts_schema_unknown"),
+        "{}",
+        r.out
+    );
+    assert_eq!(fs::read_to_string(&map_path).unwrap(), "{\"schema\":\"9\"}");
+}
+
+#[test]
+fn cli_a_locked_sync_drops_adopted_records_whose_entry_is_gone() {
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    cli_forge(&w, &[(42, "hub-a")]);
+    let q = FakeQmd::default();
+    assert_eq!(cli_with(&w, &q, &[]).code, 0);
+    let hubs = w.root.join("config/hubs");
+    let map_path = hubs.join(checkouts::FILE_NAME);
+    let live = collection_of(&w, 42);
+    let mine = w.root.join("work/mine");
+    let gone = w.root.join("work/gone");
+    fs::create_dir_all(&mine).unwrap();
+    fs::create_dir_all(&gone).unwrap();
+    let mut map = Checkouts::default();
+    map.records.push(adopted_record(&mine, &live));
+    map.records.push(adopted_record(&gone, "hub-0123abcd"));
+    {
+        let lock = SyncLock::acquire(&hubs, now()).unwrap();
+        map.save(&lock, &map_path).unwrap();
+    }
+    let before = fs::read_to_string(&map_path).unwrap();
+    // A dry run writes nothing.
+    let dry = cli_with(&w, &q, &["--dry-run"]);
+    assert_eq!(dry.code, 0, "{}{}", dry.out, dry.err);
+    assert_eq!(fs::read_to_string(&map_path).unwrap(), before);
+    // A locked run drops only the record with no registry entry, and the
+    // checkout directories are untouched.
+    let r = cli_with(&w, &q, &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    let after = Checkouts::load(&map_path).unwrap();
+    assert_eq!(after.records.len(), 1);
+    assert_eq!(after.records[0].collection, live);
+    assert!(mine.is_dir() && gone.is_dir());
 }
 
 #[test]

@@ -207,7 +207,7 @@ fn is_digest_shape(digest: &str) -> bool {
         })
 }
 
-fn is_qualified_id_shape(id: &str) -> bool {
+pub(crate) fn is_qualified_id_shape(id: &str) -> bool {
     let mut parts = id.splitn(3, ':');
     let (Some(forge), Some(host), Some(rest)) = (parts.next(), parts.next(), parts.next()) else {
         return false;
