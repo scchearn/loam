@@ -190,7 +190,7 @@ pub fn collection_name(forge_repo_id: &str) -> String {
     format!("hub-{}", &digest[..8])
 }
 
-fn is_collection_shape(name: &str) -> bool {
+pub(crate) fn is_collection_shape(name: &str) -> bool {
     name.len() == 12
         && name.starts_with("hub-")
         && name[4..]
