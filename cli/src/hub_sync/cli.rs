@@ -36,6 +36,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
+use super::checkouts::{self, Checkouts};
 use super::clones::{self, CloneMap};
 use super::config::{self, Role, Source};
 use super::engagement::{self, CodeReport};
@@ -1251,9 +1252,40 @@ pub fn execute<R: ForgeRunner, Q: QmdRunner, W: Write, E: Write>(
     opts.accept_revocations = args.accept_revocations.clone();
     opts.prune = args.prune;
     opts.git = deps.git;
+    // The hub checkout map: adopted checkouts and waiting candidates, read
+    // once per sync. A missing map is empty (today's behaviour); an
+    // unreadable or newer-schema one is treated as empty and never
+    // overwritten. Deletes stay clone-root guarded either way.
+    let checkouts_path = hubs.join(checkouts::FILE_NAME);
+    let checkouts = match Checkouts::load(&checkouts_path) {
+        Ok(mut map) => {
+            // Crash recovery: prune dropped an adopted hub's entry, then
+            // stopped before dropping its record.
+            if !map.drop_orphans(&registry).is_empty() {
+                if let Some(lock) = lock.as_ref() {
+                    if let Err(e) = map.save(lock, &checkouts_path) {
+                        return fail_recorded(err, recorded, &at, e.code(), e.to_string());
+                    }
+                }
+            }
+            Some(map)
+        }
+        Err(e) => {
+            pre_notes.push(format!("hub_checkouts_unreadable {}", e.code()));
+            None
+        }
+    };
     let env = Env {
         clone_root,
         registry_path: registry_path.clone(),
+        adopted: checkouts
+            .as_ref()
+            .map(Checkouts::adopted_map)
+            .unwrap_or_default(),
+        candidates: checkouts
+            .as_ref()
+            .map(Checkouts::candidate_collections)
+            .unwrap_or_default(),
     };
     let lock_ref = lock.as_ref();
 

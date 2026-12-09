@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use super::checkouts::{self, Record};
 use super::config::{ForgeKind, HubConfig, Role, Source};
 use super::forge::{self, az_verify, ForgeRunner, ListedRepo, Listing, MarkerCache, Unavailable};
 use super::links::{breadth, effective_tier, parse_marker, Marker, MAX_MARKER_BYTES};
@@ -123,9 +124,40 @@ impl Options {
     }
 }
 
+/// Where a sync pass runs. `adopted` and `candidates` come from
+/// `hub-checkouts.json`, read once per sync; both empty (the default, and
+/// what a machine without that file gets) means today's behaviour.
+#[derive(Clone, Debug, Default)]
 pub struct Env {
     pub clone_root: PathBuf,
     pub registry_path: PathBuf,
+    /// Adopted checkout records by collection: the user's own working copy
+    /// is the hub's entry path. Never deleted, moved or reset.
+    pub adopted: BTreeMap<String, Record>,
+    /// Collections with a waiting (unconfirmed) candidate checkout: a hub
+    /// with no entry here is not cloned while the user decides.
+    pub candidates: BTreeSet<String>,
+}
+
+impl Env {
+    /// `hub-checkouts.json`, beside the registry.
+    pub fn checkouts_path(&self) -> PathBuf {
+        self.registry_path.with_file_name(checkouts::FILE_NAME)
+    }
+
+    /// The adopted record for `entry`: its collection is adopted AND the
+    /// entry's path is that record's checkout. An entry pointing anywhere
+    /// else is not treated as adopted.
+    pub fn adopted_entry(&self, entry: &Entry) -> Option<&Record> {
+        self.adopted
+            .get(&entry.collection)
+            .filter(|r| checkouts::same_path(Path::new(&r.path), Path::new(&entry.path)))
+    }
+
+    /// Whether `collection` has a waiting candidate checkout.
+    pub fn is_candidate(&self, collection: &str) -> bool {
+        self.candidates.contains(collection)
+    }
 }
 
 /// One source and what listing it gave.
@@ -1659,6 +1691,45 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn env_treats_an_entry_as_adopted_only_at_the_records_path() {
+        use super::super::checkouts::{AdoptedBy, MatchKind, RecordState};
+        let id = normalize_repo_id("github:github.com:7");
+        let base = std::env::temp_dir().join("loam-env-adopted");
+        let entry = Entry::new("s", &id, "", Tier::Org, &base.join("mine")).unwrap();
+        let record = Record {
+            state: RecordState::Adopted,
+            path: entry.path.clone(),
+            collection: entry.collection.clone(),
+            key: super::super::repo_key::canonicalize("https://github.com/a/b").unwrap(),
+            matched: MatchKind::Exact,
+            adopted_by: AdoptedBy::Add,
+            adopted_at: "2026-12-09T09:00:00+02:00".to_owned(),
+            superseded_note_shown: false,
+            clone_url: "https://github.com/a/b.git".to_owned(),
+            landed_oid: String::new(),
+        };
+        let mut env = Env {
+            clone_root: base.join("clones"),
+            registry_path: base.join("hubs").join("registry.json"),
+            ..Env::default()
+        };
+        // Empty sets: nothing is adopted or waiting (today's behaviour).
+        assert!(env.adopted_entry(&entry).is_none());
+        assert!(!env.is_candidate(&entry.collection));
+        assert_eq!(
+            env.checkouts_path(),
+            base.join("hubs").join(checkouts::FILE_NAME)
+        );
+        env.adopted.insert(entry.collection.clone(), record.clone());
+        env.candidates.insert("hub-0123abcd".to_owned());
+        assert_eq!(env.adopted_entry(&entry), Some(&record));
+        assert!(env.is_candidate("hub-0123abcd"));
+        // The same collection pointing elsewhere is not the adopted checkout.
+        let moved = Entry::new("s", &id, "", Tier::Org, &base.join("clones/x")).unwrap();
+        assert!(env.adopted_entry(&moved).is_none());
     }
 
     #[test]
