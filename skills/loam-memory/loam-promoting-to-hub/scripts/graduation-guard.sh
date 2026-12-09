@@ -107,10 +107,11 @@ fi
 # Materialize what will be scanned. An unreadable file stops the run.
 tar -C "$eng" --exclude=.git -cf - . | tar -C "$work/tree" -xf - || block "copy of the engagement tree failed (unreadable file?)"
 gitenv -C "$eng" cat-file --batch-all-objects --batch > "$work/dump.raw" || block "object dump failed"
-# Header lines are dropped (they are hex ids); NUL becomes a newline so tree entry names are text.
-LC_ALL=C grep -a -v -E '^[0-9a-f]{40,64} (commit|tree|blob|tag) [0-9]+$' "$work/dump.raw" | LC_ALL=C tr '\000' '\n' > "$work/dumpdir/objects.txt"
+# NUL becomes a newline first so tree entry names are text (BSD grep stops a line at NUL and would
+# swallow what follows); then header lines are dropped (they are hex ids).
+LC_ALL=C tr '\000' '\n' < "$work/dump.raw" | LC_ALL=C grep -a -v -E '^[0-9a-f]{40,64} (commit|tree|blob|tag) [0-9]+$' > "$work/dumpdir/objects.txt"
 ps=("${PIPESTATUS[@]}")
-{ [ "${ps[0]}" -le 1 ] && [ "${ps[1]}" -eq 0 ]; } || block "object dump failed"
+{ [ "${ps[0]}" -eq 0 ] && [ "${ps[1]}" -le 1 ]; } || block "object dump failed"
 rm -f "$work/dump.raw"
 
 # Figure view: no git-internal numbers (modes, timestamps, zones, ids). Blob contents, commit and
@@ -121,8 +122,8 @@ awk '$1 == "commit" || $1 == "tag" { print $2 }' "$work/types" > "$work/msg-ids"
 gitenv -C "$eng" cat-file --batch < "$work/blob-ids" > "$work/blobs.raw" || block "blob dump failed"
 gitenv -C "$eng" cat-file --batch < "$work/msg-ids" > "$work/msgs.raw" || block "commit dump failed"
 (
-  LC_ALL=C grep -a -v -E '^[0-9a-f]{40,64} blob [0-9]+$' "$work/blobs.raw" | LC_ALL=C tr '\000' '\n'
-  ps=("${PIPESTATUS[@]}"); { [ "${ps[0]}" -le 1 ] && [ "${ps[1]}" -eq 0 ]; } || exit 9
+  LC_ALL=C tr '\000' '\n' < "$work/blobs.raw" | LC_ALL=C grep -a -v -E '^[0-9a-f]{40,64} blob [0-9]+$'
+  ps=("${PIPESTATUS[@]}"); { [ "${ps[0]}" -eq 0 ] && [ "${ps[1]}" -le 1 ]; } || exit 9
   LC_ALL=C grep -a -v -E -e '^[0-9a-f]{40,64} (commit|tag) [0-9]+$' -e '^(tree|parent|object|type) [0-9a-f]+$' "$work/msgs.raw" \
     | LC_ALL=C sed -E '/^(author|committer|tagger) /s/ [0-9]+ [+-][0-9]{4}$//'
   ps=("${PIPESTATUS[@]}"); { [ "${ps[0]}" -le 1 ] && [ "${ps[1]}" -eq 0 ]; } || exit 9
