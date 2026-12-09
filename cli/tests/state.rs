@@ -955,3 +955,267 @@ mod engagement {
         assert_eq!(s(&repos[0], "status"), "not_cloned");
     }
 }
+
+// ---- hub checkout candidates (hub-adopt-in-place T7) ------------------------
+mod hub_checkout {
+    use super::temporary_workspace;
+    use loam::hub_check::Tier;
+    use loam::hub_sync::checkouts::{
+        AdoptedBy, Checkouts, ListedHub, MatchKind, Record, RecordState,
+    };
+    use loam::hub_sync::clones::canonical_path;
+    use loam::hub_sync::registry::{collection_name, Entry, Registry, State};
+    use loam::hub_sync::repo_key::canonicalize;
+    use loam::json::Value;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    /// A config dir and a user's own working copy of a hub repo at
+    /// `work/acme-hub` (a loam: it has a wiki), `origin` an scp remote.
+    struct World {
+        root: PathBuf,
+        config: PathBuf,
+        checkout: PathBuf,
+        checkouts: Checkouts,
+        registry: Registry,
+    }
+
+    impl Drop for World {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    impl World {
+        fn new(git_config: &str) -> World {
+            let root = fs::canonicalize(temporary_workspace()).unwrap();
+            let config = root.join("config");
+            fs::create_dir_all(config.join("hubs")).unwrap();
+            let checkout = root.join("work/acme-hub");
+            fs::create_dir_all(checkout.join(".git")).unwrap();
+            fs::create_dir_all(checkout.join("wiki")).unwrap();
+            fs::write(checkout.join("wiki/index.md"), "# Index\n").unwrap();
+            fs::write(checkout.join(".git/config"), git_config).unwrap();
+            World {
+                root,
+                config,
+                checkout,
+                checkouts: Checkouts::default(),
+                registry: Registry::default(),
+            }
+        }
+
+        fn origin() -> World {
+            World::new(
+                "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = git@github.com:acme/hub.git\n",
+            )
+        }
+
+        /// Lists hub `id` (repo `url`) at `tier`; returns its collection.
+        fn list(&mut self, id: &str, url: &str, tier: Tier) -> String {
+            let forge_repo_id = format!("github:github.com:{id}");
+            let collection = collection_name(&forge_repo_id);
+            self.checkouts.listed.insert(
+                collection.clone(),
+                ListedHub {
+                    key: canonicalize(url).unwrap(),
+                    tier,
+                    forge_repo_id,
+                    sources: vec!["acme-gh".to_owned()],
+                    clone_url: format!("{url}.git"),
+                },
+            );
+            collection
+        }
+
+        /// Adopts `path` for the hub `id`: an adopted record plus a live
+        /// registry entry pointing at `path`.
+        fn adopt(&mut self, id: &str, url: &str, tier: Tier, path: &Path) {
+            let collection = collection_name(&format!("github:github.com:{id}"));
+            self.checkouts.records.push(Record {
+                state: RecordState::Adopted,
+                path: canonical_path(path),
+                collection,
+                key: canonicalize(url).unwrap(),
+                matched: MatchKind::Exact,
+                adopted_by: AdoptedBy::Add,
+                adopted_at: "2026-12-09T10:00:00+02:00".to_owned(),
+                superseded_note_shown: false,
+                clone_url: format!("{url}.git"),
+                landed_oid: String::new(),
+            });
+            let mut entry = Entry::new(
+                "acme-gh",
+                &format!("github:github.com:{id}"),
+                "",
+                tier,
+                path,
+            )
+            .unwrap();
+            entry.state = State::Live;
+            self.registry.upsert(entry).unwrap();
+        }
+
+        fn write(&self) {
+            fs::write(
+                self.config.join("hubs/hub-checkouts.json"),
+                self.checkouts.render(),
+            )
+            .unwrap();
+            if !self.registry.entries.is_empty() {
+                fs::write(
+                    self.config.join("hubs/registry.json"),
+                    self.registry.render(),
+                )
+                .unwrap();
+            }
+        }
+
+        fn raw(&self, cwd: &Path) -> String {
+            let binary = std::env::var("CARGO_BIN_EXE_loam").unwrap();
+            let output = Command::new(binary)
+                .args(["state", "--fast", cwd.to_str().unwrap()])
+                .env_remove("HCOM_TOOL")
+                .env_remove("HCOM_INSTALL_DIR")
+                .env("PATH", "")
+                .env("HOME", &self.root)
+                .env("USERPROFILE", &self.root)
+                .env("LOAM_CONFIG_DIR", &self.config)
+                .env("LOAM_WORKSPACES", "off")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        }
+
+        fn state(&self, cwd: &Path) -> Value {
+            loam::json::parse(self.raw(cwd).trim()).unwrap()
+        }
+    }
+
+    /// Every file under `root` with its bytes.
+    fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    out.insert(path.clone(), fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(root, &mut out);
+        out
+    }
+
+    fn s<'a>(value: &'a Value, key: &str) -> &'a str {
+        value.get(key).and_then(Value::as_str).unwrap_or("")
+    }
+
+    #[test]
+    fn an_unbound_checkout_matching_one_listed_hub_is_a_candidate_and_nothing_is_written() {
+        let mut world = World::origin();
+        let collection = world.list("r_hub1", "https://github.com/acme/hub", Tier::Org);
+        world.list("r_other", "https://github.com/acme/other", Tier::Engagement);
+        world.write();
+        let before = snapshot(&world.root);
+        let state = world.state(&world.checkout);
+        let candidate = state.get("hub_candidate").expect("hub_candidate");
+        assert_eq!(s(candidate, "collection"), collection);
+        assert_eq!(s(candidate, "tier"), "org");
+        assert_eq!(s(candidate, "match"), "exact");
+        assert_eq!(s(candidate, "path"), canonical_path(&world.checkout));
+        assert!(state.get("hub_candidate_ambiguous").is_none());
+        assert!(state.get("hub_tier").is_none());
+        assert_eq!(snapshot(&world.root), before, "state wrote a file");
+    }
+
+    #[test]
+    fn a_checkout_with_no_matching_listed_key_is_byte_identical_to_no_hub_files() {
+        let world = World::origin();
+        let bare = world.raw(&world.checkout);
+        let mut world = world;
+        world.list("r_other", "https://github.com/acme/other", Tier::Org);
+        world.write();
+        assert_eq!(world.raw(&world.checkout), bare);
+    }
+
+    #[test]
+    fn an_adopted_checkout_reports_its_tier_and_no_candidate() {
+        let mut world = World::origin();
+        world.list("r_hub1", "https://github.com/acme/hub", Tier::Org);
+        let checkout = world.checkout.clone();
+        world.adopt(
+            "r_hub1",
+            "https://github.com/acme/hub",
+            Tier::Org,
+            &checkout,
+        );
+        world.write();
+        let state = world.state(&world.checkout);
+        assert_eq!(s(&state, "hub_tier"), "org");
+        assert!(state.get("hub_candidate").is_none(), "{state:?}");
+        assert!(state.get("hub_candidate_ambiguous").is_none());
+    }
+
+    #[test]
+    fn a_hub_adopted_elsewhere_proposes_nothing() {
+        let mut world = World::origin();
+        world.list("r_hub1", "https://github.com/acme/hub", Tier::Org);
+        let elsewhere = world.root.join("elsewhere/hub");
+        fs::create_dir_all(elsewhere.join("wiki")).unwrap();
+        world.adopt(
+            "r_hub1",
+            "https://github.com/acme/hub",
+            Tier::Org,
+            &elsewhere,
+        );
+        world.write();
+        let state = world.state(&world.checkout);
+        assert!(state.get("hub_candidate").is_none(), "{state:?}");
+        assert!(state.get("hub_candidate_ambiguous").is_none());
+        assert!(state.get("hub_tier").is_none());
+    }
+
+    #[test]
+    fn a_checkout_matching_two_listed_hubs_is_ambiguous_and_names_both() {
+        let mut world = World::new(
+            "[remote \"origin\"]\n\turl = git@github.com:acme/hub.git\n[remote \"upstream\"]\n\turl = https://github.com/acme/hub-mirror\n",
+        );
+        let a = world.list("r_hub1", "https://github.com/acme/hub", Tier::Org);
+        let b = world.list(
+            "r_hub2",
+            "https://github.com/acme/hub-mirror",
+            Tier::Restricted,
+        );
+        world.write();
+        let state = world.state(&world.checkout);
+        assert!(state.get("hub_candidate").is_none(), "{state:?}");
+        let ambiguous = state.get("hub_candidate_ambiguous").expect("ambiguous");
+        let mut expected = vec![a, b];
+        expected.sort();
+        let collections: Vec<String> = ambiguous
+            .get("collections")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(collections, expected);
+        assert_eq!(s(ambiguous, "path"), canonical_path(&world.checkout));
+    }
+
+    #[test]
+    fn an_unreadable_checkout_map_proposes_nothing_and_never_breaks_state() {
+        let world = World::origin();
+        fs::write(world.config.join("hubs/hub-checkouts.json"), "{not json").unwrap();
+        let state = world.state(&world.checkout);
+        assert!(state.get("hub_candidate").is_none());
+        assert_eq!(state.get("exists"), Some(&Value::Bool(true)));
+    }
+}
