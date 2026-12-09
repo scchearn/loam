@@ -1041,7 +1041,15 @@ mod tests {
         let base = if cfg!(windows) { "C:/w" } else { "/w" };
         let good = sample(base).render();
         assert!(Checkouts::parse(&good).is_ok(), "{good}");
-        let adopted_path = format!("\"path\":\"{base}/commercial\"");
+        // As rendered: the fixture joins with the platform separator, and
+        // JSON escapes a backslash.
+        let adopted_path = format!(
+            "\"path\":\"{}\"",
+            Path::new(base)
+                .join("commercial")
+                .to_string_lossy()
+                .replace('\\', "\\\\")
+        );
         let adopted_at = "\"adopted_at\":\"2026-12-09T09:00:00+02:00\"";
         let commercial_c = format!("\"collection\":\"{}\"", commercial());
         let org_listed = format!("\"{}\":{{", org());
