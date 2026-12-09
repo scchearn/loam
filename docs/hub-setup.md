@@ -195,7 +195,7 @@ Run `loam hub check` on a schedule (for example daily) from a machine or pipelin
 
 Run order under one lock (`<config dir>/hubs/sync.lock`): the one-time 1.3.x migration, list sources, sync hubs, engagement code repo lists, revocation, the clone map refresh, qmd indexing (`update`, then `cleanup` once when a fetch deleted files, then `embed` per hub; `cleanup` is reported as its own step and a failure exits `4`). A missing qmd leaves hubs synced but unindexed and still exits `0`, with a notice. When anything was revoked the output states that already-cloned content and backups cannot be clawed back.
 
-Exit codes. When several reasons apply the exit is the first of `2`, `5`, `3`, `4` in that order (`--json` `exit_reasons` lists every reason that applied): `0` ok; `1` usage (a bare `--accept` included), config or registry error; `2` a source or hub was unreachable (listing, clone or fetch); `3` something awaits you (held, pending or diverged); `4` index partial (a qmd step failed); `5` revocation cap tripped; `6` another sync holds the lock.
+Exit codes. When several reasons apply the exit is the first of `2`, `5`, `3`, `4` in that order (`--json` `exit_reasons` lists every reason that applied): `0` ok; `1` usage (a bare `--accept` included), config or registry error; `2` a source or hub was unreachable (listing, clone or fetch); `3` something awaits you (held, pending, diverged, or a hub checkout `candidate`); `4` index partial (a qmd step failed); `5` revocation cap tripped; `6` another sync holds the lock.
 
 Redaction: hubs that are not org-tier, client code links, local code clone paths, client repo names in kept-clone paths, restricted source ids, and every account and host print as `<restricted:N>` unless `--verbose`; `--json` and `last-run.json` carry the same redaction. Tokens never appear. A kept-clone path keeps the clone root (it is your own path) and hides only the client repo's directory name. A failure after the lock is taken writes a minimal `last-run.json` (exit `1` and an error code).
 
@@ -216,6 +216,34 @@ An engagement hub's `.loam-hub.json` `code` array lists the engagement's code re
 - `hub sync` reports each listed repo as `bound`, `bound_missing`, `candidate`, `not_on_this_machine`, `released`, `ambiguous` or `refused <code>`, proposes clones seen in earlier sessions as candidates, and releases a binding (one-time `code_repo_released` note, clone untouched) when no live engagement hub lists the repo any more. Code-repo status never changes the exit code.
 - Upgrading from 1.3.x: the first 1.4.0 sync binds nothing, deletes only loam-made `code/.tmp-*` partial clones, and reports each old `<hub>/code/<dir>` clone once as `legacy_clone`. Work in your own clone, or bind that one with `hub code add`. Re-point any scheduled sync at the 1.4.0 runtime, and never run `--prune` or link accepts with a 1.3.x binary afterwards.
 - Never paste `Code repo:` or `Engagement hub:` paths, or `hub code list --verbose` output, into hub pages, commits or pull requests. HUB009 refuses home-directory paths in hub pages.
+
+### Existing hub checkouts
+
+`hub sync` clones each hub under its clone root (`hub.clone_root`). If you already keep a working copy of a hub repo where you work, bind that checkout in place instead of getting a second clone. The binding lives in `<config dir>/hubs/hub-checkouts.json` (machine-local, never shared); the registry entry simply points at your checkout.
+
+```
+<native-runtime-command> hub checkout add <path> [--hub <collection>]
+<native-runtime-command> hub checkout remove <path>
+<native-runtime-command> hub checkout list [--json] [--verbose]
+```
+
+- Detection only proposes. A session opened in an unbound checkout whose remote matches a listed hub shows `Possible hub checkout: <path> is a working copy of <collection> (<tier> hub); ask the user, then run <native-runtime-command> hub checkout add <path>` (an ambiguous match names the hubs and asks for `--hub <collection>`). While such a candidate waits, `hub sync` reports `candidate` (exit `3`) and does not clone that hub. Agents run `add` only after you agree.
+- `add` matches the checkout's remotes against the listed hubs, sets the hub live at that path with the source's tier (a `.loam-hub.json` tier in the checkout can only narrow it), and leaves any earlier managed clone untouched (a one-time `superseded_clone` note; delete it yourself when done). The next sync indexes it. Refusals, all before anything is written:
+  - `checkout_path_refused`: the checkout is inside or contains the clone root, the loam config dir, a folder listed in `hub.synced_roots`, or another hub's tree; or its `wiki` is a symlink.
+  - `checkout_not_git`: not inside a readable git work tree.
+  - `checkout_no_match` (exit `3`): no remote matches a listed hub (run `hub sync` first if the hub is new), or none matches the `--hub` given.
+  - `checkout_ambiguous` (exit `3`): several hubs match; pick one with `--hub`.
+  - `checkout_already_bound`: the checkout is bound to another hub; `remove` it first.
+  - `checkout_hub_already_adopted`: the hub is adopted at another checkout; remove that one first.
+  - `checkout_hub_revoked`: the hub is revoked on this machine; run `hub sync` first.
+  - `checkout_indexed_elsewhere`: another qmd collection already indexes the checkout; `qmd collection remove <name>` and add again.
+  - `checkout_qmd_failed`: qmd could not list its collections; retry.
+- `remove` releases the binding (`checkout_not_adopted` when the path is not adopted). The checkout is untouched; the next sync restores a managed clone. `list` shows candidates and adopted checkouts, with repos and paths redacted unless `--verbose`. Exit codes: `0` ok, `1` usage or refused, `3` no match or ambiguous, `6` the sync lock is held.
+- Sync treats an adopted checkout as yours. It fetches, then fast-forwards only when the working tree is clean, `HEAD` is the default branch, that branch tracks the hub remote, `HEAD` is behind the fetched commit, and no hold fires. Otherwise it reports one of `not_on_default_branch`, `not_tracking_hub`, `dirty`, `ahead`, `diverged`, `held` (accept with `--accept` as for any hold), `symlink_in_update` or `lfs_in_update`, and leaves the checkout, its refs and its config as they were. It never resets, re-clones, moves or deletes it.
+- Revocation unindexes an adopted hub as usual. `--prune` drops the registry entry and the binding and reports `adopted_checkout_kept`; the directory stays.
+- Only the adopted path is bound. Other worktrees or clones of the same repo are ordinary repos, and loam's background memory writers skip the adopted checkout.
+- Synced folders: loam no longer guesses from folder names. A folder synced between machines (e.g. Nextcloud) must be listed in `hub.synced_roots` in `config.json`; the clone root may not sit inside one (`hub_clone_root_inside_synced_folder`) and no checkout inside one can be adopted. Never adopt one checkout on two machines: two syncs would fast-forward the same files.
+- Mixed versions: a 1.4.0 runtime refuses to touch an adopted checkout (`path_outside_clone_root`) and never revokes it. Re-point any scheduled sync at the 1.5.0 runtime.
 
 ## Rollback
 
