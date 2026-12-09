@@ -170,7 +170,7 @@ Skill-relevant subcommands (all run through `<native-runtime-command>`):
   checkout. Sync fetches an adopted checkout and fast-forwards it only when
   clean, on its default branch tracking the hub, and unheld; otherwise it
   reports `not_on_default_branch`, `not_tracking_hub`, `dirty`, `ahead`,
-  `diverged`, `held`, `symlink_in_update` or `lfs_in_update` and changes
+  `diverged`, `held`, `symlink_in_update`, `lfs_in_update`, `merge_failed` or `checkout_missing` and changes
   nothing. Prune reports `adopted_checkout_kept`. State: `hub_candidate:
   {path, collection, tier, match}` or `hub_candidate_ambiguous: {path,
   collections}`, rendered as a `Possible hub checkout` line with the `add`
