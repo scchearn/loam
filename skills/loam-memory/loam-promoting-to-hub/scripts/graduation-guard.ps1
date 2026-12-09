@@ -45,7 +45,7 @@ $config = Join-Path $PSScriptRoot 'gitleaks-pinned.toml'
 if (-not (Test-Path -LiteralPath $config)) { Block "pinned gitleaks config missing: $config" }
 if (-not (Test-Path -LiteralPath $DenyFile -PathType Leaf)) { Block "no such deny file: $DenyFile" }
 foreach ($t in $Text) { if (-not (Test-Path -LiteralPath $t -PathType Leaf)) { Block "no such text file: $t" } }
-function Git([string[]]$GitArgs) { $ErrorActionPreference = 'Continue'; & git --no-replace-objects @GitArgs }
+function Invoke-Git([string[]]$GitArgs) { $ErrorActionPreference = 'Continue'; & git --no-replace-objects @GitArgs }
 # Native stderr must not become a terminating error under 'Stop'; exit codes are checked explicitly.
 function Test-GitRepo([string]$Repo) { $ErrorActionPreference = 'Continue'; & git --no-replace-objects -C $Repo rev-parse --git-dir 2>&1 | Out-Null; return ($LASTEXITCODE -eq 0) }
 if (-not (Test-GitRepo $Engagement)) { Block "not a git repo: $Engagement" }
@@ -118,7 +118,7 @@ try {
     # 1. Shared history: any commit object present in both repositories, reachable or not.
     function Get-CommitIds([string]$Repo) {
         $ids = New-Object System.Collections.Generic.HashSet[string]
-        $lines = Git @('-C', $Repo, 'cat-file', '--batch-all-objects', '--batch-check=%(objecttype) %(objectname)')
+        $lines = Invoke-Git @('-C', $Repo, 'cat-file', '--batch-all-objects', '--batch-check=%(objecttype) %(objectname)')
         if ($LASTEXITCODE -ne 0) { Block "listing objects failed in $Repo" }
         foreach ($l in $lines) { if ($l -like 'commit *') { [void]$ids.Add($l.Substring(7)) } }
         return , $ids
@@ -140,7 +140,7 @@ try {
             Copy-Item -LiteralPath $_.FullName -Destination $dest -ErrorAction Stop
         }
     }
-    $staged = Git @('-C', $Engagement, 'ls-files', '--stage'); if ($LASTEXITCODE -ne 0) { Block 'ls-files failed' }
+    $staged = Invoke-Git @('-C', $Engagement, 'ls-files', '--stage'); if ($LASTEXITCODE -ne 0) { Block 'ls-files failed' }
     foreach ($l in $staged) { $paths.Add([string]$l) }
     $pathsText = ($paths -join "`n")
     # Plain names for the figure check: no modes or ids from the staged listing.
@@ -181,7 +181,7 @@ try {
         $pos = $start + $size + 1
     }
     Remove-Item -LiteralPath $raw -Force -ErrorAction Stop
-    $revNames = Git @('-C', $Engagement, 'rev-list', '--objects', '--all'); if ($LASTEXITCODE -ne 0) { Block 'rev-list failed' }
+    $revNames = Invoke-Git @('-C', $Engagement, 'rev-list', '--objects', '--all'); if ($LASTEXITCODE -ne 0) { Block 'rev-list failed' }
     foreach ($l in $revNames) { [void]$figSb.Append(([string]$l -replace '^[0-9a-f]+ ?', '')).Append("`n") }
     $dump = $fullSb.ToString(); $figDump = $figSb.ToString()
     [System.IO.File]::WriteAllText((Join-Path $dumpdir 'objects.txt'), $dump, $utf8)
@@ -261,7 +261,7 @@ try {
     if ($cnameStrict -and -not $exempted) { Block 'the client folder matched no commercial page path; pass it as spelled on disk' }
     if ($exempted) { [Console]::Error.WriteLine("NOTE: the graduating client's own name was exempt.") }
     Add-Term (Get-Leaf $comFull) $true
-    $cr = (Git @('-C', $Commercial, 'remote', 'get-url', 'origin') 2>$null)
+    $cr = (Invoke-Git @('-C', $Commercial, 'remote', 'get-url', 'origin') 2>$null)
     if ($LASTEXITCODE -eq 0 -and $cr) { $cr = $cr -replace '\.git$', ''; Add-Term (Get-Leaf $cr) $true; Add-Term ($cr -replace '^[a-z]+://', '') $true }
     $figures = @(); $haveFig = $false
     foreach ($line in ([System.IO.File]::ReadAllText($DenyFile, $utf8) -split "`r?`n")) {
