@@ -950,8 +950,11 @@ mod tests {
             },
         );
         map.records = vec![
-            adopted(&format!("{base}/commercial"), &commercial()),
-            candidate(&format!("{base}/org-hub"), &org()),
+            adopted(
+                &Path::new(base).join("commercial").to_string_lossy(),
+                &commercial(),
+            ),
+            candidate(&Path::new(base).join("org-hub").to_string_lossy(), &org()),
         ];
         map
     }
