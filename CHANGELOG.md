@@ -6,6 +6,66 @@ All notable changes to loam are documented here. This file follows
 
 ## [Unreleased]
 
+## [1.5.0]
+
+Plugin 1.5.0 and runtime 1.5.0 ship together. Hub sync can now adopt a hub
+checkout you already have, in place: it is never re-cloned, moved or
+deleted, and it gets its tier and SessionStart context like a managed clone.
+
+### Added
+
+- **`loam hub checkout add|remove|list`.** `add <path>` binds your own
+  working copy of a listed hub, matching its remotes (pick the hub with
+  `--hub <collection>` when several match). It runs under the sync lock and
+  writes nothing on refusal: `checkout_not_git`, `checkout_no_match` and
+  `checkout_ambiguous` (exit 3), `checkout_path_refused` (inside or containing
+  the clone root, the config dir, another hub or a `hub.synced_roots`
+  folder), `checkout_already_bound`, `checkout_hub_already_adopted`,
+  `checkout_hub_revoked`, `checkout_indexed_elsewhere` (another qmd
+  collection covers it; the message names the `qmd collection remove` to
+  run) and `checkout_qmd_failed`; a busy lock exits 6. `remove` releases the
+  binding and never touches the checkout; `list` redacts paths and repos
+  unless `--verbose`. Adoption state lives in the machine-local
+  `<configRoot>/hubs/hub-checkouts.json`; `registry.json` keeps its 1.4.0
+  shape.
+- **Sync detects a checkout before it clones.** When a workspace this machine
+  has used is a working copy of a newly listed hub, sync records it as a
+  candidate, reports `candidate` (awaiting you, exit 3) and does not clone.
+- **SessionStart proposes a checkout.** An unbound workspace whose remote
+  matches one listed hub gets a `Possible hub checkout` line and
+  `hub_candidate` in state, with the `hub checkout add` command to confirm it
+  (`hub_candidate_ambiguous` names `--hub`). No git subprocess runs and
+  nothing is written for this.
+
+### Changed
+
+- **An adopted checkout is updated only by a guarded fast-forward:** on its
+  default branch, tracking the hub, clean and strictly behind. Otherwise sync
+  reports `not_on_default_branch`, `not_tracking_hub`, `dirty`, `ahead` or
+  `diverged` and changes nothing. Protected paths are `held` as for managed
+  clones; symlinks and LFS-filtered paths in the range are reported
+  (`symlink_in_update`, `lfs_in_update`, awaiting you) and never landed. Hooks,
+  LFS and credential helpers stay off; your repo's own filter drivers and
+  signature checks still run during the merge.
+- **Revoke and prune never delete an adopted checkout.** A revoked adopted hub
+  is unindexed; `--prune` forgets it and reports `adopted_checkout_kept`.
+- **Background writers skip adopted checkouts.** Harvest, ingest and memory
+  commits never write into them; an unreadable `hub-checkouts.json` counts as
+  adopted.
+- **The synced-folder refusal is yours to configure.** The built-in list of
+  sync-client folder names (Nextcloud, Dropbox and the like) is gone; only
+  folders you list in `hub.synced_roots` are refused. List any folder synced
+  between machines there, and never adopt one checkout on two machines.
+- **An unreadable `hub-checkouts.json` fails sync closed** when any hub entry
+  sits outside its managed clone directory.
+
+### Known limits
+
+- **Mixed runtimes:** a 1.4.0 binary leaves an adopted entry alone
+  (`path_outside_clone_root`, prune refused) and still binds its tier at
+  SessionStart, but never revokes it. Re-point scheduled syncs at 1.5.0.
+- Only the adopted path is bound; other worktrees of the same repo are not.
+
 ## [1.4.0]
 
 Plugin 1.4.0 and runtime 1.4.0 ship together. Hub sync no longer clones
