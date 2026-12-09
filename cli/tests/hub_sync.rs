@@ -4444,6 +4444,45 @@ fn cli_a_locked_sync_drops_adopted_records_whose_entry_is_gone() {
 }
 
 #[test]
+fn cli_a_clone_root_containing_an_adopted_checkout_fails_closed() {
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    cli_forge(&w, &[(42, "hub-a")]);
+    let q = FakeQmd::default();
+    assert_eq!(cli_with(&w, &q, &[]).code, 0);
+    let hubs = w.root.join("config/hubs");
+    let map_path = hubs.join(checkouts::FILE_NAME);
+    let reg_path = hubs.join("registry.json");
+    let live = collection_of(&w, 42);
+    // An adopted checkout the configured clone root now contains.
+    let mine = w.root.join("clones/work/mine");
+    fs::create_dir_all(&mine).unwrap();
+    let mut map = Checkouts::default();
+    map.records.push(adopted_record(&mine, &live));
+    {
+        let lock = SyncLock::acquire(&hubs, now()).unwrap();
+        map.save(&lock, &map_path).unwrap();
+    }
+    let reg_before = fs::read(&reg_path).unwrap();
+    let map_before = fs::read(&map_path).unwrap();
+    q.clear();
+    for argv in [&["--dry-run"][..], &[][..]] {
+        let r = cli_with(&w, &q, argv);
+        assert_ne!(r.code, 0, "{argv:?}: {}{}", r.out, r.err);
+        assert!(
+            r.err.contains("hub_clone_root_contains_adopted"),
+            "{argv:?}: {}{}",
+            r.out,
+            r.err
+        );
+        assert_eq!(fs::read(&reg_path).unwrap(), reg_before);
+        assert_eq!(fs::read(&map_path).unwrap(), map_before);
+        assert!(q.calls().is_empty(), "{:?}", q.calls());
+    }
+    assert!(mine.is_dir());
+}
+
+#[test]
 fn cli_an_unavailable_source_exits_2() {
     let w = World::new();
     cli_config(&w, &[ORG_SRC]);
