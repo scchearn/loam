@@ -464,7 +464,8 @@ fn checkout_add_refuses_non_git_no_match_and_unlisted_hub_writing_nothing() {
     // Nothing listed yet (no sync has run): no match, no map written.
     let fresh = World::new();
     let co = fresh.checkout("work/commercial", &[("origin", HUB_URL)]);
-    assert_refused(&fresh, &q, &["add", &arg(&co)], 3, "checkout_no_match");
+    let r = assert_refused(&fresh, &q, &["add", &arg(&co)], 3, "checkout_no_match");
+    assert!(r.err.contains("a --dry-run records no hubs"), "{}", r.err);
     assert!(!fresh.map_path().exists() && !fresh.reg_path().exists());
 }
 
@@ -549,6 +550,12 @@ fn checkout_add_refuses_a_checkout_indexed_under_another_qmd_collection() {
         let r = assert_refused(&w, &q, &["add", &arg(&co)], 1, "checkout_indexed_elsewhere");
         assert!(
             r.err.contains(&format!("qmd collection remove {name}")),
+            "{}",
+            r.err
+        );
+        assert!(
+            r.err
+                .contains(&format!("searches using `-c {name}` stop finding it")),
             "{}",
             r.err
         );

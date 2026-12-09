@@ -6,6 +6,22 @@ All notable changes to loam are documented here. This file follows
 
 ## [Unreleased]
 
+## [1.5.1]
+
+Plugin 1.5.1 and runtime 1.5.1 ship together. Two `hub checkout add`
+refusals now say what to do next (#258).
+
+### Changed
+
+- **`checkout_no_match`** says that a `hub sync --dry-run` records no hubs:
+  run `hub sync` without it, then add again.
+- **`checkout_indexed_elsewhere`** says that once the old qmd collection is
+  removed, the next sync indexes the checkout under its hub collection, so
+  searches using `-c <old name>` stop finding it, and an engagement or
+  restricted hub leaves everyday search.
+- **Docs:** `docs/hub-setup.md` documents `hub.sources` entries and the
+  first-time order for adopting a hub checkout (#257).
+
 ## [1.5.0]
 
 Plugin 1.5.0 and runtime 1.5.0 ship together. Hub sync can now adopt a hub
