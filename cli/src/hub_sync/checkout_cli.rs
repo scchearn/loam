@@ -391,7 +391,7 @@ fn check_qmd<Q: QmdRunner>(
             return Err(refuse(
                 EXIT_USAGE,
                 format!(
-                    "checkout_indexed_elsewhere: qmd collection `{name}` already indexes this checkout; run `qmd collection remove {name}` and add again"
+                    "checkout_indexed_elsewhere: qmd collection `{name}` already indexes this checkout; run `qmd collection remove {name}` and add again. The next sync indexes it under its hub collection, so searches using `-c {name}` stop finding it, and an engagement or restricted hub leaves everyday search"
                 ),
             ));
         }
@@ -435,7 +435,7 @@ fn add<Q: QmdRunner>(qmd: &Q, path: &str, hub: Option<&str>) -> Result<String, R
         (None, []) => {
             return Err(refuse(
                 EXIT_AWAITING,
-                "checkout_no_match: no remote matches a listed hub; run `loam hub sync` if the hub is new",
+                "checkout_no_match: no remote matches a listed hub; if the hub is new, run `loam hub sync` and add again (a --dry-run records no hubs)",
             ))
         }
         (None, [one]) => one.clone(),
