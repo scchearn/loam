@@ -287,8 +287,8 @@ try {
             }
         }
         $tokens = @()
-        foreach ($m in [regex]::Matches($Value, "[0-9]+(?:[.,_'][0-9]+)*[kKmM]?")) { $tokens += , @($m.Value, $m.Index + $m.Length) }
-        foreach ($m in [regex]::Matches($Value, '[0-9]{1,3}(?: [0-9]{3})+(?:[.,][0-9]+)?[kKmM]?')) { $tokens += , @($m.Value, $m.Index + $m.Length) }
+        foreach ($m in [regex]::Matches($Value, "[0-9]+(?:[.,_'][0-9]+)*[kKmM]?")) { $tokens += , @($m.Value, ($m.Index + $m.Length)) }
+        foreach ($m in [regex]::Matches($Value, '[0-9]{1,3}(?: [0-9]{3})+(?:[.,][0-9]+)?[kKmM]?')) { $tokens += , @($m.Value, ($m.Index + $m.Length)) }
         foreach ($tk in $tokens) {
             $tok = ($tk[0] -replace ' ', ''); $mult = 1; $scaled = $false
             $nextc = if ($tk[1] -lt $Value.Length) { $Value.Substring($tk[1], 1) } else { '' }
