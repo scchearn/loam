@@ -937,3 +937,137 @@ fn checkout_a_revoked_hub_is_never_re_granted_by_add_or_remove() {
     assert_eq!(w.registry().entries[0].state, State::Revoked);
     assert!(!w.registry().entries[0].progress.cloned);
 }
+
+// ------------------------------------------------------------- mixed version
+
+/// The registry entry contract every 1.3.1/1.4.0 runtime parses, frozen from
+/// `git show cli-v1.3.1:cli/src/hub_sync/registry.rs` (unchanged in
+/// cli-v1.4.0; mirrors `V131_ENTRY_KEYS`/`V131_REQUIRED` in hub_sync.rs).
+const V131_ENTRY_KEYS: [&str; 15] = [
+    "sources",
+    "forge_repo_id",
+    "remote_digest",
+    "tier",
+    "path",
+    "wiki_root",
+    "collection",
+    "state",
+    "pending_links",
+    "refusals",
+    "progress",
+    "held_oid",
+    "code_links",
+    "first_refusal_at",
+    "pruning",
+];
+const V131_REQUIRED: [&str; 11] = [
+    "sources",
+    "forge_repo_id",
+    "remote_digest",
+    "tier",
+    "path",
+    "wiki_root",
+    "collection",
+    "state",
+    "pending_links",
+    "refusals",
+    "progress",
+];
+/// `ROOT_KEYS` in `git show cli-v1.4.0:cli/src/hub_sync/registry.rs`.
+const V140_ROOT_KEYS: [&str; 4] = ["schema", "updated_at", "entries", "marker_cache"];
+const V131_STATES: [&str; 7] = [
+    "live",
+    "held",
+    "pending",
+    "diverged",
+    "unmatched",
+    "revoked",
+    "unavailable",
+];
+
+/// The written registry is one an older runtime still reads: schema "1",
+/// no entry key outside the 1.3.1 set, every required key present.
+fn assert_older_runtime_reads(w: &World) {
+    let text = fs::read_to_string(w.reg_path()).unwrap();
+    let doc = loam::json::parse(&text).unwrap();
+    assert_eq!(
+        doc.get("schema").and_then(|v| v.as_str()),
+        Some("1"),
+        "{text}"
+    );
+    let loam::json::Value::Object(top) = &doc else {
+        panic!("registry is not an object: {text}")
+    };
+    for (k, _) in top {
+        assert!(
+            V140_ROOT_KEYS.contains(&k.as_str()),
+            "1.4.0 refuses top-level {k}: {text}"
+        );
+    }
+    let entries = doc.get("entries").and_then(|v| v.as_array()).unwrap();
+    assert!(!entries.is_empty(), "{text}");
+    for entry in entries {
+        let loam::json::Value::Object(pairs) = entry else {
+            panic!("entry is not an object: {text}")
+        };
+        for (k, _) in pairs {
+            assert!(
+                V131_ENTRY_KEYS.contains(&k.as_str()),
+                "1.4.0 refuses {k}: {text}"
+            );
+        }
+        for k in V131_REQUIRED {
+            assert!(entry.get(k).is_some(), "1.4.0 needs {k}: {text}");
+        }
+        let state = entry.get("state").and_then(|v| v.as_str()).unwrap();
+        assert!(V131_STATES.contains(&state), "1.4.0 refuses state {state}");
+    }
+}
+
+#[test]
+fn mixed_version_checkout_add_keeps_the_1_4_0_registry_contract() {
+    // Onto a fresh hub (no registry yet).
+    let w = World::new();
+    w.list_hubs(Tier::Restricted);
+    let co = w.checkout("work/commercial", &[("origin", HUB_URL)]);
+    let r = hub_checkout(&["add", &arg(&co)]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert_older_runtime_reads(&w);
+    // The binding lives only in the new map, never in the registry.
+    let text = fs::read_to_string(w.reg_path()).unwrap();
+    assert!(!text.contains("adopted"), "{text}");
+    drop(w);
+
+    // Onto an existing managed entry carrying every optional 1.4.0 key.
+    let w = World::new();
+    w.list_hubs(Tier::Restricted);
+    let col = collection_name(HUB_ID);
+    let managed = w.root.join("clones").join(&col);
+    fs::create_dir_all(managed.join(".git")).unwrap();
+    fs::create_dir_all(managed.join("wiki")).unwrap();
+    let mut entry = Entry::new(
+        "acme-gh",
+        HUB_ID,
+        "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        Tier::Restricted,
+        &managed,
+    )
+    .unwrap();
+    entry.state = State::Held;
+    entry.held_oid = "a".repeat(40);
+    entry.progress.cloned = true;
+    entry.progress.indexed_add = true;
+    let mut reg = Registry::default();
+    reg.upsert(entry).unwrap();
+    w.save_registry(reg);
+    assert_older_runtime_reads(&w);
+    let co = w.checkout("work/commercial", &[("origin", HUB_URL)]);
+    let r = hub_checkout(&["add", &arg(&co)]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert_older_runtime_reads(&w);
+    assert_eq!(w.registry().entries[0].path, clones::canonical_path(&co));
+    // Releasing it writes the same contract.
+    let r = hub_checkout(&["remove", &arg(&co)]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert_older_runtime_reads(&w);
+}
