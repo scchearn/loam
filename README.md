@@ -321,7 +321,7 @@ the skill runs. The table below shows how much space each skill uses against the
 | loam::reviewing-memory | 510 | 113 | 139 | 1,840 |
 | loam::sealing-memory | 518 | 125 | 91 | 1,620 |
 | loam::syncing-code-graph | 363 | 84 | 236 | 3,274 |
-| loam::using | 368 | 77 | 83 | 2,065 |
+| loam::using | 368 | 77 | 85 | 2,143 |
 | loam::amending-plan | 437 | 88 | 275 | 3,114 |
 | loam::checkpointing | 365 | 69 | 183 | 2,553 |
 | loam::configuring-agents | 459 | 91 | 225 | 3,237 |

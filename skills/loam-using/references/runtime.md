@@ -138,7 +138,8 @@ Skill-relevant subcommands (all run through `<native-runtime-command>`):
   untouched). Code-repo status never moves the exit code. Exit codes, first
   match of 2>5>3>4: 0 ok (a missing qmd also exits 0), 1 usage/config (bare
   `--accept` included), 2 unreachable, 5 revocation cap
-  (`--accept-revocations`), 3 awaiting you (held, pending, diverged), 4 qmd
+  (`--accept-revocations`), 3 awaiting you (held, pending, diverged,
+  or a hub checkout `candidate` waiting for `hub checkout add`), 4 qmd
   step failed, 6 another sync running. Non-org hubs, client links, local
   clone paths, accounts and hosts print as `<restricted:N>` unless
   `--verbose`, as does `--json`; `<config dir>/hubs/last-run.json` is always
@@ -151,6 +152,29 @@ Skill-relevant subcommands (all run through `<native-runtime-command>`):
   first 1.4.0 sync migrates 1.3.x client code state: it binds nothing,
   deletes only loam-made `code/.tmp-*` partial clones, and reports each old
   `<hub>/code/<dir>` clone once as `legacy_clone`.
+
+- `hub checkout add <path> [--hub <collection>] | remove <path> | list
+  [--json] [--verbose]` — binds the user's own checkout of a listed hub in
+  place (`<config dir>/hubs/hub-checkouts.json`, machine-local); run `add`
+  only after the user agrees. `add` matches the checkout's remotes against the
+  listed hubs (`--hub` when several match), points the hub's registry entry at
+  the checkout and leaves any managed clone untouched (`superseded_clone`
+  note). It refuses a checkout inside or containing the clone root, the
+  config dir, a `hub.synced_roots` folder or another hub's tree
+  (`checkout_path_refused`), and `checkout_no_match`, `checkout_ambiguous`,
+  `checkout_already_bound`, `checkout_hub_already_adopted`,
+  `checkout_hub_revoked`, `checkout_indexed_elsewhere`, `checkout_qmd_failed`,
+  `checkout_not_git`. `remove` releases it (`checkout_not_adopted` if
+  unbound) and never touches the checkout. Exits 0 ok, 1 usage or refused, 3
+  no match or ambiguous, 6 lock busy. It never runs git in, moves or deletes a
+  checkout. Sync fetches an adopted checkout and fast-forwards it only when
+  clean, on its default branch tracking the hub, and unheld; otherwise it
+  reports `not_on_default_branch`, `not_tracking_hub`, `dirty`, `ahead`,
+  `diverged`, `held`, `symlink_in_update`, `lfs_in_update`, `merge_failed` or `checkout_missing` and changes
+  nothing. Prune reports `adopted_checkout_kept`. State: `hub_candidate:
+  {path, collection, tier, match}` or `hub_candidate_ambiguous: {path,
+  collections}`, rendered as a `Possible hub checkout` line with the `add`
+  command. Rules: `references/hubs.md` `## Existing hub checkouts`.
 
 - `hub code add <path> [--link <url>] [--hub <collection>] | remove <path> |
   list [--json] [--verbose]` — the clone map
