@@ -55,7 +55,7 @@ foreach ($pair in @(@('Runtime', $Runtime), @('Clone', $Clone), @('Page', $Page)
 $OrgHub = @($OrgHub | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $DenyHost = @($DenyHost | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 if ($DenyFile -and -not (Test-Path -LiteralPath $DenyFile)) { Die "no such deny file: $DenyFile" }
-if (-not $AttestFlow) { Die 'pass -AttestFlow only after applying the hub flow rule and stripping client-identifying detail' 4 }
+if (-not $AttestFlow) { Die "pass -AttestFlow only after applying the hub flow rule and stripping what only the source's readers may know" 4 }
 if (-not (Test-Path -LiteralPath $Page)) { Die 'no such page' 4 }
 if (-not (Test-Path -LiteralPath (Join-Path $Clone '.git'))) { Die 'not a git clone: -Clone' }
 if ($OriginTier -eq 'org') { if (-not $Origin) { Die 'missing -Origin' } }
@@ -286,7 +286,7 @@ function Get-Field([string]$Heading) {
     if ($Heading -match 'ummary|hat|hange') { return "$(if ($Summary) { $Summary } else { $title }) ($mode)." }
     if ($Heading -match 'rovenance|ource|rigin|tamp') { return "Origin $Origin, revision $rev12, actor $Actor, trust tier at promotion $tier (claimed, not verified here)." }
     if ($Heading -match 'low') { return "Flow rule applied for $(if ($OriginTier -eq 'local') { 'restricted' } else { $OriginTier }) to org; the promoting agent attests it generalized the content. Enforcement is judgment." }
-    if ($Heading -match 'lient|dentif|eneraliz') { return 'Client-identifying detail stripped; the restricted-name and figure scan found nothing.' }
+    if ($Heading -match 'lient|dentif|eneraliz') { return 'Client names kept; money, deal terms, credentials, personal details and restricted titles stripped; the restricted-name and figure scan found nothing.' }
     if ($Heading -match 'ink') { return "$nflat link(s) with no target in the hub were flattened to plain text." }
     if ($Heading -match 'rotected|onfig') { return "No protected paths touched. Changed files:`n$files" }
     if ($Heading -match 'ecret|can|itleaks') { return 'gitleaks (pinned config) is clean over the branch commits and this text.' }

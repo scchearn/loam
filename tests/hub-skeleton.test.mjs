@@ -72,7 +72,7 @@ test('PR template headings are filled by the promote script field matcher', () =
     Summary: /\(amend\)\./,
     Provenance: /^Origin /,
     'Flow rule': /^Flow rule applied/,
-    'Client detail': /^Client-identifying/,
+    'Client detail': /^Client names kept/,
     Links: /flattened/,
     'Protected paths': /^No protected paths/,
     Secrets: /^gitleaks/,

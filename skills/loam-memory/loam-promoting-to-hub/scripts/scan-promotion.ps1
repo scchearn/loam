@@ -58,9 +58,8 @@ try {
     $entries = @()
     if ($DenyFile) { $entries += [System.IO.File]::ReadAllText($DenyFile, $utf8) -split "`r?`n" }
     if ($SourceRepo) {
-        $entries += (Split-Path -Leaf $SourceRepo)
         $sr = (& git -C $SourceRepo remote get-url origin 2>$null)
-        if ($LASTEXITCODE -eq 0 -and $sr) { $sr = $sr -replace '\.git$', ''; $entries += (Split-Path -Leaf $sr); $entries += ($sr -replace '^[a-z]+://', '') }
+        if ($LASTEXITCODE -eq 0 -and $sr) { $sr = $sr -replace '\.git$', ''; $entries += ($sr -replace '^[a-z]+://', '') }
     }
     if ($entries.Count -gt 0) {
         $terms = @($entries | Where-Object { $_.Trim() -ne '' -and $_ -notmatch '^\s*#' -and $_ -notmatch '^figure:' })

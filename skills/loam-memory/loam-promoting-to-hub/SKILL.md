@@ -3,7 +3,7 @@ name: loam::promoting-to-hub
 description: "Promote a durable, verified finding from a project loam into the org hub as a scanned, provenance-stamped pull request that the hub's owners review. Use when the user says to push this to the team hub, share it org-wide, promote this page, or amend a hub page with new findings. Searches the hub first and amends instead of duplicating; refuses public repos, engagement or restricted hubs and wrong accounts; scans for secrets and restricted names before anything is pushed. Also graduates a signed deal's scope from a commercial hub into a fresh engagement hub (`references/graduation.md`). Not for routine adds, corrections or session learnings; use /loam::adding-to-memory, /loam::amending-memory or /loam::learning-from-session."
 allowed-tools: Read Glob Grep Write Edit Bash
 metadata:
-  version: "1.3.0"
+  version: "1.4.0"
   author: scchearn
   argument-hint: <page path> [--repo <owner/name>]
 ---
@@ -20,7 +20,7 @@ Forge details (flags, PR template fields, search recipes, exit codes): `referenc
 
 1. Runtime probe: `<native-runtime-command> seal tier <page>`, `<native-runtime-command> lint --only hub <dir>` and `<native-runtime-command> hub scan-paths <file>` must be accepted. If any is refused as unknown (prints `Usage:`), stop and tell the user to run `npx @scchearn/loam setup`. Never fabricate state.
 2. The page is durable, still true, and worth every org reader's time. Session-local notes, plans, specs, goals and checkpoints are never promoted.
-3. Apply the flow rule to the page yourself before running anything: generalize, drop client-identifying detail, drop money, people and restricted titles. No tool checks meaning. A link with no target in the hub is flattened to its text, and without an alias the target's name stays as plain text: reword the page yourself if that name is restricted or identifies a client. Writing into the hub from an engagement or restricted source needs this step done by you, not by the scripts.
+3. Apply the flow rule to the page yourself before running anything: keep client names; drop money, deal and contract terms, credentials, people's personal details, restricted titles and anything the client has not cleared. List an anonymous client's names in `--deny-file`. No tool checks meaning. A link with no target in the hub is flattened to its text, and without an alias the target's name stays as plain text: reword the page yourself if that name is restricted or names an anonymous client. Writing into the hub from an engagement or restricted source needs this step done by you, not by the scripts.
 4. gitleaks is installed; the scripts fail closed without it.
 
 ## Bind the target

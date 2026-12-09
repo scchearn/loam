@@ -277,7 +277,7 @@ test('a planted token in the page or the PR text is refused with nothing pushed'
 
 const originId = (f, tier) => sh(S('origin-id.sh'), ['--tier', tier, '--source-repo', f.proj], { cwd: f.base }).stdout.trim();
 
-test('an engagement-origin repo name appears nowhere in the output, page, PR or commit', { skip }, async () => {
+test('an engagement-origin repo stays out of the stamp, PR and commit; its bare name may stay in the page', { skip }, async () => {
   const f = await setup();
   const page = await source(f);
   const origin = originId(f, 'engagement');
@@ -301,9 +301,16 @@ test('an engagement-origin repo name appears nowhere in the output, page, PR or 
   assert.equal(auto.status, 0, auto.stderr);
   assert.match(show(f3, `promote/${DAY}-s1`, 'wiki/topics/tls-order.md'), new RegExp(`origin: ${originId(f3, 'engagement')}`, 'u'));
 
-  // The name inside the page body is caught by the automatic deny list (source repo derived).
+  // Client names stay in the org hub: the source repo's bare name in the page passes the scan.
+  const f4 = await setup();
+  const named = await source(f4, `${PAGE}\nFrom the acme-secret-client codebase.\n`);
+  const r4 = promote(f4, named, ['--origin-tier', 'engagement', '--origin', originId(f4, 'engagement')]);
+  assert.equal(r4.status, 0, r4.stderr + r4.stdout);
+  assert.match(show(f4, `promote/${DAY}-s1`, 'wiki/topics/tls-order.md'), /acme-secret-client codebase/u);
+
+  // The source repo's full remote path is still caught by the automatic deny list (source repo derived).
   const f2 = await setup();
-  const leaky = await source(f2, `${PAGE}\nFrom the acme-secret-client codebase.\n`);
+  const leaky = await source(f2, `${PAGE}\nSee git.client-example.test/acme-secret-client for the code.\n`);
   const r2 = promote(f2, leaky, ['--origin-tier', 'engagement', '--origin', originId(f2, 'engagement')]);
   assert.equal(r2.status, 5, r2.stderr);
   assert.deepEqual(remoteBranches(f2), []);
