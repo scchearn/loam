@@ -8,11 +8,15 @@
 //! into, moves or deletes a checkout or a managed clone; `add` asks qmd only
 //! to list and show collections.
 //!
-//! Write order: `add` saves the registry entry, then the adopted record (a
-//! crash in between leaves an entry pointing at an unrecorded checkout, which
-//! sync leaves alone as outside the clone root; re-running `add` repairs it).
-//! `remove` drops the record, then repoints the entry. Every refusal comes
-//! before the first write, so a refusal writes nothing.
+//! Write order: the adopted record is the protecting fact (it keeps loam's
+//! background writers out of the checkout), so it is written first and
+//! removed last. `add` saves the record, then the registry entry: a crash in
+//! between leaves a record whose hub's entry does not point at it, which the
+//! next locked sync drops (`drop_orphans`); re-running `add` repairs it.
+//! `remove` repoints the entry, then drops the record: a crash in between
+//! leaves the record on an entry that no longer points at it, which the next
+//! locked sync drops too, and re-running `remove` finishes the job. Every
+//! refusal comes before the first write, so a refusal writes nothing.
 //!
 //! Exit codes: 0 ok; 1 usage, config, a refused path or an unreadable map;
 //! 3 nothing to bind (`checkout_no_match`, `checkout_ambiguous`); 6 the sync
@@ -109,6 +113,28 @@ pub fn run(args: impl Iterator<Item = String>) -> i32 {
     }
 }
 
+thread_local! {
+    static FAIL_SAVE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test seam: makes this thread's next `add`/`remove` fail just before it
+/// saves `which` (`"registry"` or `"record"`), as a crash there would.
+#[doc(hidden)]
+pub fn fail_before_save_for_test(which: Option<&'static str>) {
+    FAIL_SAVE.with(|f| f.set(which));
+}
+
+fn injected(which: &str) -> Result<(), Refusal> {
+    if FAIL_SAVE.with(|f| f.get()) == Some(which) {
+        FAIL_SAVE.with(|f| f.set(None));
+        return Err(refuse(
+            EXIT_USAGE,
+            format!("injected failure before saving the {which}"),
+        ));
+    }
+    Ok(())
+}
+
 fn emit<W: Write>(out: &mut W, text: &str) {
     let _ = out.write_all(text.as_bytes());
     let _ = out.flush();
@@ -180,12 +206,43 @@ fn placement() -> Result<(PathBuf, Vec<PathBuf>), Refusal> {
     let config = config::load().map_err(|e| refuse(EXIT_USAGE, e.to_string()))?;
     let root = config::resolve_clone_root(&config, &config::CloneRootEnv::from_process())
         .map_err(|e| refuse(EXIT_USAGE, e.to_string()))?;
-    let synced = config
+    Ok((root, synced_roots(&config)))
+}
+
+/// The folders the user listed in `hub.synced_roots`, as given.
+pub(crate) fn synced_roots(config: &config::HubConfig) -> Vec<PathBuf> {
+    config
         .synced_roots
         .iter()
         .map(|s| PathBuf::from(s.trim()))
-        .collect();
-    Ok((root, synced))
+        .collect()
+}
+
+/// Why a hub checkout at any of `paths` (the path given and its toplevel)
+/// can never be bound: inside or containing the hub clone root, the loam
+/// config dir or a folder listed in `hub.synced_roots`. One rule for
+/// `hub checkout add`, sync's candidate pass and SessionStart's proposal, so
+/// detection never proposes what `add` refuses. Compares paths only.
+pub(crate) fn protected_reason(
+    paths: &[&Path],
+    clone_root: &Path,
+    config_root: Option<&Path>,
+    synced: &[PathBuf],
+) -> Option<&'static str> {
+    for p in paths {
+        if overlaps(p, clone_root) {
+            return Some("the checkout is inside or contains the hub clone root");
+        }
+        if config_root.is_some_and(|c| overlaps(p, c)) {
+            return Some("the checkout is inside or contains the loam config dir");
+        }
+        if synced.iter().any(|s| overlaps(p, s)) {
+            return Some(
+                "the checkout is inside or contains a folder listed in `hub.synced_roots`",
+            );
+        }
+    }
+    None
 }
 
 fn lock(hubs: &Path) -> Result<SyncLock, Refusal> {
@@ -212,7 +269,7 @@ fn absolute(path: &str) -> Result<PathBuf, Refusal> {
 
 /// Equal, inside or containing, compared component-wise (case-insensitive on
 /// Windows and macOS), over both the given and the resolved spellings.
-fn overlaps(a: &Path, b: &Path) -> bool {
+pub(crate) fn overlaps(a: &Path, b: &Path) -> bool {
     let (na, nb) = (normalize(a), normalize(b));
     [a, na.as_path()].iter().any(|x| {
         [b, nb.as_path()]
@@ -353,22 +410,13 @@ fn add<Q: QmdRunner>(qmd: &Q, path: &str, hub: Option<&str>) -> Result<String, R
     }
     let top = clones::toplevel(&given).ok_or_else(|| refuse(EXIT_USAGE, NOT_GIT))?;
     let config_root = crate::provisioning::configured_config_root();
-    for p in [given.as_path(), top.as_path()] {
-        if overlaps(p, &clone_root) {
-            return Err(path_refused(
-                "the checkout is inside or contains the hub clone root",
-            ));
-        }
-        if config_root.as_deref().is_some_and(|c| overlaps(p, c)) {
-            return Err(path_refused(
-                "the checkout is inside or contains the loam config dir",
-            ));
-        }
-        if synced.iter().any(|s| overlaps(p, s)) {
-            return Err(path_refused(
-                "the checkout is inside or contains a folder listed in `hub.synced_roots`",
-            ));
-        }
+    if let Some(why) = protected_reason(
+        &[given.as_path(), top.as_path()],
+        &clone_root,
+        config_root.as_deref(),
+        &synced,
+    ) {
+        return Err(path_refused(why));
     }
 
     // Which listed hub.
@@ -469,6 +517,8 @@ fn add<Q: QmdRunner>(qmd: &Q, path: &str, hub: Option<&str>) -> Result<String, R
             }
             let mut e = existing.clone();
             e.path = canonical.clone();
+            // The digest revoke compares against: the listed URL's.
+            e.remote_digest = digest_of(&listed.clone_url);
             e.refresh_paths().map_err(wiki_refused)?;
             // Never widen what the registry already holds: sync decides
             // widenings (and holds them).
@@ -529,12 +579,13 @@ fn add<Q: QmdRunner>(qmd: &Q, path: &str, hub: Option<&str>) -> Result<String, R
         .upsert(entry)
         .map_err(|e| refuse(EXIT_USAGE, e.to_string()))?;
 
-    // Registry first, then the record.
+    // The record first, then the registry (see the module docs).
+    map.save(&lock, &map_path)
+        .map_err(|e| refuse(EXIT_USAGE, e.to_string()))?;
+    injected("registry")?;
     let now = chrono::Local::now().fixed_offset();
     registry
         .save(&lock, &reg_path, now)
-        .map_err(|e| refuse(EXIT_USAGE, e.to_string()))?;
-    map.save(&lock, &map_path)
         .map_err(|e| refuse(EXIT_USAGE, e.to_string()))?;
 
     let mut text = format!(
@@ -611,15 +662,16 @@ fn remove(path: &str) -> Result<String, Refusal> {
         e.held_oid.clear();
     }
 
-    // Record first, then the registry.
-    map.remove(Path::new(&record.path));
-    map.save(&lock, &map_path)
-        .map_err(|e| refuse(EXIT_USAGE, e.to_string()))?;
+    // The registry first, then the record (see the module docs).
     if idx.is_some() {
         registry
             .save(&lock, &reg_path, chrono::Local::now().fixed_offset())
             .map_err(|e| refuse(EXIT_USAGE, e.to_string()))?;
     }
+    injected("record")?;
+    map.remove(Path::new(&record.path));
+    map.save(&lock, &map_path)
+        .map_err(|e| refuse(EXIT_USAGE, e.to_string()))?;
     Ok(format!(
         "released {collection}; the checkout is untouched and the next hub sync restores the managed clone\n"
     ))

@@ -317,23 +317,27 @@ fn code_repos(
 
 /// `,"hub_candidate":{…}` or `,"hub_candidate_ambiguous":{…}` when the
 /// workspace's work tree is the user's own, unbound working copy of a listed
-/// hub: its remotes match the `listed` key of hubs with no adopted checkout.
-/// Reads `hub-checkouts.json` (lock-free), stats up to the toplevel and reads
-/// its git config file. Runs no subprocess and writes nothing; anything
-/// unreadable proposes nothing.
+/// hub: its remotes are matched against every `listed` key the way
+/// `hub checkout add` matches them (exact matches win over path-only ones),
+/// then hubs that already have an adopted checkout are dropped. A path `add`
+/// refuses (the clone root, the config dir, a `hub.synced_roots` folder, a
+/// registry entry's tree) proposes nothing. Reads `hub-checkouts.json`
+/// (lock-free), the config and the registry, stats up to the toplevel and
+/// reads its git config file. Runs no subprocess and writes nothing;
+/// anything unreadable proposes nothing.
 fn hub_checkout_candidate(workspace: &Path) -> String {
+    use crate::hub_sync::checkout_cli::{overlaps, protected_reason, synced_roots};
     use crate::hub_sync::checkouts::Checkouts;
-    use crate::hub_sync::clones;
+    use crate::hub_sync::{clones, config, registry};
     use crate::json::Value;
     let Ok(checkouts) = Checkouts::default_path().and_then(|path| Checkouts::load(&path)) else {
         return String::new();
     };
-    let open: Vec<(&String, &crate::hub_sync::checkouts::ListedHub)> = checkouts
+    if checkouts
         .listed
-        .iter()
-        .filter(|(collection, _)| checkouts.adopted_for(collection).is_none())
-        .collect();
-    if open.is_empty() {
+        .keys()
+        .all(|collection| checkouts.adopted_for(collection).is_some())
+    {
         return String::new();
     }
     let Some(toplevel) = clones::toplevel(workspace) else {
@@ -343,26 +347,67 @@ fn hub_checkout_candidate(workspace: &Path) -> String {
     if checkouts.is_adopted_path(&toplevel) {
         return String::new();
     }
+    // The paths `hub checkout add` refuses are never proposed.
+    let Ok(hub_config) = config::load() else {
+        return String::new();
+    };
+    let Ok(clone_root) =
+        config::resolve_clone_root(&hub_config, &config::CloneRootEnv::from_process())
+    else {
+        return String::new();
+    };
+    let config_root = crate::provisioning::configured_config_root();
+    if protected_reason(
+        &[workspace, toplevel.as_path()],
+        &clone_root,
+        config_root.as_deref(),
+        &synced_roots(&hub_config),
+    )
+    .is_some()
+    {
+        return String::new();
+    }
+    let Ok(entries) = registry::hubs_dir()
+        .map_err(|_| ())
+        .and_then(|hubs| registry::Registry::load(&hubs.join("registry.json")).map_err(|_| ()))
+    else {
+        return String::new();
+    };
+    if entries
+        .entries
+        .iter()
+        .any(|e| overlaps(&toplevel, Path::new(&e.path)))
+    {
+        return String::new();
+    }
     let Ok(remotes) = clones::remotes(&toplevel) else {
         return String::new();
     };
     let mut keys = Vec::new();
-    for (_, hub) in &open {
+    for hub in checkouts.listed.values() {
         if !keys.contains(&hub.key) {
             keys.push(hub.key.clone());
         }
     }
-    let mut matched: Vec<(&str, &'static str, &'static str)> = Vec::new();
+    // Every listed hub first (as `add` and sync match), then drop the
+    // adopted ones: an exact match on an adopted hub hides a path-only one.
+    let mut matched: Vec<(&str, &'static str, &'static str, bool)> = Vec::new();
     for (key, kind, _) in clones::match_remotes(&remotes, &keys) {
-        for (collection, hub) in open.iter().filter(|(_, hub)| hub.key == key) {
-            matched.push((collection.as_str(), hub.tier.name(), kind.name()));
+        for (collection, hub) in checkouts.listed.iter().filter(|(_, hub)| hub.key == key) {
+            let adopted = checkouts.adopted_for(collection).is_some();
+            matched.push((collection.as_str(), hub.tier.name(), kind.name(), adopted));
         }
     }
+    let open: Vec<(&str, &str, &str)> = matched
+        .iter()
+        .filter(|(_, _, _, adopted)| !adopted)
+        .map(|(c, t, k, _)| (*c, *t, *k))
+        .collect();
     let text = |value: &str| Value::String(value.to_owned());
     let path = clones::canonical_path(&toplevel);
-    match matched.as_slice() {
-        [] => String::new(),
-        [(collection, tier, kind)] => {
+    match (matched.len(), open.as_slice()) {
+        (_, []) => String::new(),
+        (1, [(collection, tier, kind)]) => {
             let value = Value::Object(vec![
                 ("collection".to_owned(), text(collection)),
                 ("tier".to_owned(), text(tier)),
@@ -371,8 +416,10 @@ fn hub_checkout_candidate(workspace: &Path) -> String {
             ]);
             format!(",\"hub_candidate\":{}", value.to_json())
         }
+        // Several hubs match (adopted ones included): `add` and sync call
+        // this ambiguous, so the proposal does too.
         _ => {
-            let mut collections: Vec<&str> = matched.iter().map(|(c, _, _)| *c).collect();
+            let mut collections: Vec<&str> = open.iter().map(|(c, _, _)| *c).collect();
             collections.sort_unstable();
             collections.dedup();
             let value = Value::Object(vec![

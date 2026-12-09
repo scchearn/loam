@@ -4373,6 +4373,18 @@ fn cli_a_locked_sync_drops_adopted_records_whose_entry_is_gone() {
     {
         let lock = SyncLock::acquire(&hubs, now()).unwrap();
         map.save(&lock, &map_path).unwrap();
+        // The live hub's entry points at its adopted checkout, as `add`
+        // leaves it.
+        let reg_path = hubs.join("registry.json");
+        let mut reg = Registry::load(&reg_path).unwrap();
+        let e = reg
+            .entries
+            .iter_mut()
+            .find(|e| e.collection == live)
+            .unwrap();
+        e.path = clones::canonical_path(&mine);
+        e.wiki_root = e.path.clone();
+        reg.save(&lock, &reg_path, now()).unwrap();
     }
     let before = fs::read_to_string(&map_path).unwrap();
     // A dry run writes nothing.
@@ -5952,6 +5964,17 @@ fn candidate_is_not_recorded_for_a_hub_already_adopted() {
     {
         let lock = SyncLock::acquire(&hubs, now()).unwrap();
         map.save(&lock, &map_path).unwrap();
+        // The hub's entry points at the adopted checkout, as `add` leaves it.
+        let reg_path = hubs.join("registry.json");
+        let mut reg = Registry::load(&reg_path).unwrap();
+        let e = reg
+            .entries
+            .iter_mut()
+            .find(|e| e.collection == col)
+            .unwrap();
+        e.path = clones::canonical_path(&adopted);
+        e.wiki_root = e.path.clone();
+        reg.save(&lock, &reg_path, now()).unwrap();
     }
     let mine = hub_checkout(&w, "work/hub-a", HUB_A_URL);
     seed_ledger(&w, &[&mine]);
@@ -5989,4 +6012,79 @@ fn candidate_dry_run_reports_it_and_writes_nothing() {
     assert!(!w.root.join("clones").exists());
     assert!(!w.root.join("config/hubs").exists());
 }
+#[test]
+fn candidate_inside_a_synced_root_is_never_recorded_as_add_refuses_it() {
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    // The same config with `home/work` listed in `hub.synced_roots`.
+    let esc = |p: &std::path::Path| p.to_string_lossy().replace('\\', "\\\\");
+    fs::write(
+        w.root.join("config/config.json"),
+        format!(
+            "{{\"hub\":{{\"clone_root\":\"{}\",\"synced_roots\":[\"{}\"],\"sources\":[{ORG_SRC}]}}}}",
+            esc(&w.root.join("clones")),
+            esc(&w.root.join("home/work")),
+        ),
+    )
+    .unwrap();
+    cli_forge(&w, &[(42, "hub-a")]);
+    let mine = hub_checkout(&w, "work/hub-a", HUB_A_URL);
+    seed_ledger(&w, &[&mine]);
+    let r = cli_with(&w, &FakeQmd::default(), &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(!r.out.contains(": candidate"), "{}", r.out);
+    assert!(checkout_map(&w).records.is_empty());
+    assert!(w.root.join("clones").join(hub_a_collection()).is_dir());
+}
+
+#[test]
+fn candidate_is_kept_and_the_hub_waits_while_the_ledger_is_unreadable() {
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    cli_forge(&w, &[(42, "hub-a")]);
+    let mine = hub_checkout(&w, "work/hub-a", HUB_A_URL);
+    seed_ledger(&w, &[&mine]);
+    let q = FakeQmd::default();
+    assert_eq!(cli_with(&w, &q, &[]).code, 3);
+    assert_eq!(checkout_map(&w).records.len(), 1);
+    // The hook ledger becomes unreadable.
+    fs::write(w.root.join("loamhome/loam.sqlite3"), "not a database").unwrap();
+    let r = cli_with(&w, &q, &[]);
+    assert_eq!(r.code, 3, "{}{}", r.out, r.err);
+    assert!(r.out.contains("code_ledger_unreadable"), "{}", r.out);
+    assert!(r.out.contains(": candidate"), "{}", r.out);
+    assert_eq!(checkout_map(&w).records.len(), 1);
+    assert!(!w.root.join("clones").join(hub_a_collection()).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn candidate_whose_directory_is_unavailable_this_run_is_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    cli_forge(&w, &[(42, "hub-a")]);
+    let mine = hub_checkout(&w, "work/hub-a", HUB_A_URL);
+    seed_ledger(&w, &[&mine]);
+    let q = FakeQmd::default();
+    assert_eq!(cli_with(&w, &q, &[]).code, 3);
+    assert_eq!(checkout_map(&w).records.len(), 1);
+    // The checkout's parent becomes unreadable (an offline mount, say).
+    let parent = w.root.join("home/work");
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::metadata(&mine).is_ok() {
+        // Running as root: permissions cannot make it unavailable.
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let r = cli_with(&w, &q, &[]);
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(r.code, 3, "{}{}", r.out, r.err);
+    assert_eq!(checkout_map(&w).records.len(), 1);
+    assert!(!w.root.join("clones").join(hub_a_collection()).exists());
+    // Readable again and still matching: still a candidate.
+    assert_eq!(cli_with(&w, &q, &[]).code, 3);
+    assert_eq!(checkout_map(&w).records.len(), 1);
+}
+
 // ----------------------------------------------------------------- end T3

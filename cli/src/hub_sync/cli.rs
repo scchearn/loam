@@ -1126,16 +1126,26 @@ fn refresh_listed(map: &mut Checkouts, listings: &[SourceListing]) {
 /// Records each hook-ledger work tree whose remotes match exactly one listed
 /// hub as that hub's candidate checkout (never adopted here) and forgets
 /// candidates that no longer match. Loam workspaces are included: hubs have
-/// wikis. Paths inside or containing the clone root, the config dir or any
-/// registry entry path are skipped. Returns the canonical paths that matched
-/// more than one listed hub (nothing is recorded for them).
+/// wikis. Paths `hub checkout add` refuses (the clone root, the config dir,
+/// a `hub.synced_roots` folder) and paths inside or containing any registry
+/// entry path are skipped.
+///
+/// Every recorded candidate is examined again along with the ledger. One is
+/// forgotten only when it was examined and is no longer a work tree, is
+/// refused, or no longer matches exactly one hub; one whose directory or git
+/// config is merely unreadable this run is kept. With the ledger unreadable
+/// (`ledger` is `None`) nothing is forgotten, so a waiting hub keeps waiting.
+/// Returns the canonical paths that matched more than one listed hub
+/// (nothing is recorded for them).
 fn candidate_pass(
     map: &mut Checkouts,
     registry: &Registry,
     clone_root: &std::path::Path,
-    ledger: &[std::path::PathBuf],
+    synced: &[std::path::PathBuf],
+    ledger: Option<&[std::path::PathBuf]>,
 ) -> Vec<String> {
-    use super::clones::is_within;
+    use super::checkout_cli::{overlaps, protected_reason};
+    use std::path::{Path, PathBuf};
     let mut keep: BTreeSet<String> = BTreeSet::new();
     let mut ambiguous: Vec<String> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -1150,28 +1160,46 @@ fn candidate_pass(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let mut refused: Vec<std::path::PathBuf> = vec![clone_root.to_path_buf()];
-    if let Some(config) = crate::provisioning::configured_config_root() {
-        refused.push(config::normalize(&config));
-        refused.push(config);
-    }
-    for e in &registry.entries {
-        refused.push(config::normalize(std::path::Path::new(&e.path)));
-    }
-    for cwd in ledger {
+    let config_root = crate::provisioning::configured_config_root();
+    let recorded: Vec<PathBuf> = map
+        .records
+        .iter()
+        .filter(|r| r.state == checkouts::RecordState::Candidate)
+        .map(|r| PathBuf::from(&r.path))
+        .collect();
+    for cwd in ledger.unwrap_or_default().iter().chain(&recorded) {
         if keys.is_empty() {
             break;
         }
-        if !cwd.is_absolute() || !cwd.is_dir() {
+        if !cwd.is_absolute() {
             continue;
+        }
+        match cwd.metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            // Gone, or no longer a directory: examined, forgotten.
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            // Unavailable this run (permissions, an offline mount): kept.
+            Err(_) => {
+                keep.insert(clones::canonical_path(cwd));
+                continue;
+            }
         }
         let Some(top) = clones::toplevel(cwd) else {
             continue;
         };
         let top = config::normalize(&top);
-        if refused
-            .iter()
-            .any(|r| is_within(&top, r) || is_within(r, &top))
+        if protected_reason(
+            &[cwd.as_path(), top.as_path()],
+            clone_root,
+            config_root.as_deref(),
+            synced,
+        )
+        .is_some()
+            || registry
+                .entries
+                .iter()
+                .any(|e| overlaps(&top, Path::new(&e.path)))
         {
             continue;
         }
@@ -1180,6 +1208,8 @@ fn candidate_pass(
             continue;
         }
         let Ok(remotes) = clones::remotes(&top) else {
+            // An unreadable git config: unavailable this run, kept.
+            keep.insert(path);
             continue;
         };
         let matched = clones::match_remotes(&remotes, &keys);
@@ -1201,7 +1231,7 @@ fn candidate_pass(
             [] => {}
             [(collection, hub, kind)] => {
                 let outcome = map.set_candidate(
-                    std::path::Path::new(&path),
+                    Path::new(&path),
                     collection,
                     hub.key.clone(),
                     *kind,
@@ -1217,7 +1247,9 @@ fn candidate_pass(
             _ => ambiguous.push(path),
         }
     }
-    map.forget_candidates_not_in(&keep);
+    if ledger.is_some() {
+        map.forget_candidates_not_in(&keep);
+    }
     ambiguous
 }
 
@@ -1425,11 +1457,11 @@ pub fn execute<R: ForgeRunner, Q: QmdRunner, W: Write, E: Write>(
             Err(e) => return fail_recorded(err, recorded, &at, e.code(), e.to_string()),
         }
     }
-    let ledger = match engagement::ledger_cwds() {
-        Ok(l) => l,
+    let (ledger, ledger_read) = match engagement::ledger_cwds() {
+        Ok(l) => (l, true),
         Err(_) => {
             pre_notes.push("code_ledger_unreadable".to_owned());
-            Vec::new()
+            (Vec::new(), false)
         }
     };
     let inert_sources: Vec<String> = config
@@ -1465,7 +1497,8 @@ pub fn execute<R: ForgeRunner, Q: QmdRunner, W: Write, E: Write>(
                 &mut map,
                 &registry,
                 &config::normalize(&clone_root),
-                &ledger,
+                &super::checkout_cli::synced_roots(&config),
+                ledger_read.then_some(ledger.as_slice()),
             );
             if map != before {
                 if let Some(lock) = lock.as_ref() {

@@ -373,8 +373,11 @@ fn checkout_add_repoints_an_existing_entry_and_notes_the_superseded_clone_once()
     assert!(e.held_oid.is_empty());
     assert!(e.progress.cloned);
     assert!(!e.progress.indexed_add && !e.progress.indexed_update && !e.progress.indexed_embed);
-    // The remote digest of the existing entry is kept.
-    assert!(e.remote_digest.ends_with(&"0".repeat(64)));
+    // The digest is the listed URL's, so revoke's digest check matches.
+    assert_eq!(
+        e.remote_digest,
+        format!("sha256:{}", loam::sha256::hex(HUB_URL.as_bytes()))
+    );
     assert!(
         w.checkouts()
             .adopted_for(&col)
@@ -595,6 +598,109 @@ fn checkout_a_differently_cased_path_names_the_same_record() {
     let lower = arg(&co).replace("Commercial", "commercial");
     let r = hub_checkout(&["remove", &lower]);
     assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(w.checkouts().records.is_empty());
+}
+
+/// A managed entry for `HUB_ID` at `<clones>/<collection>`, saved.
+fn managed_entry(w: &World) -> PathBuf {
+    let managed = w.root.join("clones").join(collection_name(HUB_ID));
+    fs::create_dir_all(managed.join(".git")).unwrap();
+    let mut entry = Entry::new("acme-gh", HUB_ID, "", Tier::Restricted, &managed).unwrap();
+    entry.state = State::Live;
+    entry.progress.cloned = true;
+    let mut reg = Registry::default();
+    reg.upsert(entry).unwrap();
+    w.save_registry(reg);
+    managed
+}
+
+/// What the next locked sync does first: drop adopted records whose entry
+/// does not point at them. Returns how many it dropped.
+fn next_sync_drops_orphans(w: &World) -> usize {
+    let mut map = w.checkouts();
+    let dropped = map.drop_orphans(&w.registry()).len();
+    w.save_map(&map);
+    dropped
+}
+
+#[test]
+fn checkout_add_saves_the_record_before_the_registry_and_a_crash_between_is_recovered() {
+    for (existing, rerun) in [(false, true), (false, false), (true, true), (true, false)] {
+        let w = World::new();
+        w.list_hubs(Tier::Restricted);
+        if existing {
+            managed_entry(&w);
+        }
+        let reg_before = fs::read(w.reg_path()).ok();
+        let co = w.checkout("work/commercial", &[("origin", HUB_URL)]);
+        let col = collection_name(HUB_ID);
+
+        // The crash: the record is saved, the registry is not.
+        checkout_cli::fail_before_save_for_test(Some("registry"));
+        let r = hub_checkout(&["add", &arg(&co)]);
+        checkout_cli::fail_before_save_for_test(None);
+        assert_eq!(r.code, 1, "{}{}", r.out, r.err);
+        // Fail-safe: the protecting record is on disk; the registry is not
+        // repointed at the checkout.
+        let rec = w
+            .checkouts()
+            .adopted_for(&col)
+            .cloned()
+            .expect("record saved first");
+        assert_eq!(rec.path, clones::canonical_path(&co));
+        assert_eq!(
+            fs::read(w.reg_path()).ok(),
+            reg_before,
+            "existing={existing}"
+        );
+
+        if rerun {
+            // Re-running `add` repairs it; the next sync keeps the record.
+            let again = hub_checkout(&["add", &arg(&co)]);
+            assert_eq!(again.code, 0, "{}{}", again.out, again.err);
+            assert_eq!(w.registry().entries[0].path, clones::canonical_path(&co));
+            assert_eq!(next_sync_drops_orphans(&w), 0, "existing={existing}");
+            assert!(w.checkouts().adopted_for(&col).is_some());
+        } else {
+            // The next sync drops the half-written record.
+            assert_eq!(next_sync_drops_orphans(&w), 1, "existing={existing}");
+            assert!(w.checkouts().records.is_empty());
+        }
+    }
+}
+
+#[test]
+fn checkout_remove_repoints_the_registry_before_dropping_the_record_and_a_rerun_finishes() {
+    let w = World::new();
+    w.list_hubs(Tier::Restricted);
+    let co = w.checkout("work/commercial", &[("origin", HUB_URL)]);
+    let col = collection_name(HUB_ID);
+    assert_eq!(hub_checkout(&["add", &arg(&co)]).code, 0);
+    let managed = clones::canonical_path(&w.root.join("clones").join(&col));
+
+    // The crash: the registry is repointed, the record is not dropped.
+    checkout_cli::fail_before_save_for_test(Some("record"));
+    let r = hub_checkout(&["remove", &arg(&co)]);
+    checkout_cli::fail_before_save_for_test(None);
+    assert_eq!(r.code, 1, "{}{}", r.out, r.err);
+    // Fail-safe: the protecting record is still there.
+    assert!(w.checkouts().adopted_for(&col).is_some());
+    assert_eq!(w.registry().entries[0].path, managed);
+
+    // Re-running `remove` finishes the job.
+    let again = hub_checkout(&["remove", &arg(&co)]);
+    assert_eq!(again.code, 0, "{}{}", again.out, again.err);
+    assert!(w.checkouts().records.is_empty());
+    let e = &w.registry().entries[0];
+    assert_eq!(e.path, managed);
+    assert_eq!(e.state, State::Pending);
+
+    // Without a re-run, the next sync drops the record instead.
+    assert_eq!(hub_checkout(&["add", &arg(&co)]).code, 0);
+    checkout_cli::fail_before_save_for_test(Some("record"));
+    assert_eq!(hub_checkout(&["remove", &arg(&co)]).code, 1);
+    checkout_cli::fail_before_save_for_test(None);
+    assert_eq!(next_sync_drops_orphans(&w), 1);
     assert!(w.checkouts().records.is_empty());
 }
 
