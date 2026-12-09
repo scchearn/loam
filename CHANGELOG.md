@@ -17,8 +17,8 @@ deleted, and it gets its tier and SessionStart context like a managed clone.
 - **`loam hub checkout add|remove|list`.** `add <path>` binds your own
   working copy of a listed hub, matching its remotes (pick the hub with
   `--hub <collection>` when several match). It runs under the sync lock and
-  writes nothing on refusal: `checkout_not_git`, `checkout_no_match` and
-  `checkout_ambiguous` (exit 3), `checkout_path_refused` (inside or containing
+  writes nothing on refusal: `checkout_no_match` and `checkout_ambiguous`
+  (exit 3), `checkout_not_git`, `checkout_path_refused` (inside or containing
   the clone root, the config dir, another hub or a `hub.synced_roots`
   folder), `checkout_already_bound`, `checkout_hub_already_adopted`,
   `checkout_hub_revoked`, `checkout_indexed_elsewhere` (another qmd
@@ -63,7 +63,10 @@ deleted, and it gets its tier and SessionStart context like a managed clone.
 
 - **Mixed runtimes:** a 1.4.0 binary leaves an adopted entry alone
   (`path_outside_clone_root`, prune refused) and still binds its tier at
-  SessionStart, but never revokes it. Re-point scheduled syncs at 1.5.0.
+  SessionStart, but never revokes it. That holds only while the checkout is
+  outside the clone root: 1.5.0 refuses to sync with a clone root that
+  contains an adopted checkout, but 1.4.0 does not check, so never point
+  `hub.clone_root` above one. Re-point scheduled syncs at 1.5.0.
 - Only the adopted path is bound; other worktrees of the same repo are not.
 
 ## [1.4.0]
