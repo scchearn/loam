@@ -190,7 +190,7 @@ pub fn collection_name(forge_repo_id: &str) -> String {
     format!("hub-{}", &digest[..8])
 }
 
-fn is_collection_shape(name: &str) -> bool {
+pub(crate) fn is_collection_shape(name: &str) -> bool {
     name.len() == 12
         && name.starts_with("hub-")
         && name[4..]
@@ -207,7 +207,7 @@ fn is_digest_shape(digest: &str) -> bool {
         })
 }
 
-fn is_qualified_id_shape(id: &str) -> bool {
+pub(crate) fn is_qualified_id_shape(id: &str) -> bool {
     let mut parts = id.splitn(3, ':');
     let (Some(forge), Some(host), Some(rest)) = (parts.next(), parts.next(), parts.next()) else {
         return false;

@@ -2688,6 +2688,8 @@ mod tests {
             "hub_sync/engine.rs",
             // Hub sync: the registry and sync lock under `<configRoot>/hubs/`.
             "hub_sync/registry.rs",
+            "hub_sync/checkouts.rs",
+            "hub_sync/checkout_cli.rs",
             // Hub sync: the only code that deletes hub clones (`--prune`),
             // guarded by `path_is_under` and a canonical re-check; refuses
             // while any nested clone sits under the hub; never deletes client

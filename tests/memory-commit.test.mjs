@@ -469,6 +469,46 @@ test('isHubWorkspace: bound and candidate engagement clones count, released ones
   });
 });
 
+test('isHubWorkspace: an adopted hub checkout counts, a candidate does not, a bad checkout map fails closed', async () => {
+  const { isHubWorkspace, isAdoptedCheckout } = await import('../integration/hub.mjs');
+  await withWorkspace(async (ws) => {
+    const configDir = await ws.tempDir('config');
+    const env = { LOAM_CONFIG_DIR: configDir };
+    const hubs = join(configDir, 'hubs');
+    await mkdir(hubs, { recursive: true });
+    const file = join(hubs, 'hub-checkouts.json');
+    const record = (path, state) => ({
+      state, path, collection: 'hub-0123abcd', key: { host: 'github.com', path: 'acme/hub' }, match: 'exact',
+      adopted_by: state === 'adopted' ? 'add' : '', adopted_at: state === 'adopted' ? '2026-12-09T10:00:00+00:00' : '',
+      superseded_note_shown: false, clone_url: 'https://github.com/acme/hub', landed_oid: '',
+    });
+    const writeMap = (records, text) => writeFile(file, text ?? `${JSON.stringify({ schema: '1', listed: {}, records })}\n`);
+    assert.equal(await isHubWorkspace(ws.root, { env }), false, 'missing file means no adopted checkouts');
+    await writeMap([record(ws.root, 'candidate')]);
+    assert.equal(await isHubWorkspace(ws.root, { env }), false, 'a candidate is not adopted');
+    await writeMap([record(ws.root, 'adopted')]);
+    assert.equal(await isHubWorkspace(ws.root, { env }), true, 'adopted');
+    assert.equal(await isHubWorkspace(ws.wiki, { env }), true, 'adopted, from a subdirectory');
+    await writeMap([record(join(ws.root, 'other'), 'adopted')]);
+    assert.equal(await isHubWorkspace(ws.root, { env }), false, 'another adopted path');
+    assert.equal(await isAdoptedCheckout(`${ws.root}-sibling`, { env }), false, 'shared-prefix sibling');
+    await writeMap(null, '{"schema":"1"}');
+    assert.equal(await isHubWorkspace(ws.root, { env }), false, 'no records');
+    for (const text of ['', '{not json', '[]', '{"schema":"2","records":[]}', '{"schema":"1","records":{}}',
+      '{"schema":"1","records":[null]}', '{"schema":"1","records":[{"state":"adopted"}]}',
+      '{"schema":"1","records":[{"state":"adopted","path":""}]}', '{"schema":"1","records":[{"state":"later","path":"/x"}]}']) {
+      await writeMap(null, text);
+      assert.equal(await isHubWorkspace(ws.root, { env }), true, `fail closed on ${JSON.stringify(text)}`);
+    }
+    // Canonical paths compare component-wise; case folds only on win32/darwin.
+    await writeMap([record(`${ws.root.replaceAll('\\', '/')}/`.toUpperCase(), 'adopted')]);
+    assert.equal(await isAdoptedCheckout(ws.root, { env, platform: 'darwin' }), true);
+    assert.equal(await isAdoptedCheckout(ws.root, { env, platform: 'linux' }), ws.root.toUpperCase() === ws.root);
+    await writeMap([record('\\\\?\\C:\\Work\\Hub', 'adopted')]);
+    assert.equal(await isAdoptedCheckout('C:/work/hub', { env, platform: 'win32' }), true, 'verbatim prefix');
+  });
+});
+
 // Real writer → real reader: the native `hub code add` writes the map this reader parses.
 const repoRoot = join(import.meta.dirname, '..');
 const runtime = ['target/release/loam', 'target/debug/loam', 'target/release/loam.exe', 'target/debug/loam.exe']

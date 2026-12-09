@@ -723,6 +723,13 @@ fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
         .current_dir(dir)
         .env("GIT_CONFIG_GLOBAL", &empty)
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        // No detached auto-maintenance: it would write into a clone after a
+        // snapshot was taken.
+        .env("GIT_CONFIG_COUNT", "2")
+        .env("GIT_CONFIG_KEY_0", "maintenance.auto")
+        .env("GIT_CONFIG_VALUE_0", "false")
+        .env("GIT_CONFIG_KEY_1", "gc.auto")
+        .env("GIT_CONFIG_VALUE_1", "0")
         .env("GIT_AUTHOR_NAME", "t")
         .env("GIT_AUTHOR_EMAIL", "t@example.com")
         .env("GIT_COMMITTER_NAME", "t")
@@ -819,6 +826,7 @@ impl Machine {
             env: Env {
                 clone_root: w.root.join("clones"),
                 registry_path: hubs.join("registry.json"),
+                ..Env::default()
             },
             lock,
             registry: Registry::default(),
@@ -4120,6 +4128,7 @@ fn revoke_dry_run_leaves_the_in_memory_registry_untouched_too() {
 
 // ------------------------------------------------------------------- CLI
 
+use loam::hub_sync::checkouts::{self, Checkouts};
 use loam::hub_sync::cli::{self, Args, Deps};
 
 const ORG_SRC: &str = r#"{"id":"s-alice","forge":"github","host":"github.com","scope":"acme","account":"alice","role":"ours","match":"property:loam-hub=true","tier":"org"}"#;
@@ -4313,6 +4322,171 @@ fn cli_dry_run_touches_nothing_and_never_calls_qmd() {
     assert!(q.calls().is_empty());
     assert!(!w.root.join("clones").exists());
     assert!(!w.root.join("config/hubs").exists());
+}
+
+fn adopted_record(path: &std::path::Path, collection: &str) -> checkouts::Record {
+    checkouts::Record {
+        state: checkouts::RecordState::Adopted,
+        path: clones::canonical_path(path),
+        collection: collection.to_owned(),
+        key: repo_key::canonicalize("https://github.com/acme/mine").unwrap(),
+        matched: checkouts::MatchKind::Exact,
+        adopted_by: checkouts::AdoptedBy::Add,
+        adopted_at: "2026-12-09T09:00:00+02:00".to_owned(),
+        superseded_note_shown: false,
+        clone_url: "https://github.com/acme/mine.git".to_owned(),
+        landed_oid: String::new(),
+    }
+}
+
+#[test]
+fn cli_an_unreadable_checkout_map_is_kept_and_sync_runs_as_today() {
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    cli_forge(&w, &[(42, "hub-a")]);
+    let hubs = w.root.join("config/hubs");
+    fs::create_dir_all(&hubs).unwrap();
+    let map_path = hubs.join(checkouts::FILE_NAME);
+    fs::write(&map_path, "{\"schema\":\"9\"}").unwrap();
+    let r = cli_with(&w, &FakeQmd::default(), &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(r.out.contains("cloned"), "{}", r.out);
+    assert!(
+        r.out
+            .contains("hub_checkouts_unreadable hub_checkouts_schema_unknown"),
+        "{}",
+        r.out
+    );
+    assert_eq!(fs::read_to_string(&map_path).unwrap(), "{\"schema\":\"9\"}");
+}
+
+#[test]
+fn cli_an_unreadable_checkout_map_with_an_entry_outside_its_managed_dir_fails_closed() {
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    cli_forge(&w, &[(42, "hub-a")]);
+    let q = FakeQmd::default();
+    assert_eq!(cli_with(&w, &q, &[]).code, 0);
+    let hubs = w.root.join("config/hubs");
+    let live = collection_of(&w, 42);
+    // Move the clone out to a user folder and point the entry at it, as an
+    // adopted checkout looks without its map.
+    let mine = w.root.join("work/mine");
+    fs::create_dir_all(mine.parent().unwrap()).unwrap();
+    let registry_path = hubs.join("registry.json");
+    {
+        let lock = SyncLock::acquire(&hubs, now()).unwrap();
+        let mut reg = Registry::load(&registry_path).unwrap();
+        let e = reg
+            .entries
+            .iter_mut()
+            .find(|e| e.collection == live)
+            .expect("managed entry");
+        fs::rename(&e.path, &mine).unwrap();
+        e.path = mine.to_string_lossy().into_owned();
+        e.wiki_root = mine.join("wiki").to_string_lossy().into_owned();
+        reg.save(&lock, &registry_path, now()).unwrap();
+    }
+    let before = fs::read(&registry_path).unwrap();
+    let map_path = hubs.join(checkouts::FILE_NAME);
+    fs::write(&map_path, "{\"schema\":\"9\"}").unwrap();
+    let r = cli_with(&w, &q, &[]);
+    assert_ne!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(
+        format!("{}{}", r.out, r.err).contains("is unreadable (hub_checkouts_schema_unknown)"),
+        "{}{}",
+        r.out,
+        r.err
+    );
+    assert_eq!(fs::read(&registry_path).unwrap(), before);
+    assert_eq!(fs::read_to_string(&map_path).unwrap(), "{\"schema\":\"9\"}");
+}
+
+#[test]
+fn cli_a_locked_sync_drops_adopted_records_whose_entry_is_gone() {
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    cli_forge(&w, &[(42, "hub-a")]);
+    let q = FakeQmd::default();
+    assert_eq!(cli_with(&w, &q, &[]).code, 0);
+    let hubs = w.root.join("config/hubs");
+    let map_path = hubs.join(checkouts::FILE_NAME);
+    let live = collection_of(&w, 42);
+    let mine = w.root.join("work/mine");
+    let gone = w.root.join("work/gone");
+    fs::create_dir_all(&mine).unwrap();
+    fs::create_dir_all(&gone).unwrap();
+    let mut map = Checkouts::default();
+    map.records.push(adopted_record(&mine, &live));
+    map.records.push(adopted_record(&gone, "hub-0123abcd"));
+    {
+        let lock = SyncLock::acquire(&hubs, now()).unwrap();
+        map.save(&lock, &map_path).unwrap();
+        // The live hub's entry points at its adopted checkout, as `add`
+        // leaves it.
+        let reg_path = hubs.join("registry.json");
+        let mut reg = Registry::load(&reg_path).unwrap();
+        let e = reg
+            .entries
+            .iter_mut()
+            .find(|e| e.collection == live)
+            .unwrap();
+        e.path = clones::canonical_path(&mine);
+        e.wiki_root = e.path.clone();
+        reg.save(&lock, &reg_path, now()).unwrap();
+    }
+    let before = fs::read_to_string(&map_path).unwrap();
+    // A dry run writes nothing.
+    let dry = cli_with(&w, &q, &["--dry-run"]);
+    assert_eq!(dry.code, 0, "{}{}", dry.out, dry.err);
+    assert_eq!(fs::read_to_string(&map_path).unwrap(), before);
+    // A locked run drops only the record with no registry entry, and the
+    // checkout directories are untouched.
+    let r = cli_with(&w, &q, &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    let after = Checkouts::load(&map_path).unwrap();
+    assert_eq!(after.records.len(), 1);
+    assert_eq!(after.records[0].collection, live);
+    assert!(mine.is_dir() && gone.is_dir());
+}
+
+#[test]
+fn cli_a_clone_root_containing_an_adopted_checkout_fails_closed() {
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    cli_forge(&w, &[(42, "hub-a")]);
+    let q = FakeQmd::default();
+    assert_eq!(cli_with(&w, &q, &[]).code, 0);
+    let hubs = w.root.join("config/hubs");
+    let map_path = hubs.join(checkouts::FILE_NAME);
+    let reg_path = hubs.join("registry.json");
+    let live = collection_of(&w, 42);
+    // An adopted checkout the configured clone root now contains.
+    let mine = w.root.join("clones/work/mine");
+    fs::create_dir_all(&mine).unwrap();
+    let mut map = Checkouts::default();
+    map.records.push(adopted_record(&mine, &live));
+    {
+        let lock = SyncLock::acquire(&hubs, now()).unwrap();
+        map.save(&lock, &map_path).unwrap();
+    }
+    let reg_before = fs::read(&reg_path).unwrap();
+    let map_before = fs::read(&map_path).unwrap();
+    q.clear();
+    for argv in [&["--dry-run"][..], &[][..]] {
+        let r = cli_with(&w, &q, argv);
+        assert_ne!(r.code, 0, "{argv:?}: {}{}", r.out, r.err);
+        assert!(
+            r.err.contains("hub_clone_root_contains_adopted"),
+            "{argv:?}: {}{}",
+            r.out,
+            r.err
+        );
+        assert_eq!(fs::read(&reg_path).unwrap(), reg_before);
+        assert_eq!(fs::read(&map_path).unwrap(), map_before);
+        assert!(q.calls().is_empty(), "{:?}", q.calls());
+    }
+    assert!(mine.is_dir());
 }
 
 #[test]
@@ -5161,7 +5335,12 @@ fn migration_a_run_killed_between_the_map_and_the_registry_completes_on_rerun() 
     // and the registry rewrite did not.
     let reg = Registry::load(&reg_path).unwrap();
     let mut map = CloneMap::load(&map_path).unwrap();
-    let step1 = engagement::migrate_map(&l.w.root.join("clones"), &reg, &mut map);
+    let step1 = engagement::migrate_map(
+        &l.w.root.join("clones"),
+        &Default::default(),
+        &reg,
+        &mut map,
+    );
     assert_eq!(step1.legacy.len(), 1);
     {
         let lock = SyncLock::acquire(&hubs, now()).unwrap();
@@ -5210,6 +5389,7 @@ fn migration_clears_tmp_from_a_hub_revoked_before_the_upgrade() {
     let lock = SyncLock::acquire(&hubs, now()).unwrap();
     let m = engagement::migrate(
         &l.w.root.join("clones"),
+        &Default::default(),
         &lock,
         &mut reg,
         &reg_path,
@@ -5231,6 +5411,7 @@ fn migration_clears_tmp_from_a_hub_revoked_before_the_upgrade() {
     // Idempotent: a second pass finds nothing to do.
     let again = engagement::migrate(
         &l.w.root.join("clones"),
+        &Default::default(),
         &lock,
         &mut reg,
         &reg_path,
@@ -5743,3 +5924,262 @@ fn hub_code_a_bound_clone_is_never_reproposed_for_another_listed_repo() {
     assert_eq!(all[0].state, RecordState::Bound);
     assert_eq!(all[0].key, repo_key::canonicalize(API_URL).unwrap());
 }
+
+// ---------------------------------------------------------------------------
+// T3: hub sync records listed keys and ledger candidates before cloning
+// ---------------------------------------------------------------------------
+
+const HUB_A_URL: &str = "https://github.com/acme/hub-a";
+
+/// The user's own checkout of a hub: a git work tree with a wiki.
+fn hub_checkout(w: &World, rel: &str, origin: &str) -> PathBuf {
+    let dir = user_clone(w, rel, origin);
+    fs::create_dir_all(dir.join("wiki")).unwrap();
+    fs::write(dir.join("wiki/index.md"), "# Hub\n").unwrap();
+    dir
+}
+
+fn checkout_map(w: &World) -> Checkouts {
+    Checkouts::load(&w.root.join("config/hubs").join(checkouts::FILE_NAME)).unwrap()
+}
+
+fn hub_a_collection() -> String {
+    loam::hub_sync::registry::collection_name("github:github.com:42")
+}
+
+#[test]
+fn candidate_first_sync_records_listed_and_waits_instead_of_cloning() {
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    cli_forge(&w, &[(42, "hub-a")]);
+    let mine = hub_checkout(&w, "work/hub-a", HUB_A_URL);
+    seed_ledger(&w, &[&mine.join("wiki")]);
+    let r = cli_with(&w, &FakeQmd::default(), &[]);
+    assert_eq!(r.code, 3, "{}{}", r.out, r.err);
+    assert!(r.out.contains(": candidate"), "{}", r.out);
+    assert!(r.out.contains("awaiting_user"), "{}", r.out);
+    let col = hub_a_collection();
+    assert!(!w.root.join("clones").join(&col).exists());
+    let reg = Registry::load(&w.root.join("config/hubs/registry.json")).unwrap();
+    assert!(reg.entries.is_empty(), "{:?}", reg.entries);
+    let map = checkout_map(&w);
+    let listed = map.listed.get(&col).expect("listed");
+    assert_eq!(listed.key, repo_key::canonicalize(HUB_A_URL).unwrap());
+    assert_eq!(listed.tier, Tier::Org);
+    assert_eq!(listed.forge_repo_id, "github:github.com:42");
+    assert_eq!(listed.sources, vec!["s-alice".to_owned()]);
+    assert_eq!(listed.clone_url, "https://github.com/acme/hub-a.git");
+    assert_eq!(map.records.len(), 1, "{:?}", map.records);
+    let rec = &map.records[0];
+    assert_eq!(rec.state, checkouts::RecordState::Candidate);
+    assert_eq!(rec.collection, col);
+    assert_eq!(rec.path, clones::canonical_path(&mine));
+    // The path is local: hidden unless --verbose.
+    assert!(!r.out.contains(&rec.path), "{}", r.out);
+    let loud = cli_with(&w, &FakeQmd::default(), &["--verbose"]);
+    assert_eq!(loud.code, 3, "{}", loud.out);
+    assert!(loud.out.contains(&rec.path), "{}", loud.out);
+    assert!(!w.root.join("clones").join(&col).exists());
+}
+
+#[test]
+fn candidate_none_in_the_ledger_clones_as_today_and_writes_listed() {
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    cli_forge(&w, &[(42, "hub-a")]);
+    let other = user_clone(&w, "work/other", "https://github.com/acme/other");
+    seed_ledger(&w, &[&other]);
+    let r = cli_with(&w, &FakeQmd::default(), &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(r.out.contains("cloned"), "{}", r.out);
+    let map = checkout_map(&w);
+    assert!(map.listed.contains_key(&hub_a_collection()));
+    assert!(map.records.is_empty(), "{:?}", map.records);
+}
+
+#[test]
+fn candidate_that_stops_matching_is_forgotten_and_the_hub_clones() {
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    cli_forge(&w, &[(42, "hub-a")]);
+    let mine = hub_checkout(&w, "work/hub-a", HUB_A_URL);
+    seed_ledger(&w, &[&mine]);
+    let q = FakeQmd::default();
+    assert_eq!(cli_with(&w, &q, &[]).code, 3);
+    assert_eq!(checkout_map(&w).records.len(), 1);
+    git_in(
+        &mine,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/acme/else",
+        ],
+    );
+    let r = cli_with(&w, &q, &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(r.out.contains("cloned"), "{}", r.out);
+    assert!(checkout_map(&w).records.is_empty());
+    assert!(mine.join("wiki/index.md").is_file());
+}
+
+#[test]
+fn candidate_ambiguous_checkout_records_nothing() {
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    cli_forge(&w, &[(42, "hub-a"), (43, "hub-b")]);
+    let mine = hub_checkout(&w, "work/both", HUB_A_URL);
+    git_in(
+        &mine,
+        &["remote", "add", "upstream", "https://github.com/acme/hub-b"],
+    );
+    seed_ledger(&w, &[&mine]);
+    let r = cli_with(&w, &FakeQmd::default(), &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(r.out.contains("hub_candidate_ambiguous"), "{}", r.out);
+    assert!(!r.out.contains(&clones::canonical_path(&mine)), "{}", r.out);
+    assert!(checkout_map(&w).records.is_empty());
+    assert!(w.root.join("clones").join(hub_a_collection()).is_dir());
+}
+
+#[test]
+fn candidate_is_not_recorded_for_a_hub_already_adopted() {
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    cli_forge(&w, &[(42, "hub-a")]);
+    let q = FakeQmd::default();
+    assert_eq!(cli_with(&w, &q, &[]).code, 0);
+    let col = collection_of(&w, 42);
+    let hubs = w.root.join("config/hubs");
+    let map_path = hubs.join(checkouts::FILE_NAME);
+    let adopted = w.root.join("work/adopted");
+    fs::create_dir_all(&adopted).unwrap();
+    let mut map = checkout_map(&w);
+    map.records.push(adopted_record(&adopted, &col));
+    {
+        let lock = SyncLock::acquire(&hubs, now()).unwrap();
+        map.save(&lock, &map_path).unwrap();
+        // The hub's entry points at the adopted checkout, as `add` leaves it.
+        let reg_path = hubs.join("registry.json");
+        let mut reg = Registry::load(&reg_path).unwrap();
+        let e = reg
+            .entries
+            .iter_mut()
+            .find(|e| e.collection == col)
+            .unwrap();
+        e.path = clones::canonical_path(&adopted);
+        e.wiki_root = e.path.clone();
+        reg.save(&lock, &reg_path, now()).unwrap();
+    }
+    let mine = hub_checkout(&w, "work/hub-a", HUB_A_URL);
+    seed_ledger(&w, &[&mine]);
+    let r = cli_with(&w, &q, &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    let after = checkout_map(&w);
+    assert_eq!(after.records.len(), 1, "{:?}", after.records);
+    assert_eq!(after.records[0].state, checkouts::RecordState::Adopted);
+}
+
+#[test]
+fn candidate_inside_the_clone_root_is_never_recorded() {
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    cli_forge(&w, &[(42, "hub-a")]);
+    let q = FakeQmd::default();
+    assert_eq!(cli_with(&w, &q, &[]).code, 0);
+    let ours = w.root.join("clones").join(hub_a_collection());
+    seed_ledger(&w, &[&ours]);
+    let r = cli_with(&w, &q, &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(checkout_map(&w).records.is_empty());
+}
+
+#[test]
+fn candidate_dry_run_reports_it_and_writes_nothing() {
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    cli_forge(&w, &[(42, "hub-a")]);
+    let mine = hub_checkout(&w, "work/hub-a", HUB_A_URL);
+    seed_ledger(&w, &[&mine]);
+    let r = cli_with(&w, &FakeQmd::default(), &["--dry-run"]);
+    assert!(r.out.contains(": candidate"), "{}", r.out);
+    assert!(!r.out.contains("would_clone"), "{}", r.out);
+    assert!(!w.root.join("clones").exists());
+    assert!(!w.root.join("config/hubs").exists());
+}
+#[test]
+fn candidate_inside_a_synced_root_is_never_recorded_as_add_refuses_it() {
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    // The same config with `home/work` listed in `hub.synced_roots`.
+    let esc = |p: &std::path::Path| p.to_string_lossy().replace('\\', "\\\\");
+    fs::write(
+        w.root.join("config/config.json"),
+        format!(
+            "{{\"hub\":{{\"clone_root\":\"{}\",\"synced_roots\":[\"{}\"],\"sources\":[{ORG_SRC}]}}}}",
+            esc(&w.root.join("clones")),
+            esc(&w.root.join("home/work")),
+        ),
+    )
+    .unwrap();
+    cli_forge(&w, &[(42, "hub-a")]);
+    let mine = hub_checkout(&w, "work/hub-a", HUB_A_URL);
+    seed_ledger(&w, &[&mine]);
+    let r = cli_with(&w, &FakeQmd::default(), &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(!r.out.contains(": candidate"), "{}", r.out);
+    assert!(checkout_map(&w).records.is_empty());
+    assert!(w.root.join("clones").join(hub_a_collection()).is_dir());
+}
+
+#[test]
+fn candidate_is_kept_and_the_hub_waits_while_the_ledger_is_unreadable() {
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    cli_forge(&w, &[(42, "hub-a")]);
+    let mine = hub_checkout(&w, "work/hub-a", HUB_A_URL);
+    seed_ledger(&w, &[&mine]);
+    let q = FakeQmd::default();
+    assert_eq!(cli_with(&w, &q, &[]).code, 3);
+    assert_eq!(checkout_map(&w).records.len(), 1);
+    // The hook ledger becomes unreadable.
+    fs::write(w.root.join("loamhome/loam.sqlite3"), "not a database").unwrap();
+    let r = cli_with(&w, &q, &[]);
+    assert_eq!(r.code, 3, "{}{}", r.out, r.err);
+    assert!(r.out.contains("code_ledger_unreadable"), "{}", r.out);
+    assert!(r.out.contains(": candidate"), "{}", r.out);
+    assert_eq!(checkout_map(&w).records.len(), 1);
+    assert!(!w.root.join("clones").join(hub_a_collection()).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn candidate_whose_directory_is_unavailable_this_run_is_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::new();
+    cli_config(&w, &[ORG_SRC]);
+    cli_forge(&w, &[(42, "hub-a")]);
+    let mine = hub_checkout(&w, "work/hub-a", HUB_A_URL);
+    seed_ledger(&w, &[&mine]);
+    let q = FakeQmd::default();
+    assert_eq!(cli_with(&w, &q, &[]).code, 3);
+    assert_eq!(checkout_map(&w).records.len(), 1);
+    // The checkout's parent becomes unreadable (an offline mount, say).
+    let parent = w.root.join("home/work");
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::metadata(&mine).is_ok() {
+        // Running as root: permissions cannot make it unavailable.
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let r = cli_with(&w, &q, &[]);
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(r.code, 3, "{}{}", r.out, r.err);
+    assert_eq!(checkout_map(&w).records.len(), 1);
+    assert!(!w.root.join("clones").join(hub_a_collection()).exists());
+    // Readable again and still matching: still a candidate.
+    assert_eq!(cli_with(&w, &q, &[]).code, 3);
+    assert_eq!(checkout_map(&w).records.len(), 1);
+}
+
+// ----------------------------------------------------------------- end T3

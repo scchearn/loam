@@ -1205,3 +1205,251 @@ mod engagement {
         }
     }
 }
+
+// ---- hub checkout candidates (hub-adopt-in-place T7) ------------------------
+mod hub_checkout {
+    use super::{body_of, installation, json_path, run_hook_full, temp_root};
+    use loam::hub_check::Tier;
+    use loam::hub_sync::checkouts::{
+        AdoptedBy, Checkouts, ListedHub, MatchKind, Record, RecordState,
+    };
+    use loam::hub_sync::clones::canonical_path;
+    use loam::hub_sync::registry::{collection_name, Entry, Registry, State};
+    use loam::hub_sync::repo_key::canonicalize;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    const CURSOR: &str = r#"{"id":"cursor","key":"additional_context"}"#;
+    const URL: &str = "https://github.com/acme/hub";
+
+    fn tilde(rel: &str) -> String {
+        rel.split('/')
+            .fold(PathBuf::from("~"), |p, s| p.join(s))
+            .display()
+            .to_string()
+    }
+
+    /// `HOME` is `<root>/home`; the user's working copy of a hub repo (a loam)
+    /// sits at `~/work/acme-hub`; the config dir and the git log sit outside
+    /// `HOME` so a snapshot of `HOME` sees only what the session touched.
+    struct Machine {
+        root: PathBuf,
+        home: PathBuf,
+        config: PathBuf,
+        checkout: PathBuf,
+        global_root: PathBuf,
+        skills_root: PathBuf,
+    }
+
+    impl Drop for Machine {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+            let _ = fs::remove_dir_all(&self.global_root);
+        }
+    }
+
+    impl Machine {
+        fn new(label: &str) -> Machine {
+            let root = fs::canonicalize(temp_root(label)).unwrap();
+            let (global_root, skills_root) = installation(&format!("{label}-install"));
+            let home = root.join("home");
+            let config = root.join("config");
+            fs::create_dir_all(config.join("hubs")).unwrap();
+            let checkout = home.join("work/acme-hub");
+            fs::create_dir_all(checkout.join(".git")).unwrap();
+            fs::create_dir_all(checkout.join("wiki")).unwrap();
+            fs::write(checkout.join("wiki/index.md"), "# Index\n").unwrap();
+            fs::write(
+                checkout.join(".git/config"),
+                "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = git@github.com:acme/hub.git\n",
+            )
+            .unwrap();
+            Machine {
+                root,
+                home,
+                config,
+                checkout,
+                global_root,
+                skills_root,
+            }
+        }
+
+        fn collection() -> String {
+            collection_name("github:github.com:r_hub1")
+        }
+
+        /// Writes `hub-checkouts.json` listing the hub; `adopted` also binds
+        /// the checkout (adopted record + live registry entry pointing here).
+        fn write_hub_files(&self, adopted: bool) {
+            let mut checkouts = Checkouts::default();
+            checkouts.listed.insert(
+                Machine::collection(),
+                ListedHub {
+                    key: canonicalize(URL).unwrap(),
+                    tier: Tier::Org,
+                    forge_repo_id: "github:github.com:r_hub1".to_owned(),
+                    sources: vec!["acme-gh".to_owned()],
+                    clone_url: format!("{URL}.git"),
+                },
+            );
+            if adopted {
+                checkouts.records.push(Record {
+                    state: RecordState::Adopted,
+                    path: canonical_path(&self.checkout),
+                    collection: Machine::collection(),
+                    key: canonicalize(URL).unwrap(),
+                    matched: MatchKind::Exact,
+                    adopted_by: AdoptedBy::Add,
+                    adopted_at: "2026-12-09T10:00:00+02:00".to_owned(),
+                    superseded_note_shown: false,
+                    clone_url: format!("{URL}.git"),
+                    landed_oid: String::new(),
+                });
+                let mut entry = Entry::new(
+                    "acme-gh",
+                    "github:github.com:r_hub1",
+                    "",
+                    Tier::Org,
+                    &self.checkout,
+                )
+                .unwrap();
+                entry.state = State::Live;
+                let mut registry = Registry::default();
+                registry.upsert(entry).unwrap();
+                fs::write(self.config.join("hubs/registry.json"), registry.render()).unwrap();
+            }
+            fs::write(
+                self.config.join("hubs/hub-checkouts.json"),
+                checkouts.render(),
+            )
+            .unwrap();
+        }
+
+        fn session(&self, path_env: Option<&str>) -> String {
+            let stdin = format!(r#"{{"cwd":"{}"}}"#, json_path(&self.checkout));
+            let home = self.home.to_string_lossy().into_owned();
+            let mut env = vec![("HOME", home.as_str()), ("USERPROFILE", home.as_str())];
+            if let Some(path) = path_env {
+                env.push(("PATH", path));
+            }
+            let run = run_hook_full(
+                "cursor",
+                stdin.as_bytes(),
+                &self.global_root,
+                &self.skills_root,
+                Some(&self.config),
+                &env,
+            );
+            assert_eq!(run.status, 0, "{}", run.stderr);
+            body_of(&loam::json::parse(CURSOR).unwrap(), &run.stdout)
+        }
+    }
+
+    /// Every file under `root` with its bytes.
+    fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    out.insert(path.clone(), Vec::new());
+                    walk(&path, out);
+                } else {
+                    out.insert(path.clone(), fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(root, &mut out);
+        out
+    }
+
+    /// A `git` first on `PATH` that logs its cwd and argv, then runs the real
+    /// one. Unix only (Windows never resolves a script shim for `git`).
+    #[cfg(unix)]
+    fn git_recorder(machine: &Machine) -> (String, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = machine.root.join("gitrec");
+        fs::create_dir_all(&dir).unwrap();
+        let log = machine.root.join("git-calls.log");
+        let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|d| d.join("git"))
+            .find(|p| p.is_file());
+        let exec = real
+            .map(|r| format!("exec '{}' \"$@\"\n", r.display()))
+            .unwrap_or_default();
+        fs::write(
+            dir.join("git"),
+            format!(
+                "#!/bin/sh\nprintf '%s\\t%s\\n' \"$(pwd -P)\" \"$*\" >> '{}'\n{exec}",
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(dir.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(dir).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        (path.to_string_lossy().into_owned(), log)
+    }
+
+    #[test]
+    fn a_hub_checkout_is_proposed_without_extra_git_or_writes_then_bound_after_adoption() {
+        let machine = Machine::new("hub-checkout-propose");
+        #[cfg(unix)]
+        let (path_env, log) = git_recorder(&machine);
+        #[cfg(unix)]
+        let path_env = Some(path_env.as_str());
+        #[cfg(not(unix))]
+        let path_env: Option<&str> = None;
+
+        // Baseline: the same loam with no hub files at all.
+        let bare = machine.session(path_env);
+        assert!(!bare.contains("Possible hub checkout"), "{bare}");
+        #[cfg(unix)]
+        let bare_calls = fs::read_to_string(&log).unwrap_or_default();
+        #[cfg(unix)]
+        assert!(!bare_calls.is_empty(), "the recorder saw no git call");
+        #[cfg(unix)]
+        let _ = fs::remove_file(&log);
+
+        machine.write_hub_files(false);
+        let before_home = snapshot(&machine.home);
+        let before_config = snapshot(&machine.config);
+        let proposed = machine.session(path_env);
+        let shown = tilde("work/acme-hub");
+        // The command carries the full path, quoted for the platform.
+        let full = canonical_path(&machine.checkout);
+        let quoted = if cfg!(windows) {
+            format!("'{}'", full.replace('\'', "''"))
+        } else {
+            format!("'{}'", full.replace('\'', "'\\''"))
+        };
+        let line = format!(
+            "Possible hub checkout: {shown} is a working copy of {} (org hub); ask the user, then run <native-runtime-command> hub checkout add {quoted}",
+            Machine::collection()
+        );
+        assert_eq!(proposed.matches(&line).count(), 1, "{proposed}");
+        assert!(!proposed.contains("Hub tier:"), "{proposed}");
+        assert_eq!(snapshot(&machine.home), before_home, "SessionStart wrote");
+        assert_eq!(
+            snapshot(&machine.config),
+            before_config,
+            "SessionStart wrote the config dir"
+        );
+        #[cfg(unix)]
+        {
+            let calls = fs::read_to_string(&log).unwrap_or_default();
+            assert_eq!(
+                calls, bare_calls,
+                "hub checkout detection changed the git calls"
+            );
+        }
+
+        machine.write_hub_files(true);
+        let bound = machine.session(path_env);
+        assert_eq!(bound.matches("Hub tier: org — ").count(), 1, "{bound}");
+        assert!(!bound.contains("Possible hub checkout"), "{bound}");
+    }
+}

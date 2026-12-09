@@ -1,6 +1,13 @@
 //! `loam hub sync`: argument parsing, the run order under the sync lock and
 //! the redacted report.
 //!
+//! Hub checkouts: after listing, a real run rewrites `hub-checkouts.json`'s
+//! `listed` hubs (only when every listing succeeded) and records hook-ledger
+//! workspaces (loam workspaces included) whose remotes match exactly one
+//! listed hub as candidates, before the engine runs; a hub with a waiting
+//! candidate and no entry is not cloned (`candidate`). A dry run computes
+//! the same in memory and writes nothing.
+//!
 //! Run order, all under one [`SyncLock`]: the 1.3.x migration
 //! (`engagement::migrate`, when the clone map is readable), list every
 //! source, engine sync,
@@ -23,7 +30,8 @@
 //! | 0    | ok (a missing qmd degrades the run but still exits 0)         |
 //! | 1    | usage (incl. a bare `--accept`), config or registry error     |
 //! | 2    | a source or a hub was unreachable (listing, clone or fetch)   |
-//! | 3    | held, pending or diverged hub: awaiting the user             |
+//! | 3    | held, pending or diverged hub, or a hub waiting on a candidate |
+//! |      | checkout (`candidate`): awaiting the user                     |
 //! | 4    | index partial: a qmd step failed (qmd present)                |
 //! | 5    | revocation cap tripped: `--accept-revocations <source>` needed |
 //! | 6    | another sync holds the lock                                   |
@@ -36,6 +44,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
+use super::checkouts::{self, Checkouts};
 use super::clones::{self, CloneMap};
 use super::config::{self, Role, Source};
 use super::engagement::{self, CodeReport};
@@ -291,6 +300,10 @@ struct Outputs<'a> {
     inert_sources: &'a [String],
     /// `(collection, oid)` of the holds `--accept` is taking.
     taking: &'a [(String, String)],
+    /// Candidate checkout paths by collection (hint lines; redacted).
+    candidates: &'a BTreeMap<String, Vec<String>>,
+    /// Ledger checkouts matching more than one listed hub (redacted notes).
+    ambiguous: &'a [String],
     dry_run: bool,
 }
 
@@ -515,6 +528,21 @@ fn build(o: &Outputs<'_>, verbose: bool) -> View {
                 };
                 covered_holds.insert(x.repo.clone());
             }
+            "candidate" => {
+                let paths: Vec<String> = o
+                    .candidates
+                    .get(&collection)
+                    .into_iter()
+                    .flatten()
+                    .map(|p| red.hide(&format!("path:{p}"), p))
+                    .collect();
+                if !paths.is_empty() {
+                    row.hint = format!(
+                        "not cloned: confirm your checkout with loam hub checkout add {}",
+                        paths.join(" | ")
+                    );
+                }
+            }
             "accept_refused" => {
                 if let Some(e) = by_id.get(x.repo.as_str()) {
                     row.held_oid = e.held_oid.clone();
@@ -680,6 +708,13 @@ fn build(o: &Outputs<'_>, verbose: bool) -> View {
             ));
         }
     }
+    for p in o.ambiguous {
+        let path = red.hide(&format!("path:{p}"), p);
+        notes.push(format!(
+            "hub_candidate_ambiguous {path}: its remotes match more than one listed hub; \
+             bind it with loam hub checkout add --hub <collection>"
+        ));
+    }
     for p in &o.migration.tmp_failed {
         let path = red.hide(&format!("path:{p}"), p);
         notes.push(format!("code_tmp_remove_failed {path}"));
@@ -734,10 +769,17 @@ fn exit_reasons(o: &Outputs<'_>) -> Vec<&'static str> {
         .entries
         .iter()
         .any(|e| matches!(e.state, State::Held | State::Pending | State::Diverged))
-        || o.report
-            .outcomes
-            .iter()
-            .any(|x| matches!(x.status, "held" | "diverged" | "accept_refused"));
+        || o.report.outcomes.iter().any(|x| {
+            matches!(
+                x.status,
+                "held"
+                    | "diverged"
+                    | "accept_refused"
+                    | "candidate"
+                    | "symlink_in_update"
+                    | "lfs_in_update"
+            )
+        });
     if awaiting {
         reasons.push("awaiting_user");
     }
@@ -1027,6 +1069,196 @@ fn to_text(v: &View) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Hub checkouts: listed keys and ledger candidates
+// ---------------------------------------------------------------------------
+
+/// Every listed hub as this pass's listings give it, keyed by collection.
+/// A hub whose clone URL has no repo key, or whose data the map's own parser
+/// would refuse, is left out (it can never be proposed).
+fn listed_hubs(listings: &[SourceListing]) -> BTreeMap<String, checkouts::ListedHub> {
+    let mut out: BTreeMap<String, checkouts::ListedHub> = BTreeMap::new();
+    for l in listings {
+        if l.source.role == Role::ClientCode {
+            continue;
+        }
+        let Ok(listing) = &l.listing else { continue };
+        for repo in &listing.repos {
+            let collection = registry::collection_name(&repo.forge_repo_id);
+            if let Some(hub) = out.get_mut(&collection) {
+                if !hub.sources.contains(&l.source.id) {
+                    hub.sources.push(l.source.id.clone());
+                }
+                if breadth(l.source.tier) < breadth(hub.tier) {
+                    hub.tier = l.source.tier;
+                }
+                continue;
+            }
+            let Ok(key) = super::repo_key::canonicalize(&repo.clone_url) else {
+                continue;
+            };
+            out.insert(
+                collection,
+                checkouts::ListedHub {
+                    key,
+                    tier: l.source.tier,
+                    forge_repo_id: repo.forge_repo_id.clone(),
+                    sources: vec![l.source.id.clone()],
+                    clone_url: repo.clone_url.clone(),
+                },
+            );
+        }
+    }
+    out.retain(|collection, hub| {
+        let mut one = Checkouts::default();
+        one.set_listed(collection, hub.clone());
+        Checkouts::parse(&one.render()).is_ok()
+    });
+    out
+}
+
+/// Rewrites `listed` from this pass's listings. With any listing failed the
+/// set is incomplete: hubs it did see are refreshed, none is dropped.
+fn refresh_listed(map: &mut Checkouts, listings: &[SourceListing]) {
+    let hubs = listed_hubs(listings);
+    if listings.iter().all(|l| l.listing.is_ok()) {
+        map.retain_listed(&hubs.keys().cloned().collect());
+    }
+    for (collection, hub) in hubs {
+        map.set_listed(&collection, hub);
+    }
+}
+
+/// Records each hook-ledger work tree whose remotes match exactly one listed
+/// hub as that hub's candidate checkout (never adopted here) and forgets
+/// candidates that no longer match. Loam workspaces are included: hubs have
+/// wikis. Paths `hub checkout add` refuses (the clone root, the config dir,
+/// a `hub.synced_roots` folder) and paths inside or containing any registry
+/// entry path are skipped.
+///
+/// Every recorded candidate is examined again along with the ledger. One is
+/// forgotten only when it was examined and is no longer a work tree, is
+/// refused, or no longer matches exactly one hub; one whose directory or git
+/// config is merely unreadable this run is kept. With the ledger unreadable
+/// (`ledger` is `None`) nothing is forgotten, so a waiting hub keeps waiting.
+/// Returns the canonical paths that matched more than one listed hub
+/// (nothing is recorded for them).
+fn candidate_pass(
+    map: &mut Checkouts,
+    registry: &Registry,
+    clone_root: &std::path::Path,
+    synced: &[std::path::PathBuf],
+    ledger: Option<&[std::path::PathBuf]>,
+) -> Vec<String> {
+    use super::checkout_cli::{overlaps, protected_reason};
+    use std::path::{Path, PathBuf};
+    let mut keep: BTreeSet<String> = BTreeSet::new();
+    let mut ambiguous: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let listed: Vec<(String, checkouts::ListedHub)> = map
+        .listed
+        .iter()
+        .map(|(c, h)| (c.clone(), h.clone()))
+        .collect();
+    let keys: Vec<super::repo_key::RepoKey> = listed
+        .iter()
+        .map(|(_, h)| h.key.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let config_root = crate::provisioning::configured_config_root();
+    let recorded: Vec<PathBuf> = map
+        .records
+        .iter()
+        .filter(|r| r.state == checkouts::RecordState::Candidate)
+        .map(|r| PathBuf::from(&r.path))
+        .collect();
+    for cwd in ledger.unwrap_or_default().iter().chain(&recorded) {
+        if keys.is_empty() {
+            break;
+        }
+        if !cwd.is_absolute() {
+            continue;
+        }
+        match cwd.metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            // Gone, or no longer a directory: examined, forgotten.
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            // Unavailable this run (permissions, an offline mount): kept.
+            Err(_) => {
+                keep.insert(clones::canonical_path(cwd));
+                continue;
+            }
+        }
+        let Some(top) = clones::toplevel(cwd) else {
+            continue;
+        };
+        let top = config::normalize(&top);
+        if protected_reason(
+            &[cwd.as_path(), top.as_path()],
+            clone_root,
+            config_root.as_deref(),
+            synced,
+        )
+        .is_some()
+            || registry
+                .entries
+                .iter()
+                .any(|e| overlaps(&top, Path::new(&e.path)))
+        {
+            continue;
+        }
+        let path = clones::canonical_path(&top);
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let Ok(remotes) = clones::remotes(&top) else {
+            // An unreadable git config: unavailable this run, kept.
+            keep.insert(path);
+            continue;
+        };
+        let matched = clones::match_remotes(&remotes, &keys);
+        let hits: Vec<(&String, &checkouts::ListedHub, checkouts::MatchKind)> = matched
+            .iter()
+            .flat_map(|(key, kind, _)| {
+                // `match_remotes` yields only exact or path-only matches.
+                let kind = match kind {
+                    clones::MatchKind::PathOnly => checkouts::MatchKind::PathOnly,
+                    _ => checkouts::MatchKind::Exact,
+                };
+                listed
+                    .iter()
+                    .filter(move |(_, h)| &h.key == key)
+                    .map(move |(c, h)| (c, h, kind))
+            })
+            .collect();
+        match hits.as_slice() {
+            [] => {}
+            [(collection, hub, kind)] => {
+                let outcome = map.set_candidate(
+                    Path::new(&path),
+                    collection,
+                    hub.key.clone(),
+                    *kind,
+                    &hub.clone_url,
+                );
+                if matches!(
+                    outcome,
+                    checkouts::CandidateOutcome::Recorded | checkouts::CandidateOutcome::Unchanged
+                ) {
+                    keep.insert(path);
+                }
+            }
+            _ => ambiguous.push(path),
+        }
+    }
+    if ledger.is_some() {
+        map.forget_candidates_not_in(&keep);
+    }
+    ambiguous
+}
+
+// ---------------------------------------------------------------------------
 // The run
 // ---------------------------------------------------------------------------
 
@@ -1215,10 +1447,39 @@ pub fn execute<R: ForgeRunner, Q: QmdRunner, W: Write, E: Write>(
     // The 1.3.x migration runs before anything else can save the registry,
     // so its `code_links` are read before the rewrite drops them and a
     // leftover `code/.tmp-*` is gone before prune looks for nested clones.
+    // Adopted checkouts are known before the migration, so no
+    // clone-root rule (a `code/.tmp-*` sweep) ever reaches one, even under
+    // a clone root. An unreadable checkout map skips the migration (it is
+    // retried next run) rather than guess.
+    let early_adopted = Checkouts::load(&hubs.join(checkouts::FILE_NAME))
+        .ok()
+        .map(|m| m.adopted_map());
+    // An adopted checkout at or under the clone root would sit where clone
+    // root rules (and an older runtime's managed update) apply: refuse the
+    // whole sync, writing nothing, until the clone root or the checkout
+    // moves. `hub checkout add` refuses the same overlap.
+    if let Some(adopted) = early_adopted.as_ref() {
+        let root = config::normalize(&clone_root);
+        if adopted
+            .values()
+            .any(|r| clones::is_within(std::path::Path::new(&r.path), &root))
+        {
+            return fail_recorded(
+                err,
+                recorded,
+                &at,
+                "hub_clone_root_contains_adopted",
+                "hub_clone_root_contains_adopted: the hub clone root contains an adopted hub checkout; move the clone root (hub.clone_root) or the checkout (hub checkout remove, then add it elsewhere), then sync again".to_owned(),
+            );
+        }
+    }
     let mut migration = engagement::Migration::default();
-    if let (Some(lock), Some(map)) = (lock.as_ref(), clone_map.as_mut()) {
+    if let (Some(lock), Some(map), Some(adopted)) =
+        (lock.as_ref(), clone_map.as_mut(), early_adopted.as_ref())
+    {
         match engagement::migrate(
             &clone_root,
+            adopted,
             lock,
             &mut registry,
             &registry_path,
@@ -1230,11 +1491,11 @@ pub fn execute<R: ForgeRunner, Q: QmdRunner, W: Write, E: Write>(
             Err(e) => return fail_recorded(err, recorded, &at, e.code(), e.to_string()),
         }
     }
-    let ledger = match engagement::ledger_cwds() {
-        Ok(l) => l,
+    let (ledger, ledger_read) = match engagement::ledger_cwds() {
+        Ok(l) => (l, true),
         Err(_) => {
             pre_notes.push("code_ledger_unreadable".to_owned());
-            Vec::new()
+            (Vec::new(), false)
         }
     };
     let inert_sources: Vec<String> = config
@@ -1251,10 +1512,89 @@ pub fn execute<R: ForgeRunner, Q: QmdRunner, W: Write, E: Write>(
     opts.accept_revocations = args.accept_revocations.clone();
     opts.prune = args.prune;
     opts.git = deps.git;
-    let env = Env {
+    // The hub checkout map: adopted checkouts and waiting candidates, read
+    // once per sync. A missing map is empty (today's behaviour); an
+    // unreadable or newer-schema one is treated as empty and never
+    // overwritten. Deletes stay clone-root guarded either way.
+    let checkouts_path = hubs.join(checkouts::FILE_NAME);
+    let mut ambiguous: Vec<String> = Vec::new();
+    let checkouts = match Checkouts::load(&checkouts_path) {
+        Ok(mut map) => {
+            let before = map.clone();
+            // Crash recovery: prune dropped an adopted hub's entry, then
+            // stopped before dropping its record.
+            map.drop_orphans(&registry);
+            // Listed keys and ledger candidates, before the engine runs, so
+            // the first sync that lists a hub already waits for the user.
+            refresh_listed(&mut map, &listings);
+            ambiguous = candidate_pass(
+                &mut map,
+                &registry,
+                &config::normalize(&clone_root),
+                &super::checkout_cli::synced_roots(&config),
+                ledger_read.then_some(ledger.as_slice()),
+            );
+            if map != before {
+                if let Some(lock) = lock.as_ref() {
+                    if let Err(e) = map.save(lock, &checkouts_path) {
+                        return fail_recorded(err, recorded, &at, e.code(), e.to_string());
+                    }
+                }
+            }
+            Some(map)
+        }
+        Err(e) => {
+            // Without the map, an adopted checkout cannot be told apart from
+            // a managed clone. Fail closed when any entry sits anywhere but
+            // its own managed directory: never git-update or sweep a path
+            // that may be the user's own working copy.
+            let root = config::normalize(&clone_root);
+            let foreign = registry.entries.iter().any(|en| {
+                !checkouts::same_path(std::path::Path::new(&en.path), &root.join(&en.collection))
+            });
+            if foreign {
+                return fail_recorded(
+                    err,
+                    recorded,
+                    &at,
+                    "hub_checkouts_unreadable",
+                    format!(
+                        "{} is unreadable ({}) and a hub entry is outside its managed directory; fix or restore the file, then sync again",
+                        checkouts::FILE_NAME,
+                        e.code()
+                    ),
+                );
+            }
+            pre_notes.push(format!("hub_checkouts_unreadable {}", e.code()));
+            None
+        }
+    };
+    let mut env = Env {
         clone_root,
         registry_path: registry_path.clone(),
+        adopted: checkouts
+            .as_ref()
+            .map(Checkouts::adopted_map)
+            .unwrap_or_default(),
+        candidates: checkouts
+            .as_ref()
+            .map(Checkouts::candidate_collections)
+            .unwrap_or_default(),
     };
+    let candidate_paths: BTreeMap<String, Vec<String>> = checkouts
+        .as_ref()
+        .map(|map| {
+            let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for r in &map.records {
+                if r.state == checkouts::RecordState::Candidate {
+                    out.entry(r.collection.clone())
+                        .or_default()
+                        .push(r.path.clone());
+                }
+            }
+            out
+        })
+        .unwrap_or_default();
     let lock_ref = lock.as_ref();
 
     let report = match engine::sync(
@@ -1269,6 +1609,13 @@ pub fn execute<R: ForgeRunner, Q: QmdRunner, W: Write, E: Write>(
         Ok(r) => r,
         Err(e) => return fail_recorded(err, recorded, &at, engine_code(&e), e.to_string()),
     };
+    // The engine records each adopted checkout's landed commit; the
+    // engagement pass reads markers there, so pick those up.
+    if checkouts.is_some() && lock_ref.is_some() {
+        if let Ok(map) = Checkouts::load(&checkouts_path) {
+            env.adopted = map.adopted_map();
+        }
+    }
     let mut code = match engagement::sync_code(&env, lock_ref, &registry, &listings, &opts) {
         Ok(r) => r,
         Err(e) => return fail_recorded(err, recorded, &at, engine_code(&e), e.to_string()),
@@ -1357,6 +1704,8 @@ pub fn execute<R: ForgeRunner, Q: QmdRunner, W: Write, E: Write>(
         migration: &migration,
         inert_sources: &inert_sources,
         taking: &taking,
+        candidates: &candidate_paths,
+        ambiguous: &ambiguous,
         dry_run: args.dry_run,
     };
     let reasons = exit_reasons(&outputs);

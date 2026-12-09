@@ -107,6 +107,12 @@ pub(crate) fn aggregate(workspace: &Path, fast: bool) -> String {
         .and_then(|hub| hub.code_repos.as_ref())
         .map(|repos| format!(",\"code_repos\":{}", repos.to_json()))
         .unwrap_or_default();
+    // Only an unbound loam can be a hub checkout waiting to be adopted.
+    let hub_candidate_json = if hub.is_none() {
+        hub_checkout_candidate(workspace)
+    } else {
+        String::new()
+    };
     let latest_json = latest_checkpoint.unwrap_or_else(|| "null".to_owned());
     let recent_json = format!("[{}]", recent_checkpoints.join(","));
     let git_json = git_status
@@ -123,7 +129,7 @@ pub(crate) fn aggregate(workspace: &Path, fast: bool) -> String {
         .unwrap_or_default();
 
     format!(
-        "{{\"version\":\"{}\",\"wiki_root\":\"{}\",\"exists\":true,\"has_schema\":{},\"has_index\":{},\"has_log\":{},\"has_overview\":{},\"qmd_ready\":{},\"hcom_ready\":{},\"collection\":\"{}\"{}{},\"metadata_status\":\"{}\",\"metadata_path\":\"{}\",\"latest_checkpoint\":{},\"recent_checkpoints\":{},\"checkpoint_count\":{},\"git_status\":{},\"drift_count\":{},\"seals\":{},\"hints\":{}}}",
+        "{{\"version\":\"{}\",\"wiki_root\":\"{}\",\"exists\":true,\"has_schema\":{},\"has_index\":{},\"has_log\":{},\"has_overview\":{},\"qmd_ready\":{},\"hcom_ready\":{},\"collection\":\"{}\"{}{}{},\"metadata_status\":\"{}\",\"metadata_path\":\"{}\",\"latest_checkpoint\":{},\"recent_checkpoints\":{},\"checkpoint_count\":{},\"git_status\":{},\"drift_count\":{},\"seals\":{},\"hints\":{}}}",
         runtime_version(),
         json_escape(&wiki_root.display().to_string()),
         has_schema,
@@ -135,6 +141,7 @@ pub(crate) fn aggregate(workspace: &Path, fast: bool) -> String {
         json_escape(&collection),
         hub_tier_json,
         code_repos_json,
+        hub_candidate_json,
         json_escape(&metadata.status),
         metadata_path,
         latest_json,
@@ -306,6 +313,125 @@ fn code_repos(
         })
         .collect();
     Some(Value::Array(repos))
+}
+
+/// `,"hub_candidate":{…}` or `,"hub_candidate_ambiguous":{…}` when the
+/// workspace's work tree is the user's own, unbound working copy of a listed
+/// hub: its remotes are matched against every `listed` key the way
+/// `hub checkout add` matches them (exact matches win over path-only ones),
+/// then hubs that already have an adopted checkout are dropped. A path `add`
+/// refuses (the clone root, the config dir, a `hub.synced_roots` folder, a
+/// registry entry's tree) proposes nothing. Reads `hub-checkouts.json`
+/// (lock-free), the config and the registry, stats up to the toplevel and
+/// reads its git config file. Runs no subprocess and writes nothing;
+/// anything unreadable proposes nothing.
+fn hub_checkout_candidate(workspace: &Path) -> String {
+    use crate::hub_sync::checkout_cli::{overlaps, protected_reason, synced_roots};
+    use crate::hub_sync::checkouts::Checkouts;
+    use crate::hub_sync::{clones, config, registry};
+    use crate::json::Value;
+    let Ok(checkouts) = Checkouts::default_path().and_then(|path| Checkouts::load(&path)) else {
+        return String::new();
+    };
+    if checkouts
+        .listed
+        .keys()
+        .all(|collection| checkouts.adopted_for(collection).is_some())
+    {
+        return String::new();
+    }
+    let Some(toplevel) = clones::toplevel(workspace) else {
+        return String::new();
+    };
+    // Adopted for some hub (the registry did not bind it): never re-proposed.
+    if checkouts.is_adopted_path(&toplevel) {
+        return String::new();
+    }
+    // The paths `hub checkout add` refuses are never proposed.
+    let Ok(hub_config) = config::load() else {
+        return String::new();
+    };
+    let Ok(clone_root) =
+        config::resolve_clone_root(&hub_config, &config::CloneRootEnv::from_process())
+    else {
+        return String::new();
+    };
+    let config_root = crate::provisioning::configured_config_root();
+    if protected_reason(
+        &[workspace, toplevel.as_path()],
+        &clone_root,
+        config_root.as_deref(),
+        &synced_roots(&hub_config),
+    )
+    .is_some()
+    {
+        return String::new();
+    }
+    let Ok(entries) = registry::hubs_dir()
+        .map_err(|_| ())
+        .and_then(|hubs| registry::Registry::load(&hubs.join("registry.json")).map_err(|_| ()))
+    else {
+        return String::new();
+    };
+    if entries
+        .entries
+        .iter()
+        .any(|e| overlaps(&toplevel, Path::new(&e.path)))
+    {
+        return String::new();
+    }
+    let Ok(remotes) = clones::remotes(&toplevel) else {
+        return String::new();
+    };
+    let mut keys = Vec::new();
+    for hub in checkouts.listed.values() {
+        if !keys.contains(&hub.key) {
+            keys.push(hub.key.clone());
+        }
+    }
+    // Every listed hub first (as `add` and sync match), then drop the
+    // adopted ones: an exact match on an adopted hub hides a path-only one.
+    let mut matched: Vec<(&str, &'static str, &'static str, bool)> = Vec::new();
+    for (key, kind, _) in clones::match_remotes(&remotes, &keys) {
+        for (collection, hub) in checkouts.listed.iter().filter(|(_, hub)| hub.key == key) {
+            let adopted = checkouts.adopted_for(collection).is_some();
+            matched.push((collection.as_str(), hub.tier.name(), kind.name(), adopted));
+        }
+    }
+    let open: Vec<(&str, &str, &str)> = matched
+        .iter()
+        .filter(|(_, _, _, adopted)| !adopted)
+        .map(|(c, t, k, _)| (*c, *t, *k))
+        .collect();
+    let text = |value: &str| Value::String(value.to_owned());
+    let path = clones::canonical_path(&toplevel);
+    match (matched.len(), open.as_slice()) {
+        (_, []) => String::new(),
+        (1, [(collection, tier, kind)]) => {
+            let value = Value::Object(vec![
+                ("collection".to_owned(), text(collection)),
+                ("tier".to_owned(), text(tier)),
+                ("match".to_owned(), text(kind)),
+                ("path".to_owned(), text(&path)),
+            ]);
+            format!(",\"hub_candidate\":{}", value.to_json())
+        }
+        // Several hubs match (adopted ones included): `add` and sync call
+        // this ambiguous, so the proposal does too.
+        _ => {
+            let mut collections: Vec<&str> = open.iter().map(|(c, _, _)| *c).collect();
+            collections.sort_unstable();
+            collections.dedup();
+            let value = Value::Object(vec![
+                (
+                    "collections".to_owned(),
+                    Value::Array(collections.into_iter().map(text).collect()),
+                ),
+                ("path".to_owned(), text(&path)),
+            ]);
+            format!(",\"hub_candidate_ambiguous\":{}", value.to_json())
+        }
+    }
 }
 
 /// What the clone map says about a session outside any loam.

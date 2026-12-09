@@ -708,36 +708,6 @@ pub(crate) fn is_inside(path: &Path, root: &Path) -> bool {
     p.len() >= r.len() && p[..r.len()] == r[..]
 }
 
-/// Syncthing has no recognizable path marker; list its folders in
-/// `hub.synced_roots`.
-fn synced_default(component: &str) -> Option<&'static str> {
-    let c = component.to_lowercase();
-    let hit =
-        |s: &str| c == s || c.starts_with(&format!("{s} -")) || c.starts_with(&format!("{s}-"));
-    if hit("nextcloud") {
-        Some("Nextcloud")
-    } else if hit("onedrive") {
-        Some("OneDrive")
-    } else if hit("dropbox") {
-        Some("Dropbox")
-    } else if c == "box" || c == "box sync" {
-        Some("Box")
-    } else if c == "cloudstorage" {
-        // macOS File Provider root: Google Drive, OneDrive, Dropbox, Box.
-        Some("CloudStorage")
-    } else if c == "icloud drive"
-        || c == "iclouddrive"
-        || c == "mobile documents"
-        || c == "com~apple~clouddocs"
-    {
-        Some("iCloud Drive")
-    } else if c == "google drive" || c == "googledrive" || c.starts_with("googledrive-") {
-        Some("Google Drive")
-    } else {
-        None
-    }
-}
-
 /// Resolves the clone root and enforces the placement rules.
 pub fn resolve_clone_root(
     config: &HubConfig,
@@ -795,15 +765,6 @@ pub fn resolve_clone_root(
             return Err(CloneRootError::InsideSyncedFolder(
                 "the clone root is inside a folder listed in `hub.synced_roots`".to_owned(),
             ));
-        }
-    }
-    for candidate in [&root, &resolved] {
-        for component in candidate.components() {
-            if let Some(name) = synced_default(&component.as_os_str().to_string_lossy()) {
-                return Err(CloneRootError::InsideSyncedFolder(format!(
-                    "the clone root is inside a {name} folder"
-                )));
-            }
         }
     }
     for ancestor in resolved.ancestors() {
@@ -1185,7 +1146,7 @@ mod tests {
     }
 
     #[test]
-    fn user_listed_and_default_synced_folders_are_refused() {
+    fn only_user_listed_synced_folders_are_refused() {
         let s = Scratch::new("sync");
         let mut cfg = HubConfig::default();
         let shared = s.0.join("shared");
@@ -1198,33 +1159,14 @@ mod tests {
             "hub_clone_root_inside_synced_folder"
         );
         cfg.synced_roots.clear();
-        for name in [
-            "Nextcloud",
-            "nextcloud-work",
-            "OneDrive",
-            "OneDrive - Acme",
-            "Dropbox",
-            "iCloud Drive",
-            "Mobile Documents",
-            "Google Drive",
-            "GoogleDrive-me@x.com",
-        ] {
+        // Folder names alone never refuse; only `hub.synced_roots` does.
+        for name in ["Nextcloud", "OneDrive - X", "Dropbox", "iCloud Drive"] {
             cfg.clone_root = Some(s.0.join(name).join("hubs").to_string_lossy().into_owned());
-            assert_eq!(
-                resolve_clone_root(&cfg, &CloneRootEnv::default())
-                    .unwrap_err()
-                    .code(),
-                "hub_clone_root_inside_synced_folder",
+            assert!(
+                resolve_clone_root(&cfg, &CloneRootEnv::default()).is_ok(),
                 "{name}"
             );
         }
-        cfg.clone_root = Some(
-            s.0.join("Nextcloudy")
-                .join("hubs")
-                .to_string_lossy()
-                .into_owned(),
-        );
-        assert!(resolve_clone_root(&cfg, &CloneRootEnv::default()).is_ok());
     }
 
     #[test]
@@ -1368,31 +1310,6 @@ mod tests {
                 .code(),
             "hub_clone_root_inside_git_work_tree"
         );
-    }
-
-    #[test]
-    fn more_synced_folder_markers_are_refused() {
-        let s = Scratch::new("more");
-        for parts in [
-            vec!["Library", "CloudStorage", "GoogleDrive-me", "hubs"],
-            vec!["Library", "Mobile Documents", "com~apple~CloudDocs", "hubs"],
-            vec!["com~apple~CloudDocs", "hubs"],
-            vec!["Box", "hubs"],
-            vec!["Box Sync", "hubs"],
-        ] {
-            let root: PathBuf = parts.iter().fold(s.0.clone(), |p, c| p.join(c));
-            let cfg = HubConfig {
-                clone_root: Some(root.to_string_lossy().into_owned()),
-                ..HubConfig::default()
-            };
-            assert_eq!(
-                resolve_clone_root(&cfg, &CloneRootEnv::default())
-                    .unwrap_err()
-                    .code(),
-                "hub_clone_root_inside_synced_folder",
-                "{parts:?}"
-            );
-        }
     }
 
     #[test]
