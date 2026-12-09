@@ -181,7 +181,7 @@ Run `loam hub check` on a schedule (for example daily) from a machine or pipelin
 
 ## Sync
 
-`loam hub sync` gives a person exactly the hubs their forge accounts can read: it lists each configured source (`hub.sources` in `config.json`), clones or fast-forwards the hubs, registers and indexes them under opaque names, and revokes honestly when access ends. It never runs at session start and never writes into a clone's working tree. It never clones, fetches, writes or deletes client code repos (see [Client code repos](#client-code-repos)).
+`loam hub sync` gives a person exactly the hubs their forge accounts can read: it lists each configured source (`hub.sources` in `config.json`; see [Configuring sources](#configuring-sources)), clones or fast-forwards the hubs, registers and indexes them under opaque names, and revokes honestly when access ends. It never runs at session start and never writes into a clone's working tree. It never clones, fetches, writes or deletes client code repos (see [Client code repos](#client-code-repos)).
 
 ```
 <native-runtime-command> hub sync [--dry-run] [--accept <collection-or-repo-id>@<full-oid>]... [--accept-revocations <source>]... [--prune] [--verbose] [--json]
@@ -198,6 +198,42 @@ Run order under one lock (`<config dir>/hubs/sync.lock`): the one-time 1.3.x mig
 Exit codes. When several reasons apply the exit is the first of `2`, `5`, `3`, `4` in that order (`--json` `exit_reasons` lists every reason that applied): `0` ok; `1` usage (a bare `--accept` included), config or registry error; `2` a source or hub was unreachable (listing, clone or fetch); `3` something awaits you (held, pending, diverged, or a hub checkout `candidate`); `4` index partial (a qmd step failed); `5` revocation cap tripped; `6` another sync holds the lock.
 
 Redaction: hubs that are not org-tier, client code links, local code clone paths, client repo names in kept-clone paths, restricted source ids, and every account and host print as `<restricted:N>` unless `--verbose`; `--json` and `last-run.json` carry the same redaction. Tokens never appear. A kept-clone path keeps the clone root (it is your own path) and hides only the client repo's directory name. A failure after the lock is taken writes a minimal `last-run.json` (exit `1` and an error code).
+
+### Configuring sources
+
+A source tells sync where to list hubs: one forge org or project, read with one account. Sources live in `hub.sources` in the loam `config.json` (`~/.config/loam/config.json` on Linux), alongside the optional `hub.clone_root` and `hub.synced_roots`. Check a change with `hub sync --dry-run`; it reports the first invalid field and changes nothing.
+
+```json
+{
+  "hub": {
+    "sources": [
+      { "id": "acme-gh", "forge": "github", "scope": "acme", "account": "<gh login>",
+        "role": "ours", "match": "property:loam-hub=org", "tier": "org" },
+      { "id": "acme-ado", "forge": "azure-devops", "scope": "acme/Engagements", "account": "<az login>",
+        "role": "ours", "match": "marker", "tier": "engagement" }
+    ]
+  }
+}
+```
+
+| Field | Required | Value |
+|---|---|---|
+| `id` | yes | Your name for the source: letters, digits, `.`, `_` or `-`. |
+| `forge` | yes | `github` or `azure-devops`. (`gitlab` and `gitea` parse but cannot be listed yet.) |
+| `host` | no | Defaults to `github.com` or `dev.azure.com`. Set it for GitHub Enterprise. The `<org>.visualstudio.com` form is refused; use `dev.azure.com`. |
+| `scope` | yes | GitHub: `<org>`. Azure DevOps: `<org>` or `<org>/<project>`. |
+| `account` | yes | The login the forge CLI (`gh`, `az`) already holds. Never a token: a value that looks like one is refused. |
+| `role` | yes | `ours` for hubs. (`client-code` is a 1.3.x leftover: it still parses but sync ignores it.) |
+| `match` | yes | Which repos in the scope are hubs; see below. |
+| `tier` | yes | `org`, `engagement` or `restricted`: the tier every hub from this source gets. Use a separate source per tier. |
+| `engagement` | no | `<ours-source-id>/<repo-name>`; only for a 1.3.x `client-code` source. |
+
+`match` values:
+
+- `marker` (Azure DevOps only): repos with `.loam-hub.json` on their default branch.
+- `property:<name>=<value>` (GitHub only): repos whose custom property `<name>` has `<value>`.
+- `prefix:<text>`: repos whose name starts with `<text>`.
+- `property:<name>=<value>` is the GitHub choice because only org admins can set custom properties; `topic:<name>` is refused on GitHub, where members can set topics, and unsupported on Azure DevOps.
 
 ### Client code repos
 
@@ -227,6 +263,7 @@ An engagement hub's `.loam-hub.json` `code` array lists the engagement's code re
 <native-runtime-command> hub checkout list [--json] [--verbose]
 ```
 
+- First time on a machine: run `hub sync` (it records the listed hubs and waits on the checkout it found, exit `3`), then `hub checkout add <path>`, then `hub sync` again to index it. A `--dry-run` records nothing, so `add` after only a dry run refuses with `checkout_no_match`.
 - Detection only proposes. A session opened in an unbound checkout whose remote matches a listed hub shows `Possible hub checkout: <path> is a working copy of <collection> (<tier> hub); ask the user, then run <native-runtime-command> hub checkout add <path>` (an ambiguous match names the hubs and asks for `--hub <collection>`). While such a candidate waits, `hub sync` reports `candidate` (exit `3`) and does not clone that hub. Agents run `add` only after you agree.
 - `add` matches the checkout's remotes against the listed hubs, sets the hub live at that path with the source's tier (a `.loam-hub.json` tier in the checkout can only narrow it), and leaves any earlier managed clone untouched (a one-time `superseded_clone` note; delete it yourself when done). The next sync indexes it. Refusals, all before anything is written:
   - `checkout_path_refused`: the checkout is inside or contains the clone root, the loam config dir, a folder listed in `hub.synced_roots`, or another hub's tree; or its `wiki` is a symlink.
