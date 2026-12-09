@@ -1492,6 +1492,27 @@ pub fn execute<R: ForgeRunner, Q: QmdRunner, W: Write, E: Write>(
             Some(map)
         }
         Err(e) => {
+            // Without the map, an adopted checkout cannot be told apart from
+            // a managed clone. Fail closed when any entry sits anywhere but
+            // its own managed directory: never git-update or sweep a path
+            // that may be the user's own working copy.
+            let root = config::normalize(&clone_root);
+            let foreign = registry.entries.iter().any(|en| {
+                !checkouts::same_path(std::path::Path::new(&en.path), &root.join(&en.collection))
+            });
+            if foreign {
+                return fail_recorded(
+                    err,
+                    recorded,
+                    &at,
+                    "hub_checkouts_unreadable",
+                    format!(
+                        "{} is unreadable ({}) and a hub entry is outside its managed directory; fix or restore the file, then sync again",
+                        checkouts::FILE_NAME,
+                        e.code()
+                    ),
+                );
+            }
             pre_notes.push(format!("hub_checkouts_unreadable {}", e.code()));
             None
         }
