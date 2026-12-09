@@ -2,6 +2,7 @@
 // A hub is a shared, reviewed repository: automation must never commit into it.
 // A client code clone bound to (or proposed for) an engagement hub is skipped the same way:
 // its memory lives in the hub, and loam artifacts never land in a client repo.
+// An adopted hub checkout (the user's own working copy bound by `hub checkout add`) is a hub too.
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { configRoot } from './config-store.mjs';
@@ -75,10 +76,44 @@ export async function isEngagementClone(top, { env = process.env, platform = pro
   });
 }
 
-// A workspace is a hub when `.loam-hub.json` exists at its git repo root, or when that
-// root is a bound or candidate engagement clone in the clone map.
-// TODO(hub): also treat the workspace as a hub when the `hub.org` slot matches or a
-// sync-registry entry matches; those checks are not implemented yet and belong here only.
+// `<configRoot>/hubs/hub-checkouts.json`, written only by the native runtime under the sync lock.
+export function checkoutMapPath(env = process.env) {
+  const root = configRoot({ env });
+  return root ? join(root, 'hubs', 'hub-checkouts.json') : null;
+}
+
+const CHECKOUT_STATES = new Set(['candidate', 'adopted']);
+
+// True when `top` is (or sits inside) a user checkout `hub checkout add` adopted as a
+// hub's checkout. A candidate is not bound yet. A missing map (or no config root) means
+// none adopted. A map that cannot be read or parsed, carries an unknown schema, or holds
+// a malformed record or unknown state fails closed: every workspace counts as adopted.
+export async function isAdoptedCheckout(top, { env = process.env, platform = process.platform } = {}) {
+  const path = checkoutMapPath(env);
+  if (!path) return false;
+  let map;
+  try {
+    map = JSON.parse(await readFile(path, 'utf8'));
+  } catch (error) {
+    return error?.code !== 'ENOENT';
+  }
+  if (!map || typeof map !== 'object' || Array.isArray(map) || map.schema !== '1') return true;
+  if (map.records === undefined) return false;
+  if (!Array.isArray(map.records)) return true;
+  let real = top;
+  try { real = await realpath(top); } catch {}
+  const want = [pathParts(top, platform), pathParts(real, platform)];
+  return map.records.some((record) => {
+    if (!record || typeof record !== 'object' || !CHECKOUT_STATES.has(record.state) || typeof record.path !== 'string' || !record.path) return true;
+    if (record.state !== 'adopted') return false;
+    const root = pathParts(record.path, platform);
+    return want.some((parts) => within(parts, root));
+  });
+}
+
+// A workspace is a hub when `.loam-hub.json` exists at its git repo root, when that root
+// is a bound or candidate engagement clone in the clone map, or when it is an adopted
+// hub checkout in the checkout map.
 export async function isHubWorkspace(root, { env = process.env, platform = process.platform } = {}) {
   let top;
   try {
@@ -86,5 +121,5 @@ export async function isHubWorkspace(root, { env = process.env, platform = proce
     if (top === null) return false;
     if (await exists(join(top, HUB_MARKER))) return true;
   } catch { return false; }
-  return isEngagementClone(top, { env, platform });
+  return await isEngagementClone(top, { env, platform }) || isAdoptedCheckout(top, { env, platform });
 }
