@@ -1111,12 +1111,16 @@ mod tests {
         assert!(Checkouts::parse(&sha256).is_ok());
         // One record per path; one adopted record per collection.
         let mut dup = sample(base);
-        dup.records
-            .push(candidate(&format!("{base}/commercial"), &org()));
+        dup.records.push(candidate(
+            &Path::new(&base).join("commercial").to_string_lossy(),
+            &org(),
+        ));
         assert!(Checkouts::parse(&dup.render()).is_err());
         let mut two = sample(base);
-        two.records
-            .push(adopted(&format!("{base}/other"), &commercial()));
+        two.records.push(adopted(
+            &Path::new(&base).join("other").to_string_lossy(),
+            &commercial(),
+        ));
         assert!(Checkouts::parse(&two.render()).is_err());
     }
 
@@ -1146,7 +1150,10 @@ mod tests {
         assert!(!shown.contains(ORG_URL), "{shown}");
         assert!(shown.contains("<redacted>"), "{shown}");
         // Adopt refusals do not name it either.
-        let other = format!("{base}/other");
+        let other = Path::new(&base)
+            .join("other")
+            .to_string_lossy()
+            .into_owned();
         let e = map.adopt(adopted(&other, &commercial())).unwrap_err();
         assert!(!e.to_string().contains("acme@"), "{e}");
         assert!(!format!("{e:?}").contains("acme@"), "{e:?}");
@@ -1161,8 +1168,10 @@ mod tests {
         let s = Scratch::new("refuse");
         let base = s.0.join("work").to_string_lossy().into_owned();
         let mut map = sample(&base);
-        map.records
-            .push(adopted(&format!("{base}/other"), &commercial()));
+        map.records.push(adopted(
+            &Path::new(&base).join("other").to_string_lossy(),
+            &commercial(),
+        ));
         let path = s.0.join("hubs").join(FILE_NAME);
         let lock = SyncLock::acquire(&s.0.join("hubs"), now()).unwrap();
         assert!(matches!(
@@ -1224,12 +1233,17 @@ mod tests {
         );
         assert_eq!(
             adopted_set[&commercial()].path,
-            format!("{base}/commercial")
+            Path::new(&base)
+                .join("commercial")
+                .to_string_lossy()
+                .into_owned()
         );
         assert_eq!(map.candidate_collections(), BTreeSet::from([org()]));
         // A stray candidate for an adopted hub is not a waiting candidate.
-        map.records
-            .push(candidate(&format!("{base}/stray"), &commercial()));
+        map.records.push(candidate(
+            &Path::new(&base).join("stray").to_string_lossy(),
+            &commercial(),
+        ));
         assert_eq!(map.candidate_collections(), BTreeSet::from([org()]));
         assert!(Checkouts::default().adopted_map().is_empty());
         assert!(Checkouts::default().candidate_collections().is_empty());
@@ -1333,34 +1347,48 @@ mod tests {
 
         // The hub is adopted at another path.
         let e = map
-            .adopt(adopted(&format!("{base}/elsewhere"), &commercial()))
+            .adopt(adopted(
+                &Path::new(&base).join("elsewhere").to_string_lossy(),
+                &commercial(),
+            ))
             .unwrap_err();
         assert_eq!(e.code(), "checkout_hub_already_adopted");
         assert_eq!(
             e,
             AdoptError::HubAlreadyAdopted {
-                path: format!("{base}/commercial")
+                path: Path::new(&base)
+                    .join("commercial")
+                    .to_string_lossy()
+                    .into_owned()
             }
         );
         // The path is adopted for another hub.
-        let mut other = adopted(&format!("{base}/commercial"), &org());
+        let mut other = adopted(
+            &Path::new(&base).join("commercial").to_string_lossy(),
+            &org(),
+        );
         other.clone_url = ORG_URL.to_owned();
         let e = map.adopt(other).unwrap_err();
         assert_eq!(e.code(), "checkout_already_bound");
         // Not an adopted record, or one its parser rejects.
         let e = map
-            .adopt(candidate(&format!("{base}/x"), &org()))
+            .adopt(candidate(
+                &Path::new(&base).join("x").to_string_lossy(),
+                &org(),
+            ))
             .unwrap_err();
         assert_eq!(e.code(), "hub_checkouts_malformed");
-        let mut no_url = adopted(&format!("{base}/x"), &org());
+        let mut no_url = adopted(&Path::new(&base).join("x").to_string_lossy(), &org());
         no_url.clone_url.clear();
         assert!(matches!(map.adopt(no_url), Err(AdoptError::Invalid(_))));
         assert_eq!(map, before, "a refused adopt changes nothing");
 
         // Adopting a second checkout path of the org hub: its candidates go.
-        map.records
-            .push(candidate(&format!("{base}/org-two"), &org()));
-        let mut ok = adopted(&format!("{base}/org-hub"), &org());
+        map.records.push(candidate(
+            &Path::new(&base).join("org-two").to_string_lossy(),
+            &org(),
+        ));
+        let mut ok = adopted(&Path::new(&base).join("org-hub").to_string_lossy(), &org());
         ok.clone_url = ORG_URL.to_owned();
         ok.landed_oid.clear();
         let prior = map.adopt(ok.clone()).unwrap();
@@ -1408,7 +1436,10 @@ mod tests {
         assert_eq!(stale.drop_orphans(&registry).len(), 1);
         assert_eq!(stale.records.len(), 1);
         // Every adopted record has its entry at its path: nothing dropped.
-        registry.entries[0].path = format!("{base}/commercial");
+        registry.entries[0].path = Path::new(&base)
+            .join("commercial")
+            .to_string_lossy()
+            .into_owned();
         assert!(map.drop_orphans(&registry).is_empty());
         assert_eq!(map.records.len(), 2);
         // Prune dropped the entry and stopped: the record goes, the
