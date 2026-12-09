@@ -107,6 +107,12 @@ pub(crate) fn aggregate(workspace: &Path, fast: bool) -> String {
         .and_then(|hub| hub.code_repos.as_ref())
         .map(|repos| format!(",\"code_repos\":{}", repos.to_json()))
         .unwrap_or_default();
+    // Only an unbound loam can be a hub checkout waiting to be adopted.
+    let hub_candidate_json = if hub.is_none() {
+        hub_checkout_candidate(workspace)
+    } else {
+        String::new()
+    };
     let latest_json = latest_checkpoint.unwrap_or_else(|| "null".to_owned());
     let recent_json = format!("[{}]", recent_checkpoints.join(","));
     let git_json = git_status
@@ -123,7 +129,7 @@ pub(crate) fn aggregate(workspace: &Path, fast: bool) -> String {
         .unwrap_or_default();
 
     format!(
-        "{{\"version\":\"{}\",\"wiki_root\":\"{}\",\"exists\":true,\"has_schema\":{},\"has_index\":{},\"has_log\":{},\"has_overview\":{},\"qmd_ready\":{},\"hcom_ready\":{},\"collection\":\"{}\"{}{},\"metadata_status\":\"{}\",\"metadata_path\":\"{}\",\"latest_checkpoint\":{},\"recent_checkpoints\":{},\"checkpoint_count\":{},\"git_status\":{},\"drift_count\":{},\"seals\":{},\"hints\":{}}}",
+        "{{\"version\":\"{}\",\"wiki_root\":\"{}\",\"exists\":true,\"has_schema\":{},\"has_index\":{},\"has_log\":{},\"has_overview\":{},\"qmd_ready\":{},\"hcom_ready\":{},\"collection\":\"{}\"{}{}{},\"metadata_status\":\"{}\",\"metadata_path\":\"{}\",\"latest_checkpoint\":{},\"recent_checkpoints\":{},\"checkpoint_count\":{},\"git_status\":{},\"drift_count\":{},\"seals\":{},\"hints\":{}}}",
         runtime_version(),
         json_escape(&wiki_root.display().to_string()),
         has_schema,
@@ -135,6 +141,7 @@ pub(crate) fn aggregate(workspace: &Path, fast: bool) -> String {
         json_escape(&collection),
         hub_tier_json,
         code_repos_json,
+        hub_candidate_json,
         json_escape(&metadata.status),
         metadata_path,
         latest_json,
@@ -306,6 +313,78 @@ fn code_repos(
         })
         .collect();
     Some(Value::Array(repos))
+}
+
+/// `,"hub_candidate":{…}` or `,"hub_candidate_ambiguous":{…}` when the
+/// workspace's work tree is the user's own, unbound working copy of a listed
+/// hub: its remotes match the `listed` key of hubs with no adopted checkout.
+/// Reads `hub-checkouts.json` (lock-free), stats up to the toplevel and reads
+/// its git config file. Runs no subprocess and writes nothing; anything
+/// unreadable proposes nothing.
+fn hub_checkout_candidate(workspace: &Path) -> String {
+    use crate::hub_sync::checkouts::Checkouts;
+    use crate::hub_sync::clones;
+    use crate::json::Value;
+    let Ok(checkouts) = Checkouts::default_path().and_then(|path| Checkouts::load(&path)) else {
+        return String::new();
+    };
+    let open: Vec<(&String, &crate::hub_sync::checkouts::ListedHub)> = checkouts
+        .listed
+        .iter()
+        .filter(|(collection, _)| checkouts.adopted_for(collection).is_none())
+        .collect();
+    if open.is_empty() {
+        return String::new();
+    }
+    let Some(toplevel) = clones::toplevel(workspace) else {
+        return String::new();
+    };
+    // Adopted for some hub (the registry did not bind it): never re-proposed.
+    if checkouts.is_adopted_path(&toplevel) {
+        return String::new();
+    }
+    let Ok(remotes) = clones::remotes(&toplevel) else {
+        return String::new();
+    };
+    let mut keys = Vec::new();
+    for (_, hub) in &open {
+        if !keys.contains(&hub.key) {
+            keys.push(hub.key.clone());
+        }
+    }
+    let mut matched: Vec<(&str, &'static str, &'static str)> = Vec::new();
+    for (key, kind, _) in clones::match_remotes(&remotes, &keys) {
+        for (collection, hub) in open.iter().filter(|(_, hub)| hub.key == key) {
+            matched.push((collection.as_str(), hub.tier.name(), kind.name()));
+        }
+    }
+    let text = |value: &str| Value::String(value.to_owned());
+    let path = clones::canonical_path(&toplevel);
+    match matched.as_slice() {
+        [] => String::new(),
+        [(collection, tier, kind)] => {
+            let value = Value::Object(vec![
+                ("collection".to_owned(), text(collection)),
+                ("tier".to_owned(), text(tier)),
+                ("match".to_owned(), text(kind)),
+                ("path".to_owned(), text(&path)),
+            ]);
+            format!(",\"hub_candidate\":{}", value.to_json())
+        }
+        _ => {
+            let mut collections: Vec<&str> = matched.iter().map(|(c, _, _)| *c).collect();
+            collections.sort_unstable();
+            collections.dedup();
+            let value = Value::Object(vec![
+                (
+                    "collections".to_owned(),
+                    Value::Array(collections.into_iter().map(text).collect()),
+                ),
+                ("path".to_owned(), text(&path)),
+            ]);
+            format!(",\"hub_candidate_ambiguous\":{}", value.to_json())
+        }
+    }
 }
 
 /// What the clone map says about a session outside any loam.
