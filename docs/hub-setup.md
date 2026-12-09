@@ -263,6 +263,7 @@ An engagement hub's `.loam-hub.json` `code` array lists the engagement's code re
 <native-runtime-command> hub checkout list [--json] [--verbose]
 ```
 
+- First time on a machine: run `hub sync` (it records the listed hubs and waits on the checkout it found, exit `3`), then `hub checkout add <path>`, then `hub sync` again to index it. A `--dry-run` records nothing, so `add` after only a dry run refuses with `checkout_no_match`.
 - Detection only proposes. A session opened in an unbound checkout whose remote matches a listed hub shows `Possible hub checkout: <path> is a working copy of <collection> (<tier> hub); ask the user, then run <native-runtime-command> hub checkout add <path>` (an ambiguous match names the hubs and asks for `--hub <collection>`). While such a candidate waits, `hub sync` reports `candidate` (exit `3`) and does not clone that hub. Agents run `add` only after you agree.
 - `add` matches the checkout's remotes against the listed hubs, sets the hub live at that path with the source's tier (a `.loam-hub.json` tier in the checkout can only narrow it), and leaves any earlier managed clone untouched (a one-time `superseded_clone` note; delete it yourself when done). The next sync indexes it. Refusals, all before anything is written:
   - `checkout_path_refused`: the checkout is inside or contains the clone root, the loam config dir, a folder listed in `hub.synced_roots`, or another hub's tree; or its `wiki` is a symlink.
