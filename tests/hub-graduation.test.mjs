@@ -438,3 +438,15 @@ test('--client is accepted absolute and with slashes', { skip }, async () => {
     assert.equal(r.status, 0, `${c}: ${r.stderr}`);
   }
 });
+
+test('graduation.md passes --client in both command forms and allows the client\'s own name', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const text = await readFile(join(root, 'skills', 'loam-memory', 'loam-promoting-to-hub', 'references', 'graduation.md'), 'utf8');
+  const bash = text.match(/```bash\n([\s\S]*?)```/);
+  assert.ok(bash, 'graduation.md has a bash code block');
+  assert.match(bash[1], /--client <client folder/);
+  const win = text.split('\n').find((l) => l.includes('powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File'));
+  assert.ok(win, 'graduation.md has the pinned powershell.exe line');
+  assert.match(win, /-Client/);
+  assert.doesNotMatch(text, /holds no commercial name either\./);
+});
