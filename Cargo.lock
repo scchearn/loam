@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "loam"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "chrono",
  "pulldown-cmark",

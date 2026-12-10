@@ -40,7 +40,7 @@ On Windows run the twin as `powershell.exe -NoProfile -NonInteractive -Execution
 - `--origin-tier` has no default; non-org tiers need the opaque origin (see `origin-id`).
 - On an amend the script prints how many lines the new body removed from the hub page; read it before pushing.
 - GitHub: `GH_TOKEN` (or `GITHUB_TOKEN`) must be set; `gh api user` must return the actor (or `--expect-identity`); `gh repo view --json visibility` must be `PRIVATE` or `INTERNAL`.
-- Azure DevOps: the clone's remote must end in `<project>/_git/<repository>`; `AZURE_DEVOPS_EXT_PAT` set; `--expect-identity` required and compared with the PAT-authenticated user from `az devops invoke --area Location --resource connectionData` (not the `az login` account); `az devops project show --query visibility` must be `private`. `--org`, `--project` and `--repository` are always passed explicitly.
+- Azure DevOps: the clone's remote must end in `<project>/_git/<repository>`; `AZURE_DEVOPS_EXT_PAT` set; `--expect-identity` required and compared with the PAT-authenticated user from `connectionData`, read with `az rest` and the PAT as a Basic header passed by file (not the `az login` account, and not `az devops invoke`, whose area lookup lacks `Location` on cloud organizations); `az devops project show --query visibility` must be `private`. `--org`, `--project` and `--repository` are always passed explicitly.
 - Nothing runs `gh auth switch`, `az login` or changes a default.
 
 ## Search

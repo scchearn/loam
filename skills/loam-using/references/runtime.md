@@ -115,7 +115,7 @@ Skill-relevant subcommands (all run through `<native-runtime-command>`):
 - `hub check [--hub <id>] [--json] [--verbose] [--allow-unknown] [--config <file>]` — admin-run,
   read-only audit of each hub's forge configuration (gate settings, and the
   reader set of restricted hubs) against `<config dir>/hubs/check.json`. Needs
-  a token for the admin account in `GH_TOKEN` or `AZURE_DEVOPS_EXT_PAT`.
+  the admin account: a token in `GH_TOKEN`, or `az login` for Azure DevOps.
   Exits 0 ok, 2 drift, 3 unknown (`--allow-unknown` downgrades unknown only),
   1 usage. Restricted names print as `<restricted:N>` unless `--verbose`; never
   paste verbose output into public text.

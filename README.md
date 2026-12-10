@@ -316,7 +316,7 @@ the skill runs. The table below shows how much space each skill uses against the
 | loam::learning-from-session | 487 | 101 | 372 | 4,399 |
 | loam::linting-memory | 471 | 102 | 263 | 4,323 |
 | loam::normalizing-memory | 457 | 101 | 266 | 2,808 |
-| loam::promoting-to-hub | 732 | 158 | 68 | 2,474 |
+| loam::promoting-to-hub | 732 | 158 | 68 | 2,531 |
 | loam::querying-memory | 530 | 105 | 212 | 2,275 |
 | loam::reviewing-memory | 510 | 113 | 139 | 1,840 |
 | loam::sealing-memory | 518 | 125 | 91 | 1,620 |

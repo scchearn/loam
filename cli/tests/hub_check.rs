@@ -64,7 +64,15 @@ exit 1
         let gh = format!(
             "#!/bin/sh\n{common}[ \"$1\" = api ] || exit 2\nkey=$(printf '%s' \"$2\" | sed 's/[^A-Za-z0-9]/_/g')\n{tail}"
         );
-        let az = format!("#!/bin/sh\n{common}key=\"${{4}}_${{6}}\"\n{tail}");
+        let az_key = r#"[ "$1" = rest ] || exit 2
+url="$7"; q=""
+case "$url" in *\?*) q="${url#*\?}";; esac
+p="${url#*_apis/}"; p="${p%%\?*}"
+case "$p" in git/*|policy/*|build/*|graph/*) p=$(printf '%s' "$p" | cut -d/ -f1-2);; *) p="${p%%/*}";; esac
+t=""; case "$q" in *token=*) t="${q#*token=}"; t="_${t%%&*}";; esac
+key=$(printf '%s%s' "$p" "$t" | sed 's/[^A-Za-z0-9]/_/g')
+"#;
+        let az = format!("#!/bin/sh\n{common}{az_key}{tail}");
         for (name, body) in [("gh", gh), ("az", az)] {
             let path = self.root.join("bin").join(name);
             fs::write(&path, body).unwrap();
@@ -78,7 +86,17 @@ exit 1
 $d = $env:FAKE_FORGE_DIR
 Add-Content -Path "$d\calls.log" -Value ($a -join ' ')
 if ($a[0] -eq 'api') { $key = ($a[1] -replace '[^A-Za-z0-9]', '_') }
-else { $key = $a[3] + '_' + $a[5] }
+elseif ($a[0] -eq 'rest') {
+  $url = $a[6]; $q = ''
+  if ($url.Contains('?')) { $q = $url.Substring($url.IndexOf('?') + 1) }
+  $p = $url.Substring($url.IndexOf('_apis/') + 6).Split('?')[0]
+  $seg = $p.Split('/')
+  if (@('git','policy','build','graph') -contains $seg[0]) { $p = $seg[0] + '/' + $seg[1] } else { $p = $seg[0] }
+  $t = ''
+  if ($q -match '(^|&)token=([^&]*)') { $t = '_' + $Matches[2] }
+  $key = (($p + $t) -replace '[^A-Za-z0-9]', '_')
+}
+else { exit 2 }
 if (Test-Path "$d\$key.json") {
   Get-Content -Raw "$d\$key.json"
   if (Test-Path "$d\$key.fail") { [Console]::Error.WriteLine("error (HTTP 502)"); exit 1 }
@@ -130,8 +148,16 @@ exit 1
         .unwrap();
     }
 
-    fn az(&self, area: &str, resource: &str, body: &str) {
-        fs::write(self.data().join(format!("{area}_{resource}.json")), body).unwrap();
+    /// Fakes `az rest` for an `_apis/` path key: its first segment (two for
+    /// git, policy, build and graph), plus `_<token>` for an ACL query.
+    fn az(&self, key: &str, body: &str) {
+        fs::write(self.data().join(format!("{}.json", sanitize(key))), body).unwrap();
+    }
+
+    fn az_status(&self, key: &str, code: u16) {
+        let key = sanitize(key);
+        let _ = fs::remove_file(self.data().join(format!("{key}.json")));
+        fs::write(self.data().join(format!("{key}.status")), code.to_string()).unwrap();
     }
 
     fn config(&self, hubs: &str) {
@@ -1194,14 +1220,12 @@ fn ims(entries: &[String]) -> String {
 fn azure_common(w: &World, config: &str) {
     w.config(config);
     w.az(
-        "Location",
-        "ConnectionData",
+        "connectionData",
         r#"{"authenticatedUser":{"properties":{"Account":{"$value":"admin@example.invalid"}}}}"#,
     );
-    w.az("core", "projects", r#"{"id":"P1","visibility":"private"}"#);
+    w.az("projects", r#"{"id":"P1","visibility":"private"}"#);
     w.az(
-        "git",
-        "repositories",
+        "git_repositories",
         r#"{"id":"R1","defaultBranch":"refs/heads/main"}"#,
     );
 }
@@ -1211,24 +1235,20 @@ const SETTINGS_OK: &str = r#"{"enforceJobAuthScope":true,"enforceJobAuthScopeFor
 fn azure_org(w: &World) {
     azure_common(w, AZ_ORG_CONFIG);
     w.az(
-        "policy",
-        "Configurations",
+        "policy_configurations",
         &policies(MIN_OK, BUILD_OK, &[REQ_ALL.to_owned()]),
     );
     w.az(
-        "build",
-        "Definitions",
+        "build_definitions",
         r#"{"value":[{"id":3,"name":"loam-hub-gate","repository":{"id":"R1"}}]}"#,
     );
-    w.az("build", "GeneralSettings", SETTINGS_OK);
+    w.az("build_generalsettings", SETTINGS_OK);
     w.az(
-        "Security",
-        "AccessControlLists",
+        "accesscontrollists_repoV2",
         &acls(&[acl("repoV2/P1/R1", Some(false), &[ace(G1, 2, 0)])]),
     );
     w.az(
-        "IMS",
-        "Identities",
+        "identities",
         &ims(&[
             r#"{"id":"rev1","providerDisplayName":"[projz]\\Hub Owners"}"#.to_owned(),
             r#"{"id":"rev2","providerDisplayName":"[projz]\\Somebody Else"}"#.to_owned(),
@@ -1243,7 +1263,8 @@ fn clean_azure_org_hub_passes_and_uses_only_get() {
     let o = w.run(&["check"]);
     assert_eq!(code(&o), 0, "{}", out(&o));
     let calls = w.calls();
-    assert!(calls.contains("--http-method get"));
+    assert!(calls.contains("rest --method get"));
+    assert!(!calls.contains("devops invoke"));
     assert!(!calls.contains("login") && !calls.contains("post") && !calls.contains("patch"));
     assert!(!out(&o).contains(AZ_TOKEN));
 }
@@ -1276,9 +1297,9 @@ fn azure_org_drift_is_reported() {
         let w = World::new();
         azure_org(&w);
         if kind == "policy" {
-            w.az("policy", "Configurations", &body);
+            w.az("policy_configurations", &body);
         } else {
-            w.az("Security", "AccessControlLists", &body);
+            w.az("accesscontrollists_repoV2", &body);
         }
         let o = w.run(&["check"]);
         assert_eq!(code(&o), 2, "{name}: {}", out(&o));
@@ -1292,14 +1313,12 @@ fn azure_org_drift_is_reported() {
     let w = World::new();
     azure_org(&w);
     w.az(
-        "build",
-        "Definitions",
+        "build_definitions",
         r#"{"value":[{"id":3,"name":"loam-hub-gate","repository":{"id":"R9"}}]}"#,
     );
     assert!(out(&w.run(&["check"])).contains("[drift] required-build-repo"));
     w.az(
-        "build",
-        "Definitions",
+        "build_definitions",
         r#"{"value":[{"id":3,"name":"loam-hub-gate"}]}"#,
     );
     let o = w.run(&["check"]);
@@ -1308,13 +1327,12 @@ fn azure_org_drift_is_reported() {
     // A policy missing entirely is drift, and so is a wrong identity.
     let w = World::new();
     azure_org(&w);
-    w.az("policy", "Configurations", r#"{"value":[]}"#);
+    w.az("policy_configurations", r#"{"value":[]}"#);
     assert_eq!(code(&w.run(&["check"])), 2);
     let w = World::new();
     azure_org(&w);
     w.az(
-        "Location",
-        "ConnectionData",
+        "connectionData",
         r#"{"authenticatedUser":{"properties":{"Account":{"$value":"x@example.invalid"}}}}"#,
     );
     let o = w.run(&["check"]);
@@ -1335,8 +1353,7 @@ fn azure_acl_chain_model_inheritance_deny_and_other_repos() {
     let w = World::new();
     azure_org(&w);
     w.az(
-        "Security",
-        "AccessControlLists",
+        "accesscontrollists_repoV2",
         &acls(&[acl("repoV2/P1/R2", None, &[ace(G1, 32768 | 128 | 8, 0)])]),
     );
     assert_eq!(code(&w.run(&["check"])), 0);
@@ -1344,8 +1361,7 @@ fn azure_acl_chain_model_inheritance_deny_and_other_repos() {
     let w = World::new();
     azure_org(&w);
     w.az(
-        "Security",
-        "AccessControlLists",
+        "accesscontrollists_repoV2",
         &acls(&[
             acl("repoV2/P1", None, &[ace(G1, 0, 128)]),
             acl("repoV2/P1/R1", Some(true), &[ace(G1, 128, 0)]),
@@ -1356,8 +1372,7 @@ fn azure_acl_chain_model_inheritance_deny_and_other_repos() {
     let w = World::new();
     azure_org(&w);
     w.az(
-        "Security",
-        "AccessControlLists",
+        "accesscontrollists_repoV2",
         &acls(&[acl("repoV2/P1/R1", None, &[ace(G1, 128, 128)])]),
     );
     assert_eq!(code(&w.run(&["check"])), 0);
@@ -1365,8 +1380,7 @@ fn azure_acl_chain_model_inheritance_deny_and_other_repos() {
     let w = World::new();
     azure_org(&w);
     w.az(
-        "Security",
-        "AccessControlLists",
+        "accesscontrollists_repoV2",
         &acls(&[
             acl("repoV2/P1", None, &[ace(G1, 128, 0)]),
             acl("repoV2/P1/R1", Some(true), &[ace(G1, 0, 128)]),
@@ -1377,8 +1391,7 @@ fn azure_acl_chain_model_inheritance_deny_and_other_repos() {
     let w = World::new();
     azure_org(&w);
     w.az(
-        "Security",
-        "AccessControlLists",
+        "accesscontrollists_repoV2",
         &acls(&[
             acl("repoV2", None, &[ace(G1, 128, 0)]),
             acl("repoV2/P1/R1", Some(false), &[ace(U1, 2, 0)]),
@@ -1389,8 +1402,7 @@ fn azure_acl_chain_model_inheritance_deny_and_other_repos() {
     let w = World::new();
     azure_org(&w);
     w.az(
-        "Security",
-        "AccessControlLists",
+        "accesscontrollists_repoV2",
         &acls(&[
             acl("repoV2/P1/R1", None, &[ace(G1, 8, 0)]),
             acl(
@@ -1405,8 +1417,7 @@ fn azure_acl_chain_model_inheritance_deny_and_other_repos() {
     assert!(out(&o).contains("[drift] no-force-push"));
     // The hub branch's own token is part of the chain: a Deny there wins.
     w.az(
-        "Security",
-        "AccessControlLists",
+        "accesscontrollists_repoV2",
         &acls(&[
             acl("repoV2/P1/R1", None, &[ace(G1, 8, 0)]),
             acl(
@@ -1423,14 +1434,12 @@ fn azure_acl_chain_model_inheritance_deny_and_other_repos() {
         r#""branch":"release/1","admin_account""#,
     ));
     w.az(
-        "policy",
-        "Configurations",
+        "policy_configurations",
         &policies(MIN_OK, BUILD_OK, &[REQ_ALL.to_owned()])
             .replace("refs/heads/main", "refs/heads/release/1"),
     );
     w.az(
-        "Security",
-        "AccessControlLists",
+        "accesscontrollists_repoV2",
         &acls(&[
             acl("repoV2/P1/R1", None, &[ace(G1, 8, 0)]),
             acl(
@@ -1449,8 +1458,7 @@ fn azure_path_policy_exclusions_and_scoped_owners() {
     let w = World::new();
     azure_org(&w);
     w.az(
-        "policy",
-        "Configurations",
+"policy_configurations",
         &policies(
             MIN_OK,
             BUILD_OK,
@@ -1464,8 +1472,7 @@ fn azure_path_policy_exclusions_and_scoped_owners() {
     // An exclusion of something unprotected is fine for the protected paths
     // (but the policy no longer covers all paths).
     w.az(
-        "policy",
-        "Configurations",
+"policy_configurations",
         &policies(
             MIN_OK,
             BUILD_OK,
@@ -1518,13 +1525,11 @@ fn azure_edit_policies_and_build_service_and_ci_settings_on_the_org_hub() {
     let w = World::new();
     azure_org(&w);
     w.az(
-        "Security",
-        "AccessControlLists",
+        "accesscontrollists_repoV2",
         &acls(&[acl("repoV2/P1/R1", None, &[ace(G1, 2048, 0)])]),
     );
     w.az(
-        "IMS",
-        "Identities",
+        "identities",
         &ims(&[
             owners.clone(),
             r#"{"id":"rev1","providerDisplayName":"[projz]\\Hub Owners"}"#.to_owned(),
@@ -1535,8 +1540,7 @@ fn azure_edit_policies_and_build_service_and_ci_settings_on_the_org_hub() {
     let w = World::new();
     azure_org(&w);
     w.az(
-        "Security",
-        "AccessControlLists",
+        "accesscontrollists_repoV2",
         &acls(&[acl(
             "repoV2/P1/R1",
             None,
@@ -1547,8 +1551,7 @@ fn azure_edit_policies_and_build_service_and_ci_settings_on_the_org_hub() {
         )]),
     );
     w.az(
-        "IMS",
-        "Identities",
+        "identities",
         &ims(&[
             owners,
             other,
@@ -1572,8 +1575,10 @@ fn azure_edit_policies_and_build_service_and_ci_settings_on_the_org_hub() {
         };
         let w = World::new();
         azure_org(&w);
-        w.az("Security", "AccessControlLists", &acls(&[acl("repoV2/P1/R1", None, &[ace(G1, 16384, 0)])]));
-        w.az("IMS", "Identities", &ims(&[
+        w.az(
+"accesscontrollists_repoV2", &acls(&[acl("repoV2/P1/R1", None, &[ace(G1, 16384, 0)])]));
+        w.az(
+"identities", &ims(&[
             group(G1, "[projz]\\Pr Contributors", &[member]),
             entry,
             r#"{"id":"rev1","providerDisplayName":"[projz]\\Hub Owners"}"#.to_owned(),
@@ -1586,13 +1591,11 @@ fn azure_edit_policies_and_build_service_and_ci_settings_on_the_org_hub() {
     let w = World::new();
     azure_org(&w);
     w.az(
-        "Security",
-        "AccessControlLists",
+        "accesscontrollists_repoV2",
         &acls(&[acl("repoV2/P1/R1", None, &[ace(U1, 16384, 0)])]),
     );
     w.az(
-        "IMS",
-        "Identities",
+        "identities",
         &ims(&[
             identity(U1, "build.service@example.invalid"),
             r#"{"id":"rev1","providerDisplayName":"[projz]\\Hub Owners"}"#.to_owned(),
@@ -1630,7 +1633,7 @@ fn azure_edit_policies_and_build_service_and_ci_settings_on_the_org_hub() {
     ] {
         let w = World::new();
         azure_org(&w);
-        w.az("build", "GeneralSettings", &SETTINGS_OK.replace(from, to));
+        w.az("build_generalsettings", &SETTINGS_OK.replace(from, to));
         let o = w.run(&["check"]);
         assert_eq!(code(&o), 2, "{name}");
         assert!(out(&o).contains(&format!("[drift] {name}")), "{name}");
@@ -1659,14 +1662,13 @@ const GRAPH_GROUPS: &str = r#"{"value":[{"principalName":"[orgz2]\\Project Colle
 fn azure_restricted(w: &World) {
     azure_common(w, AZ_RESTRICTED_CONFIG);
     w.az(
-        "Security",
-        "AccessControlLists",
+        "accesscontrollists_repoV2",
         &acls(&[acl("repoV2/P1/R1", Some(false), &[ace(G1, 2, 0)])]),
     );
-    w.az("IMS", "Identities", &identities(&[]));
-    w.az("Graph", "Groups", GRAPH_GROUPS);
-    w.az("build", "GeneralSettings", SETTINGS_OK);
-    w.az("build", "Definitions", r#"{"value":[]}"#);
+    w.az("identities", &identities(&[]));
+    w.az("graph_groups", GRAPH_GROUPS);
+    w.az("build_generalsettings", SETTINGS_OK);
+    w.az("build_definitions", r#"{"value":[]}"#);
 }
 
 #[test]
@@ -1679,15 +1681,12 @@ fn clean_azure_restricted_hub_passes_and_uses_the_right_descriptor_parameters() 
     // Identity descriptors in `descriptors=`, graph descriptors in
     // `subjectDescriptors=`, and the PCA group matched exactly by org.
     assert!(
-        calls.contains("descriptors=Microsoft.TeamFoundation.Identity;g1"),
+        calls.contains("descriptors=Microsoft.TeamFoundation.Identity%3Bg1"),
         "{calls}"
     );
     assert!(calls.contains("subjectDescriptors=vssgp.pca"), "{calls}");
     assert!(!calls.contains("vssgp.decoy"), "{calls}");
-    assert!(
-        !calls.contains("--query-parameters descriptors=vssgp"),
-        "{calls}"
-    );
+    assert!(!calls.contains("descriptors=vssgp"), "{calls}");
 }
 
 #[test]
@@ -1696,8 +1695,7 @@ fn azure_restricted_drift_and_unknown_classes() {
     let w = World::new();
     azure_restricted(&w);
     w.az(
-        "IMS",
-        "Identities",
+        "identities",
         &identities(&[identity(
             "Microsoft.TeamFoundation.Identity;ux",
             "extra-eve@example.invalid",
@@ -1717,16 +1715,14 @@ fn azure_restricted_drift_and_unknown_classes() {
     azure_restricted(&w);
     let g2 = "Microsoft.TeamFoundation.Identity;g2";
     w.az(
-        "Security",
-        "AccessControlLists",
+        "accesscontrollists_repoV2",
         &acls(&[
             acl("repoV2/P1", None, &[ace(g2, 2, 0)]),
             acl("repoV2/P1/R1", Some(true), &[ace(G1, 2, 0)]),
         ]),
     );
     w.az(
-        "IMS",
-        "Identities",
+        "identities",
         &identities(&[
             group(
                 g2,
@@ -1744,8 +1740,7 @@ fn azure_restricted_drift_and_unknown_classes() {
     assert!(out(&o).contains("[drift] inheritance") && out(&o).contains("[drift] reader-set"));
     // A collection-level grant reaches the repo while inheritance is on.
     w.az(
-        "Security",
-        "AccessControlLists",
+        "accesscontrollists_repoV2",
         &acls(&[
             acl("repoV2", None, &[ace(g2, 2, 0)]),
             acl("repoV2/P1/R1", Some(true), &[ace(G1, 2, 0)]),
@@ -1754,8 +1749,7 @@ fn azure_restricted_drift_and_unknown_classes() {
     assert!(out(&w.run(&["check"])).contains("[drift] reader-set"));
     // Another repo's grants are not this repo's readers.
     w.az(
-        "Security",
-        "AccessControlLists",
+        "accesscontrollists_repoV2",
         &acls(&[
             acl("repoV2/P1/R2", None, &[ace(g2, 2, 0)]),
             acl("repoV2/P1/R1", Some(false), &[ace(G1, 2, 0)]),
@@ -1768,19 +1762,14 @@ fn azure_restricted_drift_and_unknown_classes() {
     azure_restricted(&w);
     let g3 = "Microsoft.TeamFoundation.Identity;g3";
     w.az(
-        "Security",
-        "AccessControlLists",
+        "accesscontrollists_repoV2",
         &acls(&[acl(
             "repoV2/P1/R1",
             Some(false),
             &[ace(G1, 2, 0), ace(g3, 0, 2)],
         )]),
     );
-    w.az(
-        "IMS",
-        "Identities",
-        &identities(&[group(g3, "deny", &[U1])]),
-    );
+    w.az("identities", &identities(&[group(g3, "deny", &[U1])]));
     let o = w.run(&["check"]);
     assert_eq!(code(&o), 2, "{}", out(&o));
     assert!(out(&o).contains("intended reader(s) cannot read"));
@@ -1788,8 +1777,7 @@ fn azure_restricted_drift_and_unknown_classes() {
     let w = World::new();
     azure_restricted(&w);
     w.az(
-        "Security",
-        "AccessControlLists",
+        "accesscontrollists_repoV2",
         &acls(&[
             acl("repoV2/P1", None, &[ace(G1, 0, 2)]),
             acl("repoV2/P1/R1", Some(true), &[ace(G1, 2, 0)]),
@@ -1807,24 +1795,18 @@ fn azure_restricted_drift_and_unknown_classes() {
     azure_restricted(&w);
     let g3 = "Microsoft.TeamFoundation.Identity;g3";
     w.az(
-        "Security",
-        "AccessControlLists",
+        "accesscontrollists_repoV2",
         &acls(&[
             acl("repoV2/P1", None, &[ace(g3, 0, 2)]),
             acl("repoV2/P1/R1", Some(true), &[ace(U1, 2, 0)]),
         ]),
     );
-    w.az(
-        "IMS",
-        "Identities",
-        &identities(&[group(g3, "denied", &[U1])]),
-    );
+    w.az("identities", &identities(&[group(g3, "denied", &[U1])]));
     let o = w.run(&["check"]);
     assert_eq!(code(&o), 0, "{}", out(&o));
     // The same Deny at the same token as the user's Allow does win.
     w.az(
-        "Security",
-        "AccessControlLists",
+        "accesscontrollists_repoV2",
         &acls(&[acl(
             "repoV2/P1/R1",
             Some(false),
@@ -1836,8 +1818,7 @@ fn azure_restricted_drift_and_unknown_classes() {
     assert!(out(&o).contains("intended reader(s) cannot read"));
     // Another branch's inheritance-off does not touch Read at the repo.
     w.az(
-        "Security",
-        "AccessControlLists",
+        "accesscontrollists_repoV2",
         &acls(&[
             acl("repoV2/P1/R1", Some(false), &[ace(G1, 2, 0)]),
             acl(
@@ -1855,8 +1836,7 @@ fn azure_restricted_drift_and_unknown_classes() {
     azure_restricted(&w);
     let ux = "Microsoft.TeamFoundation.Identity;u9";
     w.az(
-        "IMS",
-        "Identities",
+        "identities",
         &identities(&[identity(ux, "pca-pete@example.invalid")]).replace(
             &format!(r#""members":["{U0}"]"#),
             &format!(r#""members":["{U0}","{ux}"]"#),
@@ -1866,8 +1846,7 @@ fn azure_restricted_drift_and_unknown_classes() {
     let w = World::new();
     azure_restricted(&w);
     w.az(
-        "Security",
-        "AccessControlLists",
+        "accesscontrollists_repoV2",
         &acls(&[acl(
             "repoV2/P1/R1",
             Some(false),
@@ -1883,7 +1862,8 @@ fn azure_restricted_drift_and_unknown_classes() {
     ] {
         let w = World::new();
         azure_restricted(&w);
-        w.az("IMS", "Identities", &identities(&[entry]).replace(&format!(r#""members":["{U1}"]"#), &format!(r#""members":["{U1}","Microsoft.TeamFoundation.ServiceIdentity;b1"]"#)));
+        w.az(
+"identities", &identities(&[entry]).replace(&format!(r#""members":["{U1}"]"#), &format!(r#""members":["{U1}","Microsoft.TeamFoundation.ServiceIdentity;b1"]"#)));
         let o = w.run(&["check"]);
         assert_eq!(code(&o), 2, "{}", out(&o));
         assert!(out(&o).contains("[drift] build-service-denied"));
@@ -1893,8 +1873,7 @@ fn azure_restricted_drift_and_unknown_classes() {
     let w = World::new();
     azure_restricted(&w);
     w.az(
-        "Security",
-        "AccessControlLists",
+        "accesscontrollists_repoV2",
         &acls(&[acl(
             "repoV2/P1/R1",
             Some(false),
@@ -1915,15 +1894,15 @@ fn azure_restricted_drift_and_unknown_classes() {
     azure_restricted(&w);
     let entra = "Microsoft.TeamFoundation.Identity;entra1";
     w.az(
-        "Security",
-        "AccessControlLists",
+        "accesscontrollists_repoV2",
         &acls(&[acl(
             "repoV2/P1/R1",
             Some(false),
             &[ace(G1, 2, 0), ace(entra, 2, 0)],
         )]),
     );
-    w.az("IMS", "Identities", &identities(&[format!(r#"{{"descriptor":"{entra}","subjectDescriptor":"aadgp.entra1","isContainer":true,"providerDisplayName":"[TEAM FOUNDATION]\\Entra group","members":[]}}"#)]));
+    w.az(
+"identities", &identities(&[format!(r#"{{"descriptor":"{entra}","subjectDescriptor":"aadgp.entra1","isContainer":true,"providerDisplayName":"[TEAM FOUNDATION]\\Entra group","members":[]}}"#)]));
     let o = w.run(&["check"]);
     assert_eq!(code(&o), 3, "{}", out(&o));
     assert!(out(&o).contains("[unknown] readers/unresolved-groups"));
@@ -1948,18 +1927,18 @@ fn azure_restricted_drift_and_unknown_classes() {
     ] {
         let w = World::new();
         azure_restricted(&w);
-        w.az("build", "GeneralSettings", &SETTINGS_OK.replace(from, to));
+        w.az("build_generalsettings", &SETTINGS_OK.replace(from, to));
         let o = w.run(&["check"]);
         assert_eq!(code(&o), 2, "{name}");
         assert!(out(&o).contains(&format!("[drift] {name}")), "{name}");
     }
     let w = World::new();
     azure_restricted(&w);
-    w.az("build", "Definitions", r#"{"value":[{"id":1,"name":"p"}]}"#);
+    w.az("build_definitions", r#"{"value":[{"id":1,"name":"p"}]}"#);
     assert!(out(&w.run(&["check"])).contains("[drift] no-pipelines"));
     let w = World::new();
     azure_restricted(&w);
-    w.az("core", "projects", r#"{"id":"P1","visibility":"public"}"#);
+    w.az("projects", r#"{"id":"P1","visibility":"public"}"#);
     assert!(out(&w.run(&["check"])).contains("[drift] private-project"));
 }
 
@@ -1968,7 +1947,7 @@ fn azure_engagement_is_unknown_unless_it_opts_into_required_prs() {
     let eng = r#"{"id":"ado-eng","tier":"engagement","forge":"azure-devops","repo":"orgz/projz/engrepo","owners":"Hub Owners","admin_account":"admin@example.invalid"}"#;
     let w = World::new();
     azure_common(&w, eng);
-    w.az("Security", "AccessControlLists", r#"{"value":[]}"#);
+    w.az("accesscontrollists_repoV2", r#"{"value":[]}"#);
     let o = w.run(&["check"]);
     assert_eq!(code(&o), 3, "{}", out(&o));
     assert!(out(&o).contains("[unknown] protected-path-rule"));
@@ -1982,13 +1961,11 @@ fn azure_engagement_is_unknown_unless_it_opts_into_required_prs() {
     let w = World::new();
     azure_common(&w, &with_pr);
     w.az(
-        "policy",
-        "Configurations",
+        "policy_configurations",
         &policies(MIN_OK, BUILD_OK, &[req_paths()]),
     );
     w.az(
-        "IMS",
-        "Identities",
+        "identities",
         &ims(&[r#"{"id":"rev1","providerDisplayName":"[projz]\\Hub Owners"}"#.to_owned()]),
     );
     let o = w.run(&["check"]);
@@ -1997,7 +1974,7 @@ fn azure_engagement_is_unknown_unless_it_opts_into_required_prs() {
 
     let w = World::new();
     azure_common(&w, &with_pr);
-    w.az("policy", "Configurations", r#"{"value":[]}"#);
+    w.az("policy_configurations", r#"{"value":[]}"#);
     let o = w.run(&["check"]);
     assert_eq!(code(&o), 2);
     assert!(out(&o).contains("[drift] pr-required"));
@@ -2119,23 +2096,20 @@ fn the_azure_default_branch_comes_from_the_repo() {
     let w = World::new();
     azure_org(&w);
     w.az(
-        "git",
-        "repositories",
+        "git_repositories",
         r#"{"id":"R1","defaultBranch":"refs/heads/trunk"}"#,
     );
     // Policies scoped to `main` do not apply to the real default branch.
     let o = w.run(&["check"]);
     assert_eq!(code(&o), 2, "{}", out(&o));
     w.az(
-        "policy",
-        "Configurations",
+        "policy_configurations",
         &policies(MIN_OK, BUILD_OK, &[REQ_ALL.to_owned()])
             .replace("refs/heads/main", "refs/heads/trunk"),
     );
     // The branch ACL token is the hub branch's, not main's.
     w.az(
-        "Security",
-        "AccessControlLists",
+        "accesscontrollists_repoV2",
         &acls(&[
             acl("repoV2/P1/R1", None, &[ace(G1, 8, 0)]),
             acl(
@@ -2147,14 +2121,14 @@ fn the_azure_default_branch_comes_from_the_repo() {
     );
     assert_eq!(code(&w.run(&["check"])), 0);
     // No default branch in the reply: unknown, and nothing else guessed.
-    w.az("git", "repositories", r#"{"id":"R1"}"#);
+    w.az("git_repositories", r#"{"id":"R1"}"#);
     let o = w.run(&["check"]);
     assert_eq!(code(&o), 3, "{}", out(&o));
     assert!(out(&o).contains("[unknown] default-branch"));
     // A restricted hub does not need a branch.
     let w = World::new();
     azure_restricted(&w);
-    w.az("git", "repositories", r#"{"id":"R1"}"#);
+    w.az("git_repositories", r#"{"id":"R1"}"#);
     assert_eq!(code(&w.run(&["check"])), 0);
 }
 
@@ -2262,4 +2236,67 @@ fn dispatcher_and_usage_errors() {
         code(&w.run(&["check", "--config", other.to_str().unwrap()])),
         0
     );
+}
+
+/// A project admin is refused the collection-level ACL (403). The check
+/// falls back to the project subtree: an unbroken chain makes the ACL
+/// settings `unknown` with the reason, while the rest is still judged.
+#[test]
+fn azure_project_admin_reads_the_project_subtree() {
+    let w = World::new();
+    azure_org(&w);
+    w.az_status("accesscontrollists_repoV2", 403);
+    w.az(
+        "accesscontrollists_repoV2%2FP1",
+        &acls(&[acl("repoV2/P1/R1", None, &[ace(G1, 2, 0)])]),
+    );
+    let o = w.run(&["check"]);
+    let text = out(&o);
+    assert_eq!(code(&o), 3, "{text}");
+    for name in ["no-bypass", "no-force-push", "edit-policies"] {
+        assert!(text.contains(&format!("[unknown] {name}")), "{text}");
+    }
+    assert!(text.contains("Project Collection Administrators"), "{text}");
+    assert!(!text.contains("[unknown] min-reviewers"), "{text}");
+    assert!(w.calls().contains("token=repoV2%2FP1"), "{}", w.calls());
+
+    // Inheritance Off at the repo: the collection cannot reach it.
+    let w = World::new();
+    azure_org(&w);
+    w.az_status("accesscontrollists_repoV2", 403);
+    w.az(
+        "accesscontrollists_repoV2%2FP1",
+        &acls(&[acl("repoV2/P1/R1", Some(false), &[ace(G1, 2, 0)])]),
+    );
+    let o = w.run(&["check"]);
+    assert_eq!(code(&o), 0, "{}", out(&o));
+}
+
+#[test]
+fn azure_restricted_project_admin_cannot_confirm_the_reader_set() {
+    let w = World::new();
+    azure_restricted(&w);
+    w.az_status("accesscontrollists_repoV2", 403);
+    w.az(
+        "accesscontrollists_repoV2%2FP1",
+        &acls(&[acl("repoV2/P1/R1", None, &[ace(G1, 2, 0)])]),
+    );
+    let o = w.run(&["check"]);
+    let text = out(&o);
+    assert_eq!(code(&o), 3, "{text}");
+    assert!(text.contains("[unknown] readers/collection-acl"), "{text}");
+}
+
+/// The signed-in account comes from `connectionData`; an Entra descriptor
+/// alone is enough.
+#[test]
+fn azure_identity_from_the_entra_descriptor() {
+    let w = World::new();
+    azure_org(&w);
+    w.az(
+        "connectionData",
+        r#"{"authenticatedUser":{"descriptor":"Microsoft.IdentityModel.Claims.ClaimsIdentity;tenant\\admin@example.invalid"}}"#,
+    );
+    let o = w.run(&["check"]);
+    assert_eq!(code(&o), 0, "{}", out(&o));
 }
