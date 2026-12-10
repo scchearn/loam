@@ -6,6 +6,36 @@ All notable changes to loam are documented here. This file follows
 
 ## [Unreleased]
 
+## [1.5.2]
+
+Plugin 1.5.2 and runtime 1.5.2 ship together. `hub check` and hub
+promotion work on cloud Azure DevOps again.
+
+### Fixed
+
+- **`hub check` on Azure DevOps** stopped at `unknown` on every cloud
+  organization: `az devops invoke` resolves areas from the organization's
+  area list, which omits `Location` (the identity call) and `Security` (the
+  ACL reads). Every read now goes through `az rest`, identity comes from
+  `connectionData`, and the fake `az` in the tests answers URLs, so an
+  unknown area can no longer pass them.
+- **A project admin's `hub check`** no longer collapses to `unknown`. When
+  the collection-level ACL is refused, the check reads the project subtree
+  and judges everything below it; only ACL settings the collection could
+  still reach report `unknown`, with the reason, and a restricted hub adds
+  `readers/collection-acl`. A Project Collection Administrator run closes
+  them.
+- **Promotion to an Azure DevOps hub** refused every identity check for the
+  same reason. `promote.sh`/`promote.ps1` read the PAT's identity from
+  `connectionData` with `az rest`, passing the header by file, never on the
+  command line.
+
+### Changed
+
+- **`hub check` on Azure DevOps reads as the `az login` account**, the same
+  as `hub sync`; `AZURE_DEVOPS_EXT_PAT` is no longer used by it. Sign in as
+  the hub's `admin_account` before running it.
+
 ## [1.5.1]
 
 Plugin 1.5.1 and runtime 1.5.1 ship together. Two `hub checkout add`
