@@ -398,10 +398,20 @@ fn azure<R: ForgeRunner>(
 ) -> Result<Vec<ListedRepo>, Unavailable> {
     let host = &source.forge.host;
     az_verify(runner, &source.account)?;
-    let Some((org, project)) = source.scope.split_once('/') else {
-        return Err(Unavailable::new("bad_scope"));
+    // `<org>/<project>` lists one project; a bare `<org>` lists every
+    // project the account can read (the org-level repositories endpoint).
+    let (org, project) = match source.scope.split_once('/') {
+        Some((org, project)) => (org, Some(project)),
+        None => (source.scope.as_str(), None),
     };
-    let base = format!("https://{host}/{}/{}", encode(org), encode(project));
+    if org.is_empty() || project.is_some_and(str::is_empty) {
+        return Err(Unavailable::new("bad_scope"));
+    }
+    let org_base = format!("https://{host}/{}", encode(org));
+    let base = match project {
+        Some(project) => format!("{org_base}/{}", encode(project)),
+        None => org_base.clone(),
+    };
     let listing = az_get(
         runner,
         &format!("{base}/_apis/git/repositories?api-version=7.1"),
@@ -427,6 +437,12 @@ fn azure<R: ForgeRunner>(
         if disabled || branch.is_empty() {
             continue;
         }
+        // An org-wide listing names each repo's own project in its clone URL.
+        let Some(repo_project) =
+            project.or_else(|| repo.get("project").and_then(|p| str_of(p, "name")))
+        else {
+            return Err(Unavailable::new("bad_reply"));
+        };
         let forge_repo_id = qualified_repo_id("azure-devops", host, &id);
         let keep = match &source.match_rule {
             Match::None => true,
@@ -444,7 +460,7 @@ fn azure<R: ForgeRunner>(
             out.push(ListedRepo {
                 forge_repo_id,
                 name: name.to_owned(),
-                clone_url: format!("{base}/_git/{}", encode(name)),
+                clone_url: format!("{org_base}/{}/_git/{}", encode(repo_project), encode(name)),
                 default_branch: branch.to_owned(),
             });
         }

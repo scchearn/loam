@@ -14,6 +14,13 @@ All notable changes to loam are documented here. This file follows
   the hubs your configured sources can see that are not synced here yet
   (a dry-run forge listing; nothing is written).
 
+### Fixed
+
+- **Azure DevOps sources accept a bare `<org>` scope**, as documented: sync
+  lists every project the account can read (the org-level repositories
+  endpoint), and each hub's clone URL names its own project. It used to stop
+  with `bad_scope`.
+
 ## [1.5.5]
 
 Plugin 1.5.5 and runtime 1.5.5 ship together. A repo with its own loam can

@@ -536,6 +536,37 @@ fn listing_ado_two_accounts_differ_by_exactly_the_denied_repo() {
 }
 
 #[test]
+fn listing_ado_org_scope_lists_every_project_with_its_own_clone_url() {
+    let w = World::new();
+    let user = "alice@x.com";
+    w.az(
+        user,
+        "https://dev.azure.com/org/_apis/git/repositories?api-version=7.1",
+        r#"{"count":2,"value":[
+            {"id":"g-a","name":"hub-a","defaultBranch":"refs/heads/main","project":{"name":"Client One"}},
+            {"id":"g-b","name":"hub-b","defaultBranch":"refs/heads/main","project":{"name":"Internal"}}]}"#,
+    );
+    w.az(
+        user,
+        "account",
+        &format!(r#"{{"user":{{"name":"{user}"}}}}"#),
+    );
+    w.write("az-user", user);
+    let src = source(&format!(
+        r#"{{"id":"ado-org","forge":"azure-devops","host":"dev.azure.com","scope":"org","account":"{user}","role":"ours","match":"prefix:hub-","tier":"org"}}"#
+    ));
+    let listing = run(&src).unwrap();
+    let urls: BTreeSet<_> = listing.repos.iter().map(|r| r.clone_url.clone()).collect();
+    assert_eq!(
+        urls,
+        BTreeSet::from([
+            "https://dev.azure.com/org/Client%20One/_git/hub-a".to_owned(),
+            "https://dev.azure.com/org/Internal/_git/hub-b".to_owned(),
+        ])
+    );
+}
+
+#[test]
 fn listing_ado_wrong_signed_in_account_is_unavailable() {
     let w = World::new();
     ado_list(&w, "alice@x.com", &[ado_repo("g-a", "hub-a")]);
