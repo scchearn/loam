@@ -184,7 +184,7 @@ Run `loam hub check` on a schedule (for example daily) from a machine or pipelin
 
 `loam hub sync` gives a person exactly the hubs their forge accounts can read: it lists each configured source (`hub.sources` in `config.json`; see [Configuring sources](#configuring-sources)), clones or fast-forwards the hubs, registers and indexes them under opaque names, and revokes honestly when access ends. It never runs at session start and never writes into a clone's working tree. It never clones, fetches, writes or deletes client code repos (see [Client code repos](#client-code-repos)).
 
-`hub list` prints each hub this machine syncs: collection, tier, state and the source that grants it. It reads the registry only (no network, no write); paths show as `<restricted:N>` unless `--verbose`.
+`hub list` prints each hub this machine syncs: collection, tier, state and the source that grants it. It reads the registry only (no network, no write); paths show as `<restricted:N>` unless `--verbose`. `--remote` also asks the forges (a `hub sync --dry-run`, nothing written) and adds every hub your sources can see that this machine does not sync yet, as `not synced (would_clone)`; it names any source it could not read. Hubs outside your configured sources are never seen.
 
 ```
 <native-runtime-command> hub sync [--dry-run] [--accept <collection-or-repo-id>@<full-oid>]... [--accept-revocations <source>]... [--prune] [--verbose] [--json]

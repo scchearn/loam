@@ -8,9 +8,11 @@ All notable changes to loam are documented here. This file follows
 
 ### Added
 
-- **`loam hub list [--json] [--verbose]`** prints each hub this machine
-  syncs: collection, tier, state and granting source. Registry read only;
-  paths are restricted tags unless `--verbose`.
+- **`loam hub list [--remote] [--json] [--verbose]`** prints each hub this
+  machine syncs: collection, tier, state and granting source. Registry read
+  only; paths are restricted tags unless `--verbose`. `--remote` also lists
+  the hubs your configured sources can see that are not synced here yet
+  (a dry-run forge listing; nothing is written).
 
 ## [1.5.5]
 

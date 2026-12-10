@@ -6226,3 +6226,40 @@ fn hub_list_names_each_synced_hub_with_its_tier_and_hides_paths() {
     );
     assert_eq!(run(&["--bogus"]).0, Some(1));
 }
+
+#[test]
+fn hub_list_remote_adds_hubs_the_sources_see_but_this_machine_does_not_sync() {
+    let w = World::new();
+    cli_config(&w, &[ENG_SRC]);
+    let remotes = cli_forge(&w, &[(42, "hub-e")]);
+    remotes[0].commit(&[(".loam-hub.json", &marker_with(&[CLIENT_URL]))]);
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_loam"))
+            .args(["hub", "list"])
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    let (code, local) = run(&[]);
+    assert_eq!(code, Some(0), "{local}");
+    assert!(local.starts_with("no hubs"), "{local}");
+    let (code, text) = run(&["--remote"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("engagement not synced (would_clone)"),
+        "{text}"
+    );
+    assert!(
+        !w.root.join("config/hubs/registry.json").exists() || {
+            let reg = Registry::load(&w.root.join("config/hubs/registry.json")).unwrap();
+            reg.entries.is_empty()
+        }
+    );
+    let (_, json) = run(&["--remote", "--json"]);
+    let doc = loam::json::parse(json.trim()).unwrap();
+    assert_eq!(doc.get("hubs").and_then(|v| v.as_array()).unwrap().len(), 1);
+}
