@@ -2302,16 +2302,18 @@ fn expand_identities(az: &Az, roots: &[String]) -> Result<Expansion, Fail> {
             if batch.is_empty() {
                 continue;
             }
-            let joined = batch.join(",");
-            let reply = az.get_vssps(
-                "_apis/identities",
-                &[
-                    (param, &joined),
-                    ("queryMembership", "ExpandedDown"),
-                    ("api-version", AZ_API),
-                ],
-            )?;
             for descriptor in &batch {
+                // One descriptor per request: Azure DevOps answers a batched
+                // `ExpandedDown` read with HTTP 500 (TF400898) even when every
+                // descriptor alone succeeds.
+                let reply = az.get_vssps(
+                    "_apis/identities",
+                    &[
+                        (param, descriptor),
+                        ("queryMembership", "ExpandedDown"),
+                        ("api-version", AZ_API),
+                    ],
+                )?;
                 let found = items(&reply, "value").iter().find(|i| {
                     text(i, "descriptor") == Some(descriptor)
                         || text(i, "subjectDescriptor") == Some(descriptor)

@@ -66,6 +66,8 @@ exit 1
         );
         let az_key = r#"[ "$1" = rest ] || exit 2
 url="$7"; q=""
+# Like the live service: a batched ExpandedDown identities read is a 500.
+case "$url" in *_apis/identities\?*escriptors=*%2C*queryMembership=ExpandedDown*) echo "TF400898: An Internal Error Occurred (HTTP 500)" >&2; exit 1 ;; esac
 case "$url" in *\?*) q="${url#*\?}";; esac
 p="${url#*_apis/}"; p="${p%%\?*}"
 case "$p" in git/*|policy/*|build/*|graph/*) p=$(printf '%s' "$p" | cut -d/ -f1-2);; *) p="${p%%/*}";; esac
@@ -88,6 +90,7 @@ Add-Content -Path "$d\calls.log" -Value ($a -join ' ')
 if ($a[0] -eq 'api') { $key = ($a[1] -replace '[^A-Za-z0-9]', '_') }
 elseif ($a[0] -eq 'rest') {
   $url = $a[6]; $q = ''
+  if ($url -match '_apis/identities\?.*escriptors=[^&]*%2C.*queryMembership=ExpandedDown') { [Console]::Error.WriteLine('TF400898: An Internal Error Occurred (HTTP 500)'); exit 1 }
   if ($url.Contains('?')) { $q = $url.Substring($url.IndexOf('?') + 1) }
   $p = $url.Substring($url.IndexOf('_apis/') + 6).Split('?')[0]
   $seg = $p.Split('/')
