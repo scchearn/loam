@@ -6,6 +6,30 @@ All notable changes to loam are documented here. This file follows
 
 ## [Unreleased]
 
+## [1.5.4]
+
+Plugin 1.5.4 and runtime 1.5.4 ship together. `hub check` on Azure DevOps
+resolves collection groups and says exactly what a project admin's run
+cannot see.
+
+### Fixed
+
+- **Collection groups resolve.** Project ACLs name collection groups by a
+  short SID and the identities API answers with the canonical long one, so
+  they were left unresolved and the reader checks stayed `unknown`.
+- **Build Service identities read by name** (`customDisplayName`, not a
+  GUID) and are judged once, under `build-service-denied`, instead of also
+  appearing as an unintended reader in `reader-set`.
+
+### Changed
+
+- **Unknowns name their cause.** `readers/unresolved-groups` lists each
+  principal it could not expand, with the reason. `reader-set` names the
+  rows that left it open and, in `--verbose`, the computed reader set.
+  `inheritance` names its one unchecked part: a collection-level grant to
+  project Readers or Contributors.
+- **`--verbose` prints an `ok` row's detail** before its names.
+
 ## [1.5.3]
 
 Plugin 1.5.3 and runtime 1.5.3 ship together. `hub check` resolves group
