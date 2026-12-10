@@ -330,7 +330,7 @@ fn github_property(repo: &Value, prop: &str, value: &str) -> bool {
 
 // ------------------------------------------------------------ Azure DevOps
 
-fn encode(text: &str) -> String {
+pub(crate) fn encode(text: &str) -> String {
     let mut out = String::new();
     for b in text.bytes() {
         if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
@@ -342,7 +342,7 @@ fn encode(text: &str) -> String {
     out
 }
 
-fn az_rest_args(url: &str) -> Vec<String> {
+pub(crate) fn az_rest_args(url: &str) -> Vec<String> {
     [
         "rest",
         "--method",

@@ -113,8 +113,14 @@ else
   az extension show --name azure-devops >/dev/null 2>&1 || die "the az devops extension is not installed" 2
   [ -n "${AZURE_DEVOPS_EXT_PAT:-}" ] || die "refused: set a per-source AZURE_DEVOPS_EXT_PAT; promote never switches accounts" 3
   [ -n "$expect" ] || die "ado needs --expect-identity" 3
+  # The PAT's own identity (connectionData), not the az login account. Not `az devops invoke`:
+  # cloud organizations omit the Location area. The header goes by 0600 file, never argv.
+  hdr="$(mktemp "${TMPDIR:-/tmp}/loam-promote-auth-XXXXXX")" || die "mktemp failed"
+  printf '{"Authorization":"Basic %s"}' "$(printf ':%s' "$AZURE_DEVOPS_EXT_PAT" | base64 | tr -d '\n')" > "$hdr"
   # shellcheck disable=SC2016 # the JMESPath key "$value" is literal; the shell must not expand it
-  who="$(az devops invoke --area Location --resource connectionData --organization "$org" --api-version 7.1 --query 'authenticatedUser.properties.Account."$value"' -o tsv 2>/dev/null)" || die "refused: cannot determine the authenticated identity" 3
+  who="$(az rest --method get --url "${org%/}/_apis/connectionData" --skip-authorization-header --headers "@$hdr" --query 'authenticatedUser.properties.Account."$value"' -o tsv 2>/dev/null)"; rc=$?
+  rm -f "$hdr"
+  [ "$rc" -eq 0 ] || die "refused: cannot determine the authenticated identity" 3
   [ "$who" = "$expect" ] || die "refused: the authenticated account is not the expected identity" 3
   vis="$(az devops project show --project "$project" --organization "$org" --query visibility -o tsv 2>/dev/null)" || die "refused: cannot read project visibility" 3
   case "$vis" in private|Private) ;; *) die "refused: the hub project is not private" 3 ;; esac

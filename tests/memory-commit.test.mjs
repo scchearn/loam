@@ -540,10 +540,12 @@ test('isHubWorkspace: reads the clone map `loam hub code add` writes and forgets
     })}\n`);
     const clone = join(base, 'work', 'app');
     await mkdir(clone, { recursive: true });
-    const git = (args) => spawnSync('git', args, { cwd: clone, encoding: 'utf8' });
+    // A git hook's GIT_DIR/GIT_INDEX_FILE must not steer the fixture repo.
+    const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+    const git = (args) => spawnSync('git', args, { cwd: clone, encoding: 'utf8', env: clean });
     assert.equal(git(['init', '-q']).status, 0);
     assert.equal(git(['remote', 'add', 'origin', 'git@github.com:acme/app.git']).status, 0);
-    const env = { ...process.env, LOAM_CONFIG_DIR: configDir, LOAM_WORKSPACES: 'off' };
+    const env = { ...clean, LOAM_CONFIG_DIR: configDir, LOAM_WORKSPACES: 'off' };
     const loam = (args) => spawnSync(runtime, ['hub', 'code', ...args], { env, encoding: 'utf8' });
     assert.equal(await isHubWorkspace(clone, { env }), false, 'unbound clone');
     const added = loam(['add', clone]);

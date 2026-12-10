@@ -115,8 +115,15 @@ if ($Forge -eq 'github') {
     & az extension show --name azure-devops 2>&1 | Out-Null; if ($LASTEXITCODE -ne 0) { Die 'the az devops extension is not installed' 2 }
     if (-not $env:AZURE_DEVOPS_EXT_PAT) { Die 'refused: set a per-source AZURE_DEVOPS_EXT_PAT; promote never switches accounts' 3 }
     if (-not $ExpectIdentity) { Die 'ado needs -ExpectIdentity' 3 }
-    # The PAT-authenticated user (connectionData), not the az login account. JSON is parsed here to avoid native quoting.
-    $cd = (& az devops invoke --area Location --resource connectionData --organization $Org --api-version 7.1 -o json 2>$null | Out-String); if ($LASTEXITCODE -ne 0) { Die 'refused: cannot determine the authenticated identity' 3 }
+    # The PAT-authenticated user (connectionData), not the az login account. Not `az devops invoke`: cloud
+    # organizations omit the Location area. The header goes by file, never argv. JSON is parsed here to avoid native quoting.
+    $hdr = [System.IO.Path]::GetTempFileName()
+    try {
+        $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes(":$env:AZURE_DEVOPS_EXT_PAT"))
+        [System.IO.File]::WriteAllText($hdr, "{""Authorization"":""Basic $b64""}")
+        $cd = (& az rest --method get --url "$($Org.TrimEnd('/'))/_apis/connectionData" --skip-authorization-header --headers "@$hdr" -o json 2>$null | Out-String); $rc = $LASTEXITCODE
+    } finally { Remove-Item -LiteralPath $hdr -Force -ErrorAction SilentlyContinue }
+    if ($rc -ne 0) { Die 'refused: cannot determine the authenticated identity' 3 }
     $who = ''
     try { $who = ($cd | ConvertFrom-Json).authenticatedUser.properties.Account.'$value' } catch { }
     if ("$who".Trim() -ne $ExpectIdentity) { Die 'refused: the authenticated account is not the expected identity' 3 }

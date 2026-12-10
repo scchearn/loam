@@ -71,7 +71,9 @@ const FAKE_AZ = `#!/usr/bin/env bash
 echo "az $*" >> "$FAKE_DIR/calls.log"
 case "$1 $2" in
   "extension show") exit 0 ;;
-  "devops invoke") echo "\${FAKE_AZ_USER:-tester@example.invalid}" ;;
+  "rest --method")
+    while [ "$#" -gt 0 ]; do [ "$1" = --headers ] && cat "\${2#@}" > "$FAKE_DIR/az-headers.json"; shift; done
+    echo "\${FAKE_AZ_USER:-tester@example.invalid}" ;;
   "devops project") echo "\${FAKE_AZ_VISIBILITY:-private}" ;;
   "repos pr") if [ "$3" = "list" ]; then cat "$FAKE_DIR/az-prs.tsv" 2>/dev/null; else echo 42; fi ;;
 esac
@@ -486,7 +488,11 @@ test('azure devops binding checks the _git remote, visibility and the PAT identi
   assert.equal(ok.status, 0, ok.stderr + ok.stdout);
   assert.match(ok.stdout, /PR 42/u);
   const calls = await readFile(join(f.fake, 'calls.log'), 'utf8');
-  assert.match(calls, /devops invoke --area Location --resource connectionData/u);
+  // Identity from connectionData with the PAT as a Basic header read from a
+  // file: never `devops invoke` (cloud orgs lack Location), never on argv.
+  assert.match(calls, /rest --method get --url https:\/\/dev\.azure\.example\.test\/org\/_apis\/connectionData --skip-authorization-header --headers @/u);
+  assert.doesNotMatch(calls, /devops invoke|OnBhdA/u);
+  assert.equal(await readFile(join(f.fake, 'az-headers.json'), 'utf8'), '{"Authorization":"Basic OnBhdA=="}');
   assert.doesNotMatch(calls, /account show/u);
   assert.match(calls, /--description @/u, 'description passed by file');
   assert.deepEqual(remoteBranches(f), [`promote/${DAY}-s1`]);

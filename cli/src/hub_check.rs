@@ -7,10 +7,11 @@
 //! Rules this module keeps:
 //! - Read-only: only reads, never a write, never `gh auth switch` or
 //!   `az login`. The one non-GET call is a GraphQL query (a read-only POST).
-//! - The token comes from the environment (`GH_TOKEN`, or
-//!   `GH_ENTERPRISE_TOKEN` for a non-github.com host, and
-//!   `AZURE_DEVOPS_EXT_PAT`). Its identity is verified against the hub's
-//!   `admin_account` before any other read. Token values are never printed.
+//! - GitHub's token comes from the environment (`GH_TOKEN`, or
+//!   `GH_ENTERPRISE_TOKEN` for a non-github.com host); Azure DevOps reads as
+//!   the signed-in `az login` account through `az rest`. That identity is
+//!   verified against the hub's `admin_account` before any other read.
+//!   Token values are never printed.
 //! - Every child is time-bounded (the whole process tree is killed on
 //!   timeout), gets a null stdin, has every inherited `GIT_*` variable
 //!   stripped and `GIT_CONFIG_NOSYSTEM=1` plus `GIT_TERMINAL_PROMPT=0` set.
@@ -26,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::hub_sync::forge::{az_rest_args, encode};
 use crate::json::{self, Value};
 
 /// Exit codes: 0 all ok, 1 usage or configuration error, 2 drift, 3 unknown.
@@ -844,55 +846,72 @@ impl Gh {
     }
 }
 
-/// Azure DevOps through `az devops invoke`, read-only (`--http-method get`).
+/// Azure DevOps through `az rest`, read-only (`--method get`), as the
+/// signed-in `az login` account. Not `az devops invoke`: it resolves each
+/// area from the organization's area list, and cloud organizations omit
+/// `Location` and `Security`, so identity and ACL reads always failed.
 pub struct Az {
     tool: Tool,
     org_url: String,
+    /// Identities and Graph live on the vssps host for cloud organizations.
+    vssps_url: String,
 }
+
+/// The REST version every call pins, except Graph (preview only).
+const AZ_API: &str = "7.1";
+const AZ_GRAPH_API: &str = "7.1-preview.1";
 
 impl Az {
     pub fn new(host: &str, organization: &str) -> Result<Az, Fail> {
+        let vssps = if host.eq_ignore_ascii_case("dev.azure.com") {
+            "vssps.dev.azure.com"
+        } else {
+            host
+        };
         Ok(Az {
-            tool: Tool::new("az", "AZURE_DEVOPS_EXT_PAT")?,
-            org_url: format!("https://{host}/{organization}"),
+            // No credential in our environment: `az` mints the token for its
+            // signed-in account, which `check_azure` verifies first.
+            tool: Tool::with_env("az", Vec::new())?,
+            org_url: format!("https://{host}/{}", encode(organization)),
+            vssps_url: format!("https://{vssps}/{}", encode(organization)),
         })
     }
 
-    pub fn invoke(
-        &self,
-        area: &str,
-        resource: &str,
-        route: &[(&str, &str)],
-        query: &[(&str, &str)],
-    ) -> Result<Value, Fail> {
-        let mut args: Vec<String> = ["devops", "invoke", "--area", area, "--resource", resource]
+    /// GET `<org>/<path>` (`path` already encoded) with `query` encoded.
+    fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, Fail> {
+        self.fetch(&self.org_url, path, query)
+    }
+
+    /// GET on the vssps host (identities, Graph).
+    fn get_vssps(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, Fail> {
+        self.fetch(&self.vssps_url, path, query)
+    }
+
+    fn fetch(&self, base: &str, path: &str, query: &[(&str, &str)]) -> Result<Value, Fail> {
+        let query: Vec<String> = query
             .iter()
-            .map(|s| (*s).to_owned())
+            .map(|(k, v)| format!("{k}={}", encode(v)))
             .collect();
-        args.extend(
-            [
-                "--http-method",
-                "get",
-                "--api-version",
-                "7.1",
-                "--organization",
-                &self.org_url,
-                "--output",
-                "json",
-            ]
-            .iter()
-            .map(|s| (*s).to_owned()),
-        );
-        if !route.is_empty() {
-            args.push("--route-parameters".to_owned());
-            args.extend(route.iter().map(|(k, v)| format!("{k}={v}")));
-        }
+        let mut url = format!("{base}/{path}");
         if !query.is_empty() {
-            args.push("--query-parameters".to_owned());
-            args.extend(query.iter().map(|(k, v)| format!("{k}={v}")));
+            url.push('?');
+            url.push_str(&query.join("&"));
         }
-        let text = self.tool.exec(&args)?;
+        let text = self.tool.exec(&az_rest_args(&url))?;
         json::parse(&text).map_err(|_| Fail::Unavailable("unparseable reply"))
+    }
+
+    /// The Git namespace ACLs under `token`, recursively.
+    fn acls(&self, token: &str) -> Result<Value, Fail> {
+        self.get(
+            &format!("_apis/accesscontrollists/{GIT_NAMESPACE}"),
+            &[
+                ("token", token),
+                ("includeExtendedInfo", "True"),
+                ("recurse", "True"),
+                ("api-version", AZ_API),
+            ],
+        )
     }
 }
 
@@ -2284,11 +2303,13 @@ fn expand_identities(az: &Az, roots: &[String]) -> Result<Expansion, Fail> {
                 continue;
             }
             let joined = batch.join(",");
-            let reply = az.invoke(
-                "IMS",
-                "Identities",
-                &[],
-                &[(param, &joined), ("queryMembership", "ExpandedDown")],
+            let reply = az.get_vssps(
+                "_apis/identities",
+                &[
+                    (param, &joined),
+                    ("queryMembership", "ExpandedDown"),
+                    ("api-version", AZ_API),
+                ],
             )?;
             for descriptor in &batch {
                 let found = items(&reply, "value").iter().find(|i| {
@@ -2352,15 +2373,22 @@ fn check_azure(hub: &Hub, ctx: &mut Ctx) {
         Err(fail) => {
             ctx.failed(
                 "credentials",
-                "AZURE_DEVOPS_EXT_PAT and `az` (with the devops extension) on PATH",
+                "`az` on PATH, signed in with `az login`",
                 &fail,
             );
             return;
         }
     };
-    match az.invoke("Location", "ConnectionData", &[], &[]) {
+    // `connectionData` takes no api-version.
+    match az.get("_apis/connectionData", &[]) {
         Ok(doc) => {
+            // Entra descriptors end in `<tenant>\<account>`.
             let account = text(&doc, "authenticatedUser.properties.Account.$value")
+                .or_else(|| {
+                    text(&doc, "authenticatedUser.descriptor")
+                        .and_then(|d| d.rsplit_once('\\'))
+                        .map(|(_, a)| a)
+                })
                 .or_else(|| text(&doc, "authenticatedUser.providerDisplayName"));
             match account {
                 Some(a) if lower(a) == lower(&hub.admin_account) => {
@@ -2392,12 +2420,17 @@ fn check_azure(hub: &Hub, ctx: &mut Ctx) {
             return;
         }
     }
-    let project_doc = az.invoke("core", "projects", &[("projectId", project)], &[]);
-    let repo_doc = az.invoke(
-        "git",
-        "repositories",
-        &[("project", project), ("repositoryId", repo_name)],
-        &[],
+    let project_doc = az.get(
+        &format!("_apis/projects/{}", encode(project)),
+        &[("api-version", AZ_API)],
+    );
+    let repo_doc = az.get(
+        &format!(
+            "{}/_apis/git/repositories/{}",
+            encode(project),
+            encode(repo_name)
+        ),
+        &[("api-version", AZ_API)],
     );
     let ids = match (&project_doc, &repo_doc) {
         (Ok(p), Ok(r)) => text(p, "id")
@@ -2413,16 +2446,7 @@ fn check_azure(hub: &Hub, ctx: &mut Ctx) {
         );
         return;
     };
-    let acls = az.invoke(
-        "Security",
-        "AccessControlLists",
-        &[("securityNamespaceId", GIT_NAMESPACE)],
-        &[
-            ("token", "repoV2"),
-            ("includeExtendedInfo", "True"),
-            ("recurse", "True"),
-        ],
-    );
+    let acls = azure_acls(&az, &project_id);
     // The branch to audit: configured, else the repo's own default branch.
     let branch: Result<String, Fail> = match &hub.branch {
         Some(b) => Ok(b.clone()),
@@ -2463,6 +2487,51 @@ fn check_azure(hub: &Hub, ctx: &mut Ctx) {
     }
 }
 
+/// The Git ACLs that reach the hub repo. `collection` is false when only the
+/// project subtree could be read: the collection-level ACL (`repoV2`) needs
+/// Project Collection Administrator rights, which a project admin lacks.
+struct Acls {
+    doc: Value,
+    collection: bool,
+}
+
+const COLLECTION_UNREAD: &str = "the collection-level ACL is readable only by Project Collection Administrators, and a grant there could still allow this; everything below it was checked";
+
+/// Reads from the collection down; a project admin refused there falls back
+/// to the project subtree so the project and repo levels are still judged.
+fn azure_acls(az: &Az, project_id: &str) -> Result<Acls, Fail> {
+    match az.acls("repoV2") {
+        Ok(doc) => Ok(Acls {
+            doc,
+            collection: true,
+        }),
+        Err(Fail::Denied) => az.acls(&format!("repoV2/{project_id}")).map(|doc| Acls {
+            doc,
+            collection: false,
+        }),
+        Err(fail) => Err(fail),
+    }
+}
+
+/// Whether an unread collection ACL could still reach the chain's leaf:
+/// only when no ACL below it turned inheritance off.
+fn collection_blind(acls: &Acls, chain: &[&Value]) -> bool {
+    !acls.collection
+        && !chain
+            .iter()
+            .any(|a| boolean(a, "inheritPermissions") == Some(false))
+}
+
+/// `ok`, unless an unread collection ACL could still grant what the chain
+/// denies: then the setting is `unknown`, not passed.
+fn acl_ok(ctx: &mut Ctx, acls: &Acls, chain: &[&Value], name: &str, setting: &str) {
+    if !collection_blind(acls, chain) {
+        ctx.ok(name, setting);
+    } else {
+        ctx.unknown(name, setting, COLLECTION_UNREAD);
+    }
+}
+
 struct AzScope<'a> {
     branch: &'a str,
     organization: &'a str,
@@ -2472,11 +2541,9 @@ struct AzScope<'a> {
 }
 
 fn azure_policies(az: &Az, scope: &AzScope, branch: &str) -> Result<Vec<Value>, Fail> {
-    let reply = az.invoke(
-        "policy",
-        "Configurations",
-        &[("project", scope.project)],
-        &[],
+    let reply = az.get(
+        &format!("{}/_apis/policy/configurations", encode(scope.project)),
+        &[("api-version", AZ_API)],
     )?;
     let ref_name = format!("refs/heads/{branch}");
     Ok(items(&reply, "value")
@@ -2575,7 +2642,10 @@ fn reviewers_are_owners(az: &Az, policies: &[&Value], owners: &str) -> Result<bo
         }
     }
     let joined = ids.join(",");
-    let reply = az.invoke("IMS", "Identities", &[], &[("identityIds", &joined)])?;
+    let reply = az.get_vssps(
+        "_apis/identities",
+        &[("identityIds", &joined), ("api-version", AZ_API)],
+    )?;
     for id in ids {
         let entry = items(&reply, "value")
             .iter()
@@ -2590,7 +2660,7 @@ fn reviewers_are_owners(az: &Az, policies: &[&Value], owners: &str) -> Result<bo
     Ok(true)
 }
 
-fn azure_org_hub(hub: &Hub, az: &Az, scope: &AzScope, acls: &Result<Value, Fail>, ctx: &mut Ctx) {
+fn azure_org_hub(hub: &Hub, az: &Az, scope: &AzScope, acls: &Result<Acls, Fail>, ctx: &mut Ctx) {
     let policies = azure_policies(az, scope, scope.branch);
     match &policies {
         Err(fail) => {
@@ -2709,7 +2779,10 @@ fn azure_build_policy(az: &Az, scope: &AzScope, list: &[Value], ctx: &mut Ctx) {
         );
         return;
     };
-    match az.invoke("build", "Definitions", &[("project", scope.project)], &[]) {
+    match az.get(
+        &format!("{}/_apis/build/definitions", encode(scope.project)),
+        &[("api-version", AZ_API)],
+    ) {
         Ok(defs) => {
             let found = items(&defs, "value")
                 .iter()
@@ -2879,7 +2952,7 @@ fn azure_path_policy(hub: &Hub, az: &Az, list: &[Value], org_hub: bool, ctx: &mu
 
 /// "Bypass policies" (push and PR completion) and force push must be denied
 /// to every principal, resolved through the whole ACL chain.
-fn azure_bypass(acls: &Result<Value, Fail>, scope: &AzScope, ctx: &mut Ctx) {
+fn azure_bypass(acls: &Result<Acls, Fail>, scope: &AzScope, ctx: &mut Ctx) {
     let setting = "no principal can bypass policies";
     let force = "no principal can force push";
     match acls {
@@ -2887,11 +2960,16 @@ fn azure_bypass(acls: &Result<Value, Fail>, scope: &AzScope, ctx: &mut Ctx) {
             ctx.failed("no-bypass", setting, fail);
             ctx.failed("no-force-push", force, fail);
         }
-        Ok(doc) => {
-            let chain = relevant_acls(doc, scope.project_id, scope.repo_id, Some(scope.branch));
+        Ok(acls) => {
+            let chain = relevant_acls(
+                &acls.doc,
+                scope.project_id,
+                scope.repo_id,
+                Some(scope.branch),
+            );
             let forced = granted(&chain, PERM_FORCE_PUSH).len();
             if forced == 0 {
-                ctx.ok("no-force-push", force);
+                acl_ok(ctx, acls, &chain, "no-force-push", force);
             } else {
                 ctx.drift_detail(
                     "no-force-push",
@@ -2902,7 +2980,7 @@ fn azure_bypass(acls: &Result<Value, Fail>, scope: &AzScope, ctx: &mut Ctx) {
             }
             let bypass = granted(&chain, PERM_POLICY_EXEMPT | PERM_PR_BYPASS).len();
             if bypass == 0 {
-                ctx.ok("no-bypass", setting);
+                acl_ok(ctx, acls, &chain, "no-bypass", setting);
             } else {
                 ctx.drift_detail(
                     "no-bypass",
@@ -2920,22 +2998,27 @@ fn azure_bypass(acls: &Result<Value, Fail>, scope: &AzScope, ctx: &mut Ctx) {
 fn azure_edit_policies(
     hub: &Hub,
     az: &Az,
-    acls: &Result<Value, Fail>,
+    acls: &Result<Acls, Fail>,
     scope: &AzScope,
     ctx: &mut Ctx,
 ) {
     let setting = "only the owners group can edit branch policies";
-    let doc = match acls {
-        Ok(doc) => doc,
+    let acls = match acls {
+        Ok(acls) => acls,
         Err(fail) => {
             ctx.failed("edit-policies", setting, fail);
             return;
         }
     };
-    let chain = relevant_acls(doc, scope.project_id, scope.repo_id, Some(scope.branch));
+    let chain = relevant_acls(
+        &acls.doc,
+        scope.project_id,
+        scope.repo_id,
+        Some(scope.branch),
+    );
     let roots = granted(&chain, PERM_EDIT_POLICIES);
     if roots.is_empty() {
-        ctx.ok("edit-policies", setting);
+        acl_ok(ctx, acls, &chain, "edit-policies", setting);
         return;
     }
     let Some(owners) = hub.owners.as_deref() else {
@@ -2974,21 +3057,28 @@ fn azure_edit_policies(
                     "a principal holding Edit policies could not be resolved",
                 );
             } else {
-                ctx.ok("edit-policies", setting);
+                acl_ok(ctx, acls, &chain, "edit-policies", setting);
             }
         }
     }
 }
 
 /// Build Service identities must lack "Contribute to pull requests".
-fn azure_build_service(az: &Az, acls: &Result<Value, Fail>, scope: &AzScope, ctx: &mut Ctx) {
+fn azure_build_service(az: &Az, acls: &Result<Acls, Fail>, scope: &AzScope, ctx: &mut Ctx) {
     let setting = "Build Service identities lack Contribute to pull requests";
-    let Ok(doc) = acls else {
-        let fail = acls.as_ref().err().cloned().unwrap_or(Fail::Missing);
-        ctx.failed("build-service-no-pr-contribute", setting, &fail);
-        return;
+    let acls = match acls {
+        Ok(acls) => acls,
+        Err(fail) => {
+            ctx.failed("build-service-no-pr-contribute", setting, fail);
+            return;
+        }
     };
-    let chain = relevant_acls(doc, scope.project_id, scope.repo_id, Some(scope.branch));
+    let chain = relevant_acls(
+        &acls.doc,
+        scope.project_id,
+        scope.repo_id,
+        Some(scope.branch),
+    );
     let roots = granted(&chain, PERM_PR_CONTRIBUTE);
     match expand_identities(az, &roots) {
         Err(fail) => ctx.failed("build-service-no-pr-contribute", setting, &fail),
@@ -3008,7 +3098,7 @@ fn azure_build_service(az: &Az, acls: &Result<Value, Fail>, scope: &AzScope, ctx
                     "a group with Contribute to pull requests could not be expanded",
                 );
             } else {
-                ctx.ok("build-service-no-pr-contribute", setting);
+                acl_ok(ctx, acls, &chain, "build-service-no-pr-contribute", setting);
             }
         }
     }
@@ -3061,7 +3151,7 @@ fn azure_restricted_hub(
     az: &Az,
     scope: &AzScope,
     project_doc: &Result<Value, Fail>,
-    acls: &Result<Value, Fail>,
+    acls: &Result<Acls, Fail>,
     ctx: &mut Ctx,
 ) {
     match project_doc {
@@ -3083,18 +3173,20 @@ fn azure_restricted_hub(
         set: BTreeSet::new(),
         unreadable: false,
     };
-    let Ok(acl_doc) = acls else {
-        let fail = acls.as_ref().err().cloned().unwrap_or(Fail::Missing);
-        ctx.failed("readers/repo-acl", "the repository ACL", &fail);
-        ctx.unknown(
-            "reader-set",
-            "R(restricted) equals the intended readers plus break-glass accounts",
-            "the repository ACL could not be read",
-        );
-        return;
+    let acls = match acls {
+        Ok(acls) => acls,
+        Err(fail) => {
+            ctx.failed("readers/repo-acl", "the repository ACL", fail);
+            ctx.unknown(
+                "reader-set",
+                "R(restricted) equals the intended readers plus break-glass accounts",
+                "the repository ACL could not be read",
+            );
+            return;
+        }
     };
     // Read is a repo-level permission: the chain stops at the repo token.
-    let chain = relevant_acls(acl_doc, scope.project_id, scope.repo_id, None);
+    let chain = relevant_acls(&acls.doc, scope.project_id, scope.repo_id, None);
 
     // Inheritance Off, or the project's Readers/Contributors lack Read.
     let project_token = format!("repoV2/{}", scope.project_id);
@@ -3109,6 +3201,16 @@ fn azure_restricted_hub(
         .copied()
         .filter(|a| matches!(text(a, "token"), Some(t) if t == "repoV2" || t == project_token))
         .collect();
+    // With inheritance on, an unread collection ACL could add readers.
+    let blind = collection_blind(acls, &chain);
+    if blind {
+        readers.unreadable = true;
+        ctx.unknown(
+            "readers/collection-acl",
+            "the collection-level ACL adds no readers",
+            COLLECTION_UNREAD,
+        );
+    }
     let broad_roots = granted(&ancestors, PERM_READ);
     let inheritance_setting =
         "repo inheritance is Off, or project Readers and Contributors lack Read";
@@ -3119,8 +3221,10 @@ fn azure_restricted_hub(
                 let n = n.to_ascii_lowercase();
                 n.ends_with("\\readers") || n.ends_with("\\contributors")
             });
-            if !inherit || !broad {
+            if !inherit {
                 ctx.ok("inheritance", inheritance_setting);
+            } else if !broad {
+                acl_ok(ctx, acls, &chain, "inheritance", inheritance_setting);
             } else {
                 ctx.drift(
                     "inheritance",
@@ -3168,7 +3272,13 @@ fn azure_restricted_hub(
                     "an Entra group or identity could not be expanded; attest its membership by hand",
                 );
             }
-            if build == 0 {
+            if build == 0 && blind {
+                ctx.unknown(
+                    "build-service-denied",
+                    "Build Service identities are denied Read",
+                    COLLECTION_UNREAD,
+                );
+            } else if build == 0 {
                 ctx.ok(
                     "build-service-denied",
                     "Build Service identities are denied Read",
@@ -3192,14 +3302,16 @@ fn azure_restricted_hub(
         "[{}]\\project collection administrators",
         lower(scope.organization)
     );
-    let pca = az.invoke("Graph", "Groups", &[], &[]).and_then(|reply| {
-        let descriptor = items(&reply, "value")
-            .iter()
-            .find(|g| text(g, "principalName").is_some_and(|n| lower(n) == pca_name))
-            .and_then(|g| text(g, "descriptor").map(str::to_owned))
-            .ok_or(Fail::Unavailable("the PCA group was not found"))?;
-        expand_identities(az, &[descriptor])
-    });
+    let pca = az
+        .get_vssps("_apis/graph/groups", &[("api-version", AZ_GRAPH_API)])
+        .and_then(|reply| {
+            let descriptor = items(&reply, "value")
+                .iter()
+                .find(|g| text(g, "principalName").is_some_and(|n| lower(n) == pca_name))
+                .and_then(|g| text(g, "descriptor").map(str::to_owned))
+                .ok_or(Fail::Unavailable("the PCA group was not found"))?;
+            expand_identities(az, &[descriptor])
+        });
     match pca {
         Ok(exp) => {
             let mut names: Vec<String> = exp.users.iter().cloned().collect();
@@ -3233,7 +3345,10 @@ fn azure_restricted_hub(
 /// CI-pivot settings of the project: job authorization scope, protected YAML
 /// repository access, and classic pipelines disabled.
 fn azure_ci_settings(az: &Az, project: &str, ctx: &mut Ctx) {
-    match az.invoke("build", "GeneralSettings", &[("project", project)], &[]) {
+    match az.get(
+        &format!("{}/_apis/build/generalsettings", encode(project)),
+        &[("api-version", AZ_API)],
+    ) {
         Ok(doc) => {
             let wanted = Ok(doc);
             for (name, path, setting, fix) in [
@@ -3280,7 +3395,10 @@ fn azure_ci_settings(az: &Az, project: &str, ctx: &mut Ctx) {
 }
 
 fn azure_no_pipelines(az: &Az, project: &str, ctx: &mut Ctx) {
-    match az.invoke("build", "Definitions", &[("project", project)], &[]) {
+    match az.get(
+        &format!("{}/_apis/build/definitions", encode(project)),
+        &[("api-version", AZ_API)],
+    ) {
         Ok(defs) => {
             let n = items(&defs, "value").len();
             if n == 0 {
