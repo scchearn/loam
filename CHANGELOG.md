@@ -6,6 +6,20 @@ All notable changes to loam are documented here. This file follows
 
 ## [Unreleased]
 
+## [1.5.3]
+
+Plugin 1.5.3 and runtime 1.5.3 ship together. `hub check` resolves group
+membership on live Azure DevOps organizations.
+
+### Fixed
+
+- **Reader and inheritance checks on Azure DevOps** came back `unknown`:
+  Azure DevOps answers a batched identities read with full membership
+  (`queryMembership=ExpandedDown`) with HTTP 500 (TF400898), even when each
+  descriptor alone succeeds. `hub check` now expands one descriptor per
+  request, so `inheritance`, `readers/repo-acl`, `readers/pca` and the
+  reader set resolve, including for a project admin.
+
 ## [1.5.2]
 
 Plugin 1.5.2 and runtime 1.5.2 ship together. `hub check` and hub
