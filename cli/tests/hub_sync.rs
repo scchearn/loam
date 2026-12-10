@@ -6185,3 +6185,44 @@ fn candidate_whose_directory_is_unavailable_this_run_is_kept() {
 }
 
 // ----------------------------------------------------------------- end T3
+
+#[test]
+fn hub_list_names_each_synced_hub_with_its_tier_and_hides_paths() {
+    let c = code_world(&[CLIENT_URL], &[]);
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_loam"))
+            .args(["hub", "list"])
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    let (code, text) = run(&[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains(&format!("{} engagement live", c.col)),
+        "{text}"
+    );
+    assert!(text.contains("<restricted:1>"), "{text}");
+    let registry = loam::hub_sync::registry::Registry::load(
+        &loam::hub_sync::registry::Registry::default_path().unwrap(),
+    )
+    .unwrap();
+    let path = &registry.entries[0].path;
+    assert!(!text.contains(path.as_str()), "{text}");
+    let (_, verbose) = run(&["--verbose"]);
+    assert!(verbose.contains(path.as_str()), "{verbose}");
+    let (code, json) = run(&["--json"]);
+    assert_eq!(code, Some(0));
+    let doc = loam::json::parse(json.trim()).unwrap();
+    let hubs = doc.get("hubs").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(hubs.len(), 1);
+    assert_eq!(
+        hubs[0].get("tier").and_then(|v| v.as_str()),
+        Some("engagement")
+    );
+    assert_eq!(run(&["--bogus"]).0, Some(1));
+}

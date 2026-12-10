@@ -12,6 +12,7 @@ pub mod engine;
 pub mod forge;
 pub mod index;
 pub mod links;
+pub mod list_cli;
 pub mod registry;
 pub mod repo_key;
 pub mod revoke;

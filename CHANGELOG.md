@@ -6,6 +6,12 @@ All notable changes to loam are documented here. This file follows
 
 ## [Unreleased]
 
+### Added
+
+- **`loam hub list [--json] [--verbose]`** prints each hub this machine
+  syncs: collection, tier, state and granting source. Registry read only;
+  paths are restricted tags unless `--verbose`.
+
 ## [1.5.5]
 
 Plugin 1.5.5 and runtime 1.5.5 ship together. A repo with its own loam can
