@@ -6,6 +6,12 @@ All notable changes to loam are documented here. This file follows
 
 ## [Unreleased]
 
+## [1.5.6]
+
+Plugin 1.5.6 and runtime 1.5.6 ship together. `hub list` shows every repo
+the forge lists, marked hub or not, and one org-wide source can carry hubs
+of every tier.
+
 ### Added
 
 - **`loam hub list [--local] [--json] [--verbose]`** lists every repo the
