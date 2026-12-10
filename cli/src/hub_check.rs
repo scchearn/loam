@@ -1742,7 +1742,8 @@ fn github_engagement_hub(hub: &Hub, gh: &Gh, ctx: &mut Ctx) {
 /// Reader classes of a restricted hub.
 struct Readers {
     set: BTreeSet<String>,
-    unreadable: bool,
+    /// The rows whose reader class could not be enumerated.
+    gaps: Vec<String>,
 }
 
 impl Readers {
@@ -1767,7 +1768,7 @@ impl Readers {
                 ctx.names(names);
             }
             Err(fail) => {
-                self.unreadable = true;
+                self.gaps.push(name.clone());
                 ctx.failed(&name, setting, &fail);
             }
         }
@@ -1795,12 +1796,19 @@ impl Readers {
                 ),
             );
             ctx.names(extra);
-        } else if self.unreadable {
+        } else if !self.gaps.is_empty() {
+            // Every enumerated reader is intended; only the gaps are open.
             ctx.unknown(
                 "reader-set",
                 setting,
-                "one or more reader classes could not be enumerated",
+                &format!(
+                    "every enumerated reader is intended; unknown only because of {}",
+                    self.gaps.join(", ")
+                ),
             );
+            let mut found: Vec<String> = self.set.iter().cloned().collect();
+            found.sort();
+            ctx.names(found);
         } else if !missing.is_empty() {
             ctx.drift_detail(
                 "reader-set",
@@ -1907,7 +1915,7 @@ fn github_restricted_hub(
 
     let mut readers = Readers {
         set: BTreeSet::new(),
-        unreadable: false,
+        gaps: Vec::new(),
     };
     readers.class(
         ctx,
@@ -2224,7 +2232,9 @@ struct Expansion {
     users: BTreeSet<String>,
     /// Requested descriptor to display name.
     names: BTreeMap<String, String>,
-    unresolved: usize,
+    /// Principals that could not be expanded, each with the reason, so
+    /// they can be attested by hand.
+    unresolved: Vec<String>,
     build_services: BTreeSet<String>,
     /// Every resolved user: (name, requested descriptor, is a build service).
     leaves: Vec<(String, String, bool)>,
@@ -2249,10 +2259,26 @@ impl Expansion {
 }
 
 fn account_of(identity: &Value) -> String {
+    // A Build Service identity's account and providerDisplayName are a bare
+    // GUID; customDisplayName ("<project> Build Service (<org>)") is readable.
+    if is_build_service(identity) {
+        if let Some(name) = text(identity, "customDisplayName").filter(|n| !n.is_empty()) {
+            return name.to_owned();
+        }
+    }
     text(identity, "properties.Account.$value")
         .or_else(|| text(identity, "providerDisplayName"))
         .unwrap_or("")
         .to_owned()
+}
+
+/// A principal's name for a report line, falling back to its descriptor.
+fn label<'a>(name: &'a str, descriptor: &'a str) -> &'a str {
+    if name.is_empty() {
+        descriptor
+    } else {
+        name
+    }
 }
 
 /// A Build Service identity: a `ServiceIdentity` descriptor, or an account or
@@ -2279,7 +2305,7 @@ fn expand_identities(az: &Az, roots: &[String]) -> Result<Expansion, Fail> {
     let mut expansion = Expansion {
         users: BTreeSet::new(),
         names: BTreeMap::new(),
-        unresolved: 0,
+        unresolved: Vec::new(),
         build_services: BTreeSet::new(),
         leaves: Vec::new(),
         parents: BTreeMap::new(),
@@ -2314,12 +2340,24 @@ fn expand_identities(az: &Az, roots: &[String]) -> Result<Expansion, Fail> {
                         ("api-version", AZ_API),
                     ],
                 )?;
-                let found = items(&reply, "value").iter().find(|i| {
-                    text(i, "descriptor") == Some(descriptor)
-                        || text(i, "subjectDescriptor") == Some(descriptor)
-                });
+                // ACLs name collection groups by a short SID that the reply
+                // returns in canonical long form, so with one descriptor per
+                // request a lone reply entry is the answer.
+                let value = items(&reply, "value");
+                let found = value
+                    .iter()
+                    .find(|i| {
+                        text(i, "descriptor") == Some(descriptor)
+                            || text(i, "subjectDescriptor") == Some(descriptor)
+                    })
+                    .or_else(|| match value {
+                        [only] if !only.is_null() => Some(only),
+                        _ => None,
+                    });
                 let Some(identity) = found else {
-                    expansion.unresolved += 1;
+                    expansion
+                        .unresolved
+                        .push(format!("{descriptor} (not returned by the identities API)"));
                     continue;
                 };
                 let name = account_of(identity);
@@ -2333,7 +2371,10 @@ fn expand_identities(az: &Az, roots: &[String]) -> Result<Expansion, Fail> {
                     .flatten()
                     .any(|d| d.starts_with("aadgp."));
                     if entra {
-                        expansion.unresolved += 1;
+                        expansion.unresolved.push(format!(
+                            "{} (Entra group: members not expandable)",
+                            label(&name, descriptor)
+                        ));
                     }
                     match val(identity, "members").and_then(Value::as_array) {
                         Some(members) => {
@@ -2346,10 +2387,15 @@ fn expand_identities(az: &Az, roots: &[String]) -> Result<Expansion, Fail> {
                                 next.push(member.to_owned());
                             }
                         }
-                        None => expansion.unresolved += 1,
+                        None => expansion.unresolved.push(format!(
+                            "{} (group without a member list)",
+                            label(&name, descriptor)
+                        )),
                     }
                 } else if name.is_empty() {
-                    expansion.unresolved += 1;
+                    expansion
+                        .unresolved
+                        .push(format!("{descriptor} (identity without an account name)"));
                 } else {
                     let build = is_build_service(identity);
                     if build {
@@ -3052,12 +3098,13 @@ fn azure_edit_policies(
                     "Deny `Edit policies` to every group except the owners group.",
                     &format!("{foreign} principal(s) beyond the owners can edit policies"),
                 );
-            } else if exp.unresolved > 0 {
+            } else if !exp.unresolved.is_empty() {
                 ctx.unknown(
                     "edit-policies",
                     setting,
                     "a principal holding Edit policies could not be resolved",
                 );
+                ctx.names(exp.unresolved.clone());
             } else {
                 acl_ok(ctx, acls, &chain, "edit-policies", setting);
             }
@@ -3093,12 +3140,13 @@ fn azure_build_service(az: &Az, acls: &Result<Acls, Fail>, scope: &AzScope, ctx:
                     "Deny `Contribute to pull requests` to the project and collection Build Service identities.",
                     &format!("{found} Build Service identity(ies) can contribute"),
                 );
-            } else if exp.unresolved > 0 {
+            } else if !exp.unresolved.is_empty() {
                 ctx.unknown(
                     "build-service-no-pr-contribute",
                     setting,
                     "a group with Contribute to pull requests could not be expanded",
                 );
+                ctx.names(exp.unresolved.clone());
             } else {
                 acl_ok(ctx, acls, &chain, "build-service-no-pr-contribute", setting);
             }
@@ -3173,7 +3221,7 @@ fn azure_restricted_hub(
 
     let mut readers = Readers {
         set: BTreeSet::new(),
-        unreadable: false,
+        gaps: Vec::new(),
     };
     let acls = match acls {
         Ok(acls) => acls,
@@ -3206,7 +3254,7 @@ fn azure_restricted_hub(
     // With inheritance on, an unread collection ACL could add readers.
     let blind = collection_blind(acls, &chain);
     if blind {
-        readers.unreadable = true;
+        readers.gaps.push("readers/collection-acl".to_owned());
         ctx.unknown(
             "readers/collection-acl",
             "the collection-level ACL adds no readers",
@@ -3225,8 +3273,14 @@ fn azure_restricted_hub(
             });
             if !inherit {
                 ctx.ok("inheritance", inheritance_setting);
+            } else if !broad && collection_blind(acls, &chain) {
+                ctx.unknown(
+                    "inheritance",
+                    inheritance_setting,
+                    "project Readers and Contributors lack Read at the project and repo; only a collection-level grant to them is unchecked (readable by Project Collection Administrators)",
+                );
             } else if !broad {
-                acl_ok(ctx, acls, &chain, "inheritance", inheritance_setting);
+                ctx.ok("inheritance", inheritance_setting);
             } else {
                 ctx.drift(
                     "inheritance",
@@ -3247,32 +3301,44 @@ fn azure_restricted_hub(
     match expand_identities(az, &roots) {
         Ok(exp) => {
             let mut users: BTreeSet<String> = BTreeSet::new();
-            let mut build = 0usize;
+            let mut builds: BTreeSet<String> = BTreeSet::new();
             for (name, descriptor, is_build) in &exp.leaves {
                 if effective(&chain, &exp.principals_of(descriptor), PERM_READ) {
                     users.insert(name.clone());
                     if *is_build {
-                        build += 1;
+                        builds.insert(name.clone());
                     }
                 }
             }
+            let build = builds.len();
             let found: Vec<String> = users.iter().cloned().collect();
             ctx.push(
                 "readers/repo-acl",
                 Status::Ok,
                 "the repository ACL expanded through groups, with Deny and inheritance applied per user",
                 "",
-                &format!("{} principal(s) enumerated", found.len()),
+                &if build == 0 {
+                    format!("{} principal(s) enumerated", found.len())
+                } else {
+                    format!(
+                        "{} principal(s) enumerated; {build} Build Service identity(ies) among them are judged under build-service-denied",
+                        found.len()
+                    )
+                },
             );
             ctx.names(found);
-            readers.set.extend(users.iter().map(|u| lower(u)));
-            if exp.unresolved > 0 {
-                readers.unreadable = true;
+            // Build Service identities are judged once, by build-service-denied.
+            readers
+                .set
+                .extend(users.difference(&builds).map(|u| lower(u)));
+            if !exp.unresolved.is_empty() {
+                readers.gaps.push("readers/unresolved-groups".to_owned());
                 ctx.unknown(
                     "readers/unresolved-groups",
                     "every group in the ACL resolves to members",
-                    "an Entra group or identity could not be expanded; attest its membership by hand",
+                    "these principals could not be expanded; attest their membership by hand",
                 );
+                ctx.names(exp.unresolved.clone());
             }
             if build == 0 && blind {
                 ctx.unknown(
@@ -3292,10 +3358,11 @@ fn azure_restricted_hub(
                     "Deny Read to the project and collection Build Service identities on the repository.",
                     &format!("{build} Build Service identity(ies) can read"),
                 );
+                ctx.names(builds.into_iter().collect());
             }
         }
         Err(fail) => {
-            readers.unreadable = true;
+            readers.gaps.push("readers/repo-acl".to_owned());
             ctx.failed("readers/repo-acl", "the repository ACL expansion", &fail);
         }
     }
@@ -3327,17 +3394,18 @@ fn azure_restricted_hub(
             );
             ctx.names(names);
             readers.set.extend(exp.users.iter().map(|u| lower(u)));
-            if exp.unresolved > 0 {
-                readers.unreadable = true;
+            if !exp.unresolved.is_empty() {
+                readers.gaps.push("readers/pca-unresolved".to_owned());
                 ctx.unknown(
                     "readers/pca-unresolved",
                     "every PCA member resolves",
                     "a PCA member group could not be expanded",
                 );
+                ctx.names(exp.unresolved.clone());
             }
         }
         Err(fail) => {
-            readers.unreadable = true;
+            readers.gaps.push("readers/pca".to_owned());
             ctx.failed("readers/pca", "Project Collection Administrators", &fail);
         }
     }
@@ -3497,6 +3565,10 @@ pub fn render_text(reports: &[HubReport], verbose: bool, allow_unknown: bool) ->
                 out.push_str(&format!("      fix: {}\n", check.fix));
             }
             if verbose && !check.names.is_empty() {
+                // An ok row's detail says what its names are.
+                if check.status == Status::Ok && !check.detail.is_empty() {
+                    out.push_str(&format!("      detail: {}\n", check.detail));
+                }
                 out.push_str(&format!("      names: {}\n", check.names.join(", ")));
             }
         }

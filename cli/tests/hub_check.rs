@@ -73,6 +73,8 @@ p="${url#*_apis/}"; p="${p%%\?*}"
 case "$p" in git/*|policy/*|build/*|graph/*) p=$(printf '%s' "$p" | cut -d/ -f1-2);; *) p="${p%%/*}";; esac
 t=""; case "$q" in *token=*) t="${q#*token=}"; t="_${t%%&*}";; esac
 key=$(printf '%s%s' "$p" "$t" | sed 's/[^A-Za-z0-9]/_/g')
+# A per-descriptor identities reply, when the test supplies one.
+case "$q" in *escriptors=*) k2="${q#*escriptors=}"; k2=$(printf 'identities_%s' "${k2%%&*}" | sed 's/[^A-Za-z0-9]/_/g'); [ -f "$d/$k2.json" ] && key="$k2" ;; esac
 "#;
         let az = format!("#!/bin/sh\n{common}{az_key}{tail}");
         for (name, body) in [("gh", gh), ("az", az)] {
@@ -98,6 +100,7 @@ elseif ($a[0] -eq 'rest') {
   $t = ''
   if ($q -match '(^|&)token=([^&]*)') { $t = '_' + $Matches[2] }
   $key = (($p + $t) -replace '[^A-Za-z0-9]', '_')
+  if ($q -match '(^|&)(subjectD|d)escriptors=([^&]*)') { $k2 = ('identities_' + $Matches[3]) -replace '[^A-Za-z0-9]', '_'; if (Test-Path "$d\$k2.json") { $key = $k2 } }
 }
 else { exit 2 }
 if (Test-Path "$d\$key.json") {
@@ -2288,6 +2291,16 @@ fn azure_restricted_project_admin_cannot_confirm_the_reader_set() {
     let text = out(&o);
     assert_eq!(code(&o), 3, "{text}");
     assert!(text.contains("[unknown] readers/collection-acl"), "{text}");
+    // reader-set names the gap instead of a generic reason.
+    assert!(
+        text.contains("unknown only because of readers/collection-acl"),
+        "{text}"
+    );
+    // Inheritance names the one open part, not the generic reason.
+    assert!(
+        text.contains("only a collection-level grant to them is unchecked"),
+        "{text}"
+    );
 }
 
 /// The signed-in account comes from `connectionData`; an Entra descriptor
@@ -2302,4 +2315,111 @@ fn azure_identity_from_the_entra_descriptor() {
     );
     let o = w.run(&["check"]);
     assert_eq!(code(&o), 0, "{}", out(&o));
+}
+
+/// The identities reply for one descriptor, keyed as the fake sees the
+/// percent-encoded query value.
+fn az_identity(w: &World, descriptor: &str, body: &str) {
+    let encoded: String = descriptor
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    w.az(&format!("identities_{encoded}"), body);
+}
+
+/// ACLs name collection groups by a short SID; the identities API answers
+/// with the canonical long one. The lone reply entry is still that group.
+#[test]
+fn azure_short_collection_sid_resolves_to_its_long_form() {
+    let w = World::new();
+    azure_restricted(&w);
+    let short = "Microsoft.TeamFoundation.Identity;S-1-9-1-2-3-4-5-0-0-0-0-1";
+    let long = "Microsoft.TeamFoundation.Identity;S-1-9-1-2-3-4-5-6-0-0-0-0-1";
+    w.az(
+        "accesscontrollists_repoV2",
+        &acls(&[acl(
+            "repoV2/P1/R1",
+            Some(false),
+            &[ace(G1, 2, 0), ace(short, 2, 0)],
+        )]),
+    );
+    az_identity(
+        &w,
+        short,
+        &format!(
+            r#"{{"value":[{}]}}"#,
+            group(long, "[orgz]\\Project Collection Service Accounts", &[U1])
+        ),
+    );
+    let o = w.run(&["check"]);
+    assert_eq!(code(&o), 0, "{}", out(&o));
+    assert!(!out(&o).contains("unresolved"), "{}", out(&o));
+}
+
+/// A Build Service identity reads as its customDisplayName, not its GUID,
+/// and is reported once, by build-service-denied, not again in reader-set.
+#[test]
+fn azure_build_service_is_named_and_reported_once() {
+    let w = World::new();
+    azure_restricted(&w);
+    let b1 = "Microsoft.TeamFoundation.ServiceIdentity;b1";
+    w.az(
+        "accesscontrollists_repoV2",
+        &acls(&[acl(
+            "repoV2/P1/R1",
+            Some(false),
+            &[ace(G1, 2, 0), ace(b1, 2, 0)],
+        )]),
+    );
+    az_identity(
+        &w,
+        b1,
+        &format!(
+            r#"{{"value":[{{"descriptor":"{b1}","isContainer":false,"providerDisplayName":"0f0f0f0f-guid","customDisplayName":"projr Build Service (orgz)","properties":{{"Account":{{"$value":"0f0f0f0f-guid"}}}}}}]}}"#
+        ),
+    );
+    let o = w.run(&["check", "--verbose"]);
+    let text = out(&o);
+    assert_eq!(code(&o), 2, "{text}");
+    assert!(text.contains("[drift] build-service-denied"), "{text}");
+    assert!(!text.contains("[drift] reader-set"), "{text}");
+    assert!(text.contains("projr Build Service (orgz)"), "{text}");
+    assert!(!text.contains("0f0f0f0f-guid"), "{text}");
+    assert!(text.contains("judged under build-service-denied"), "{text}");
+}
+
+/// An unresolved principal is named, with the reason, so it can be
+/// attested by hand.
+#[test]
+fn azure_unresolved_principals_are_named() {
+    let w = World::new();
+    azure_restricted(&w);
+    let gone = "Microsoft.TeamFoundation.Identity;gone";
+    w.az(
+        "accesscontrollists_repoV2",
+        &acls(&[acl(
+            "repoV2/P1/R1",
+            Some(false),
+            &[ace(G1, 2, 0), ace(gone, 2, 0)],
+        )]),
+    );
+    az_identity(&w, gone, r#"{"value":[]}"#);
+    let o = w.run(&["check", "--verbose"]);
+    let text = out(&o);
+    assert_eq!(code(&o), 3, "{text}");
+    assert!(
+        text.contains("[unknown] readers/unresolved-groups"),
+        "{text}"
+    );
+    assert!(
+        text.contains("identity;gone (not returned by the identities api)")
+            || text.contains("Identity;gone (not returned by the identities API)"),
+        "{text}"
+    );
 }
