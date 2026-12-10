@@ -1,7 +1,8 @@
 // Hub detection shared by every background writer (harvest, memory-commit, opt-in ingest).
 // A hub is a shared, reviewed repository: automation must never commit into it.
 // A client code clone bound to (or proposed for) an engagement hub is skipped the same way:
-// its memory lives in the hub, and loam artifacts never land in a client repo.
+// its memory lives in the hub, and loam artifacts never land in a client repo. A bound repo
+// with its own loam is not skipped: it keeps its own memory and only links the hub.
 // An adopted hub checkout (the user's own working copy bound by `hub checkout add`) is a hub too.
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
@@ -111,9 +112,20 @@ export async function isAdoptedCheckout(top, { env = process.env, platform = pro
   });
 }
 
+// A repo has its own loam when its wiki root (`wiki/`, else the root) holds SCHEMA.md,
+// index.md or log.md: the runtime's `resolve_wiki_root` rule.
+export async function hasOwnWiki(top) {
+  for (const dir of [join(top, 'wiki'), top]) {
+    for (const name of ['SCHEMA.md', 'index.md', 'log.md']) {
+      if (await exists(join(dir, name))) return true;
+    }
+  }
+  return false;
+}
+
 // A workspace is a hub when `.loam-hub.json` exists at its git repo root, when that root
-// is a bound or candidate engagement clone in the clone map, or when it is an adopted
-// hub checkout in the checkout map.
+// is a bound or candidate engagement clone without its own loam in the clone map, or when
+// it is an adopted hub checkout in the checkout map.
 export async function isHubWorkspace(root, { env = process.env, platform = process.platform } = {}) {
   let top;
   try {
@@ -121,5 +133,6 @@ export async function isHubWorkspace(root, { env = process.env, platform = proce
     if (top === null) return false;
     if (await exists(join(top, HUB_MARKER))) return true;
   } catch { return false; }
-  return await isEngagementClone(top, { env, platform }) || isAdoptedCheckout(top, { env, platform });
+  if (await isAdoptedCheckout(top, { env, platform })) return true;
+  return await isEngagementClone(top, { env, platform }) && !(await hasOwnWiki(top));
 }

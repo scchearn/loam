@@ -378,7 +378,8 @@ fn under_hub(codebase_root: &Path) -> bool {
     root.ancestors()
         .skip(1)
         .any(|dir| dir.join(".loam-hub.json").is_file())
-        || bound_clone_name(codebase_root).is_some()
+        || (bound_clone_name(codebase_root).is_some()
+            && crate::state::resolve_wiki_root(codebase_root).is_none())
 }
 
 /// The page and body-store name of a clone bound with `hub code add`: the bound link's repo
@@ -404,7 +405,10 @@ fn is_inside(path: &Path, root: &Path) -> bool {
 /// from its link (see `bound_clone_name`); otherwise the folder name, restricted to characters
 /// safe in a path component.
 fn repo_store_name(codebase_root: &Path) -> String {
-    if let Some(name) = bound_clone_name(codebase_root) {
+    // A repo with its own loam names its pages like any other workspace.
+    if let Some(name) = bound_clone_name(codebase_root)
+        .filter(|_| crate::state::resolve_wiki_root(codebase_root).is_none())
+    {
         return name;
     }
     let name = fs::canonicalize(codebase_root)

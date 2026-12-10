@@ -97,7 +97,6 @@ pub(crate) fn aggregate(workspace: &Path, fast: bool) -> String {
         .take(5)
         .map(|checkpoint| checkpoint_json(checkpoint, false))
         .collect::<Vec<_>>();
-    let hints_json = format!("[{}]", hints.join(","));
     let hub_tier_json = hub
         .as_ref()
         .map(|hub| format!(",\"hub_tier\":\"{}\"", hub.tier))
@@ -107,12 +106,15 @@ pub(crate) fn aggregate(workspace: &Path, fast: bool) -> String {
         .and_then(|hub| hub.code_repos.as_ref())
         .map(|repos| format!(",\"code_repos\":{}", repos.to_json()))
         .unwrap_or_default();
-    // Only an unbound loam can be a hub checkout waiting to be adopted.
+    // Only an unbound loam can be a hub checkout waiting to be adopted, or a
+    // repo with its own loam linked to (or matching) an engagement hub.
     let hub_candidate_json = if hub.is_none() {
-        hub_checkout_candidate(workspace)
+        let linked = linked_engagement_json(&engagement_for(workspace), &mut hints);
+        format!("{}{linked}", hub_checkout_candidate(workspace))
     } else {
         String::new()
     };
+    let hints_json = format!("[{}]", hints.join(","));
     let latest_json = latest_checkpoint.unwrap_or_else(|| "null".to_owned());
     let recent_json = format!("[{}]", recent_checkpoints.join(","));
     let git_json = git_status
@@ -558,6 +560,91 @@ fn engagement_for(workspace: &Path) -> Engagement {
                 collections,
                 toplevel,
             }
+        }
+    }
+}
+
+/// A repo with its own loam keeps its memory: a binding links it to an
+/// engagement hub for context and promotion instead of routing memory there.
+fn linked_engagement_json(engagement: &Engagement, hints: &mut Vec<String>) -> String {
+    use crate::json::Value;
+    let text = |value: &str| Value::String(value.to_owned());
+    match engagement {
+        Engagement::None => String::new(),
+        Engagement::Hub {
+            path,
+            wiki_root,
+            collection,
+            tier,
+        } => {
+            add_hint(
+                hints,
+                "linked_hub",
+                "maintenance",
+                "info",
+                "This repo keeps its own memory and is linked to an engagement hub: read the hub for engagement context, and promote engagement-level findings to it with /loam::promoting-to-hub.",
+                None,
+                Value::Object(vec![("collection".to_owned(), text(collection))]).to_json(),
+            );
+            let value = Value::Object(vec![
+                ("path".to_owned(), text(path)),
+                ("wiki_root".to_owned(), text(wiki_root)),
+                ("collection".to_owned(), text(collection)),
+                ("tier".to_owned(), text(tier)),
+            ]);
+            format!(",\"linked_hub\":{}", value.to_json())
+        }
+        Engagement::Candidate {
+            url,
+            collection,
+            toplevel,
+        } => {
+            add_hint(
+                hints,
+                "engagement_candidate",
+                "maintenance",
+                "info",
+                "This repo matches a repo an engagement hub lists; ask the user before linking it. Its own memory stays in this repo.",
+                Some("<native-runtime-command> hub code add <toplevel>"),
+                Value::Object(vec![("collection".to_owned(), text(collection))]).to_json(),
+            );
+            let value = Value::Object(vec![
+                ("url".to_owned(), text(url)),
+                (
+                    "collections".to_owned(),
+                    Value::Array(vec![text(collection)]),
+                ),
+                ("toplevel".to_owned(), text(toplevel)),
+            ]);
+            format!(",\"engagement_candidate\":{}", value.to_json())
+        }
+        Engagement::Ambiguous {
+            urls,
+            collections,
+            toplevel,
+        } => {
+            add_hint(
+                hints,
+                "engagement_ambiguous",
+                "maintenance",
+                "info",
+                "This repo matches more than one engagement repo or hub; ask the user which one before linking it. Its own memory stays in this repo.",
+                Some("<native-runtime-command> hub code add <toplevel> --link <url> --hub <collection>"),
+                Value::Object(vec![("collections".to_owned(), text(&collections.join(", ")))])
+                    .to_json(),
+            );
+            let value = Value::Object(vec![
+                (
+                    "urls".to_owned(),
+                    Value::Array(urls.iter().map(|u| text(u)).collect()),
+                ),
+                (
+                    "collections".to_owned(),
+                    Value::Array(collections.iter().map(|c| text(c)).collect()),
+                ),
+                ("toplevel".to_owned(), text(toplevel)),
+            ]);
+            format!(",\"engagement_ambiguous\":{}", value.to_json())
         }
     }
 }

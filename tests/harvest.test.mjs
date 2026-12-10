@@ -1278,6 +1278,7 @@ test('harvest_hub: tick and worker skip a candidate engagement clone; a released
   const globalRoot = join(ws.root, '..', 'global');
   try {
     const configDir = await ws.tempDir('config');
+    await rm(join(ws.root, 'wiki'), { recursive: true, force: true }); // a clone without its own loam
     await writeCloneMap(configDir, { records: [[ws.root, 'candidate']] });
     let spawns = 0;
     let launches = 0;

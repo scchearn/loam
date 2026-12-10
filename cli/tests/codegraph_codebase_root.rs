@@ -425,7 +425,7 @@ fn hub_with_work() -> (Temp, PathBuf) {
 }
 
 #[test]
-fn a_bound_clone_outside_the_hub_takes_its_name_from_the_link_and_refuses_auto_resolution() {
+fn a_bound_clone_outside_the_hub_takes_its_name_from_the_link() {
     let (hub, work) = hub_with_work();
     // Folder named differently from the repo; link spelled in mixed case; 1.3.x page dir.
     let clone = own_clone(&work, "App-Main", "fn main() {}\n");
@@ -441,15 +441,10 @@ fn a_bound_clone_outside_the_hub_takes_its_name_from_the_link_and_refuses_auto_r
         &[("https://github.com/acme/App", "github.com", "acme/app")],
         &[(&clone, "github.com", "acme/app")],
     );
-    // A root index.md would otherwise let the wiki auto-resolve inside the clone.
-    fs::write(clone.join("index.md"), "# index\n").expect("index");
+    // A clone without its own wiki: memory and code pages live in the hub.
     let before = snapshot(&clone);
     let (clone_s, wiki) = (clone.to_str().unwrap(), hub.0.join("wiki"));
     let wiki_s = wiki.to_str().unwrap();
-
-    let refused = loam(&hub.0, &["codegraph", "diff", clone_s]);
-    assert_eq!(refused.status.code(), Some(2), "{}", text(&refused));
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("Pass the wiki root explicitly"));
 
     let index = loam(
         &hub.0,

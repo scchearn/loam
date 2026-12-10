@@ -5593,7 +5593,7 @@ fn hub_code_add_binds_an_exact_match_and_list_redacts_unless_verbose() {
 }
 
 #[test]
-fn hub_code_add_refuses_non_git_loam_hub_tree_config_dir_and_no_match() {
+fn hub_code_add_refuses_non_git_hub_tree_config_dir_and_no_match_but_binds_a_loam() {
     let c = code_world(&[CLIENT_URL], &[]);
     let plain = c.w.root.join("home/plain");
     fs::create_dir_all(&plain).unwrap();
@@ -5604,9 +5604,10 @@ fn hub_code_add_refuses_non_git_loam_hub_tree_config_dir_and_no_match() {
     let loamy = user_clone(&c.w, "work/loamy", CLIENT_URL);
     fs::create_dir_all(loamy.join("wiki")).unwrap();
     fs::write(loamy.join("wiki/index.md"), "# Index\n").unwrap();
+    // A repo with its own loam binds: it keeps its memory and links the hub.
     let r = hub_code(&["add", &path_arg(&loamy)]);
-    assert_eq!(r.code, 1, "{}{}", r.out, r.err);
-    assert!(r.err.contains("code_clone_is_loam"), "{}", r.err);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(loamy.join("wiki/index.md").is_file());
 
     for p in [c.hub.clone(), c.hub.join("wiki"), c.w.root.join("config")] {
         let r = hub_code(&["add", &path_arg(&p)]);
@@ -5637,10 +5638,11 @@ fn hub_code_add_refuses_non_git_loam_hub_tree_config_dir_and_no_match() {
     assert_eq!(r.code, 1, "{}{}", r.out, r.err);
     assert!(r.err.contains("code_link_malformed"), "{}", r.err);
     assert!(!r.err.contains("clientorg"), "{}", r.err);
+    let loamy = loam::hub_sync::clones::canonical_path(&loamy);
     assert!(clone_map(&c.w)
         .records
         .iter()
-        .all(|r| r.state != RecordState::Bound));
+        .all(|r| r.state != RecordState::Bound || r.path == loamy));
 }
 
 #[test]
