@@ -311,6 +311,7 @@ impl Setup {
                     default_branch: "main".to_owned(),
                 }],
                 checked: BTreeSet::new(),
+                empty: Vec::new(),
             }),
         }]
     }

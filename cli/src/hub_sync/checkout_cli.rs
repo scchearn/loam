@@ -36,7 +36,7 @@ use super::clones::{self, is_within};
 use super::config::{self, normalize};
 use super::engine::digest_of;
 use super::index::{ProcessQmd, QmdFail, QmdRunner};
-use super::links::{self, effective_tier, MAX_MARKER_BYTES};
+use super::links::{self, MAX_MARKER_BYTES};
 use super::registry::{self, Entry, LockError, Registry, State, SyncLock};
 use super::repo_key::RepoKey;
 use crate::hub_check::Tier;
@@ -491,7 +491,15 @@ fn add<Q: QmdRunner>(qmd: &Q, path: &str, hub: Option<&str>) -> Result<String, R
     }
 
     // The registry entry, built in memory.
-    let tier = effective_tier(listed.tier, marker_tier(&top)).0;
+    // A `tier: "marker"` source caps nothing: the marker decides, and no
+    // tier in it means restricted. An unreadable config is treated as
+    // delegating, which only narrows.
+    let delegated = super::config::load().map_or(true, |c| {
+        c.sources
+            .iter()
+            .any(|s| s.tier_from_marker && listed.sources.contains(&s.id))
+    });
+    let tier = links::hub_tier(listed.tier, delegated, marker_tier(&top));
     let narrowest = |a: Tier, b: Tier| {
         if links::breadth(a) >= links::breadth(b) {
             a

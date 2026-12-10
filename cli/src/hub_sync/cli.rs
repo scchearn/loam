@@ -313,13 +313,19 @@ fn narrowest_listed_tier(listings: &[SourceListing]) -> BTreeMap<String, Tier> {
         if l.source.role != Role::Ours {
             continue;
         }
+        // A `tier: "marker"` hub is restricted until its marker is read.
+        let tier = if l.source.tier_from_marker {
+            Tier::Restricted
+        } else {
+            l.source.tier
+        };
         if let Ok(listing) = &l.listing {
             for repo in &listing.repos {
                 let slot = out
                     .entry(registry::normalize_repo_id(&repo.forge_repo_id))
-                    .or_insert(l.source.tier);
-                if breadth(l.source.tier) < breadth(*slot) {
-                    *slot = l.source.tier;
+                    .or_insert(tier);
+                if breadth(tier) < breadth(*slot) {
+                    *slot = tier;
                 }
             }
         }
@@ -431,7 +437,7 @@ fn build(o: &Outputs<'_>, verbose: bool) -> View {
     let mut source_labels: BTreeMap<String, String> = BTreeMap::new();
     for l in o.listings {
         let s: &Source = &l.source;
-        let public = s.tier == Tier::Org && s.role == Role::Ours;
+        let public = s.tier == Tier::Org && !s.tier_from_marker && s.role == Role::Ours;
         let label = if public || verbose {
             s.id.clone()
         } else {

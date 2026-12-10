@@ -536,6 +536,41 @@ fn listing_ado_two_accounts_differ_by_exactly_the_denied_repo() {
 }
 
 #[test]
+fn listing_ado_org_scope_lists_every_project_with_its_own_clone_url() {
+    let w = World::new();
+    let user = "alice@x.com";
+    w.az(
+        user,
+        "https://dev.azure.com/org/_apis/git/repositories?api-version=7.1",
+        r#"{"count":3,"value":[
+            {"id":"g-a","name":"hub-a","defaultBranch":"refs/heads/main","project":{"name":"Client One"}},
+            {"id":"g-b","name":"hub-b","defaultBranch":"refs/heads/main","project":{"name":"Internal"}},
+            {"id":"g-c","name":"hub-empty","project":{"name":"Internal"}}]}"#,
+    );
+    w.az(
+        user,
+        "account",
+        &format!(r#"{{"user":{{"name":"{user}"}}}}"#),
+    );
+    w.write("az-user", user);
+    let src = source(&format!(
+        r#"{{"id":"ado-org","forge":"azure-devops","host":"dev.azure.com","scope":"org","account":"{user}","role":"ours","match":"prefix:hub-","tier":"org"}}"#
+    ));
+    let listing = run(&src).unwrap();
+    let urls: BTreeSet<_> = listing.repos.iter().map(|r| r.clone_url.clone()).collect();
+    assert_eq!(
+        urls,
+        BTreeSet::from([
+            "https://dev.azure.com/org/Client%20One/_git/hub-a".to_owned(),
+            "https://dev.azure.com/org/Internal/_git/hub-b".to_owned(),
+        ])
+    );
+    // A repo with no default branch is never a hub, but `hub list` sees it.
+    assert_eq!(listing.empty.len(), 1);
+    assert_eq!(listing.empty[0].name, "hub-empty");
+}
+
+#[test]
 fn listing_ado_wrong_signed_in_account_is_unavailable() {
     let w = World::new();
     ado_list(&w, "alice@x.com", &[ado_repo("g-a", "hub-a")]);
@@ -803,6 +838,7 @@ fn listing_of(src: &config::Source, repos: Vec<ListedRepo>) -> SourceListing {
             source: src.id.clone(),
             repos,
             checked: BTreeSet::new(),
+            empty: Vec::new(),
         }),
     }
 }
@@ -1505,6 +1541,7 @@ fn materialize_trims_the_marker_cache_to_the_current_listing() {
             source: src.id.clone(),
             repos: vec![],
             checked: BTreeSet::from(["azure-devops:dev.azure.com:g-keep".to_owned()]),
+            empty: Vec::new(),
         }),
     };
     let opts = m.options();
@@ -6185,3 +6222,115 @@ fn candidate_whose_directory_is_unavailable_this_run_is_kept() {
 }
 
 // ----------------------------------------------------------------- end T3
+
+#[test]
+fn hub_list_names_each_synced_hub_with_its_tier_and_hides_paths() {
+    let c = code_world(&[CLIENT_URL], &[]);
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_loam"))
+            .args(["hub", "list", "--local"])
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    let (code, text) = run(&[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains(&format!("{} engagement live", c.col)),
+        "{text}"
+    );
+    assert!(text.contains("<restricted:1>"), "{text}");
+    let registry = loam::hub_sync::registry::Registry::load(
+        &loam::hub_sync::registry::Registry::default_path().unwrap(),
+    )
+    .unwrap();
+    let path = &registry.entries[0].path;
+    assert!(!text.contains(path.as_str()), "{text}");
+    let (_, verbose) = run(&["--verbose"]);
+    assert!(verbose.contains(path.as_str()), "{verbose}");
+    let (code, json) = run(&["--json"]);
+    assert_eq!(code, Some(0));
+    let doc = loam::json::parse(json.trim()).unwrap();
+    let hubs = doc.get("hubs").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(hubs.len(), 1);
+    assert_eq!(
+        hubs[0].get("tier").and_then(|v| v.as_str()),
+        Some("engagement")
+    );
+    assert_eq!(run(&["--bogus"]).0, Some(1));
+}
+
+#[test]
+fn hub_list_shows_every_repo_the_sources_see_marked_hub_or_not() {
+    let w = World::new();
+    cli_config(&w, &[ENG_SRC]);
+    cli_forge(&w, &[(42, "hub-e")]);
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_loam"))
+            .args(["hub", "list"])
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    let (code, local) = run(&["--local"]);
+    assert_eq!(code, Some(0), "{local}");
+    assert!(local.starts_with("no hubs"), "{local}");
+    let (code, text) = run(&["--verbose"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("hub-e.git  hub, not synced"), "{text}");
+    assert!(
+        !w.root.join("config/hubs/registry.json").exists() || {
+            let reg = Registry::load(&w.root.join("config/hubs/registry.json")).unwrap();
+            reg.entries.is_empty()
+        }
+    );
+    let (_, json) = run(&["--json"]);
+    let doc = loam::json::parse(json.trim()).unwrap();
+    let repos = doc.get("repos").and_then(|v| v.as_array()).unwrap();
+    assert!(repos
+        .iter()
+        .any(|r| matches!(r.get("hub"), Some(loam::json::Value::Bool(true)))));
+}
+
+#[test]
+fn a_marker_tier_source_takes_each_hubs_tier_from_its_marker_and_defaults_to_restricted() {
+    let w = World::new();
+    let src = ENG_SRC.replace(r#""tier":"engagement""#, r#""tier":"marker""#);
+    cli_config(&w, &[&src]);
+    let remotes = cli_forge(&w, &[(42, "hub-e"), (43, "hub-r"), (44, "hub-o")]);
+    remotes[0].commit(&[(
+        ".loam-hub.json",
+        &format!("{{\"tier\":\"engagement\",\"code\":[\"{CLIENT_URL}\"]}}\n"),
+    )]);
+    remotes[1].commit(&[(".loam-hub.json", "{}\n")]);
+    remotes[2].commit(&[(".loam-hub.json", "{\"tier\":\"org\"}\n")]);
+    let q = FakeQmd::default();
+    let r = cli_with(&w, &q, &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    let reg = Registry::load(&w.root.join("config/hubs/registry.json")).unwrap();
+    let tier = |id: u32| {
+        reg.entries
+            .iter()
+            .find(|e| e.forge_repo_id == format!("github:github.com:{id}"))
+            .unwrap()
+            .tier
+    };
+    assert_eq!(tier(42), Tier::Engagement);
+    assert_eq!(
+        tier(43),
+        Tier::Restricted,
+        "no tier in the marker: restricted"
+    );
+    assert_eq!(tier(44), Tier::Org);
+    // The engagement hub's code links are followed under a marker-tier source.
+    let map = fs::read_to_string(w.root.join("config/hubs/code-clones.json")).unwrap();
+    assert!(map.contains("clientorg/app"), "{map}");
+}

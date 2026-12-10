@@ -37,7 +37,7 @@ use super::engine::{
     is_clone_dir, read_marker, EngineError, Env, Git, MarkerState, Options, SourceListing,
 };
 use super::forge::ListedRepo;
-use super::links::{effective_tier, followable, CodeLink};
+use super::links::{followable, hub_tier, CodeLink};
 use super::registry::{normalize_repo_id, Registry, State, SyncLock};
 use super::repo_key::{self, RepoKey};
 use crate::hub_check::Tier;
@@ -184,11 +184,12 @@ impl Runner {
                 continue;
             };
             let tier = source_tier(sources);
-            self.hub(entry, tier);
+            let delegated = sources.iter().any(|s| s.tier_from_marker);
+            self.hub(entry, tier, delegated);
         }
     }
 
-    fn hub(&mut self, entry: &super::registry::Entry, source_tier: Tier) {
+    fn hub(&mut self, entry: &super::registry::Entry, source_tier: Tier, delegated: bool) {
         let hub_dir = PathBuf::from(&entry.path);
         // An adopted checkout is read at the commit sync last landed there,
         // never at HEAD (the user's own commits are not the hub's list).
@@ -223,8 +224,12 @@ impl Runner {
                 return;
             }
         };
-        let (effective, _) = effective_tier(source_tier, marker.tier);
-        let follow = followable(source_tier, effective, &marker);
+        let effective = hub_tier(source_tier, delegated, marker.tier);
+        let follow = followable(
+            if delegated { effective } else { source_tier },
+            effective,
+            &marker,
+        );
         for why in &follow.refused {
             self.report.outcomes.push(CodeOutcome {
                 hub: entry.forge_repo_id.clone(),
