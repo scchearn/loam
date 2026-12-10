@@ -1,11 +1,12 @@
-//! `loam hub list [--remote] [--json] [--verbose]`: the hubs this machine
-//! syncs, read from the registry (one file read, no network, no write).
-//! `--remote` adds the hubs the configured sources can see that are not
-//! synced here yet, from a `hub sync --dry-run` (forge listing, no write).
-//! Paths and repo names are restricted tags unless `--verbose`.
+//! `loam hub list [--local] [--json] [--verbose]`. By default it asks each
+//! configured source's forge for every repo it can read and marks each one
+//! hub or not (by the source's match rule), with its collection when synced
+//! here; forge reads only, nothing written. `--local` lists the hubs this
+//! machine syncs from the registry alone (no network). Repo URLs and paths
+//! are restricted tags unless `--verbose`.
 
-use super::cli::{self, Deps, Redactor};
-use super::registry::{self, Registry};
+use super::cli::Redactor;
+use super::registry::Registry;
 use crate::json::Value;
 
 struct Row {
@@ -17,14 +18,14 @@ struct Row {
 }
 
 pub fn run(args: impl Iterator<Item = String>) -> i32 {
-    let (mut json, mut verbose, mut remote) = (false, false, false);
+    let (mut json, mut verbose, mut local) = (false, false, false);
     for arg in args {
         match arg.as_str() {
             "--json" => json = true,
             "--verbose" => verbose = true,
-            "--remote" => remote = true,
+            "--local" => local = true,
             _ => {
-                eprintln!("loam hub list: unknown argument; usage: loam hub list [--remote] [--json] [--verbose]");
+                eprintln!("loam hub list: unknown argument; usage: loam hub list [--local] [--json] [--verbose]");
                 return 1;
             }
         }
@@ -36,6 +37,15 @@ pub fn run(args: impl Iterator<Item = String>) -> i32 {
             return 1;
         }
     };
+    if local {
+        list_local(&registry, json, verbose)
+    } else {
+        list_repos(&registry, json, verbose)
+    }
+}
+
+/// `--local`: the hubs this machine syncs, from the registry alone.
+fn list_local(registry: &Registry, json: bool, verbose: bool) -> i32 {
     let mut red = Redactor::new(verbose);
     let mut rows: Vec<Row> = registry
         .entries
@@ -48,29 +58,6 @@ pub fn run(args: impl Iterator<Item = String>) -> i32 {
             path: red.hide(&format!("path:{}", e.path), &e.path),
         })
         .collect();
-    let mut notes = Vec::new();
-    if remote {
-        match remote_hubs(verbose) {
-            Ok((found, unavailable)) => {
-                notes = unavailable;
-                for (collection, tier, status, hub) in found {
-                    if rows.iter().all(|r| r.collection != collection) {
-                        rows.push(Row {
-                            collection,
-                            tier,
-                            state: format!("not synced ({status})"),
-                            from: hub,
-                            path: String::new(),
-                        });
-                    }
-                }
-            }
-            Err(why) => {
-                eprintln!("loam hub list: --remote: {why}");
-                return 2;
-            }
-        }
-    }
     rows.sort_by(|a, b| a.collection.cmp(&b.collection));
     if json {
         let s = |v: &str| Value::String(v.to_owned());
@@ -86,82 +73,156 @@ pub fn run(args: impl Iterator<Item = String>) -> i32 {
                 ])
             })
             .collect();
-        let notes = notes.iter().map(|n| s(n)).collect();
+        println!(
+            "{}",
+            Value::Object(vec![("hubs".to_owned(), Value::Array(items))]).to_json()
+        );
+        return 0;
+    }
+    if rows.is_empty() {
+        println!("no hubs synced here; run hub sync");
+    }
+    for r in &rows {
+        println!(
+            "{} {} {} from {} at {}",
+            r.collection, r.tier, r.state, r.from, r.path
+        );
+    }
+    0
+}
+
+/// The default: every repo each configured source can read, marked hub or not
+/// (by the source's match rule), with its collection when synced here.
+/// Forge reads only; nothing is written.
+fn list_repos(registry: &Registry, json: bool, verbose: bool) -> i32 {
+    use super::config::{self, Match, Role};
+    use super::forge::{self, MarkerCache, ProcessRunner};
+    let sources = match config::load() {
+        Ok(c) => c.sources,
+        Err(e) => {
+            eprintln!("loam hub list: {e}");
+            return 1;
+        }
+    };
+    let mut red = Redactor::new(verbose);
+    let mut rows = Vec::new();
+    let mut unavailable = Vec::new();
+    for source in sources.iter().filter(|s| s.role == Role::Ours) {
+        let _progress = Progress::start(&source.id);
+        let mut cache = MarkerCache::new();
+        let all = forge::list(
+            &ProcessRunner,
+            &config::Source {
+                match_rule: Match::None,
+                ..source.clone()
+            },
+            &mut cache,
+        );
+        let hubs = forge::list(&ProcessRunner, source, &mut cache);
+        let (Ok(all), Ok(hubs)) = (all, hubs) else {
+            unavailable.push(source.id.clone());
+            continue;
+        };
+        for repo in &all.repos {
+            let is_hub = hubs
+                .repos
+                .iter()
+                .any(|h| h.forge_repo_id == repo.forge_repo_id);
+            let collection = registry
+                .entries
+                .iter()
+                .find(|e| e.forge_repo_id == repo.forge_repo_id)
+                .map_or("", |e| e.collection.as_str());
+            let url = red.hide(&format!("repo:{}", repo.clone_url), &repo.clone_url);
+            let kind = if is_hub { "hub" } else { "not_a_hub" };
+            rows.push((url, kind, collection.to_owned(), source.id.clone()));
+        }
+        for repo in &all.empty {
+            let url = red.hide(&format!("repo:{}", repo.clone_url), &repo.clone_url);
+            rows.push((url, "empty", String::new(), source.id.clone()));
+        }
+    }
+    rows.sort();
+    rows.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+    if json {
+        let s = |v: &str| Value::String(v.to_owned());
+        let items = rows
+            .iter()
+            .map(|(url, hub, col, src)| {
+                Value::Object(vec![
+                    ("repo".to_owned(), s(url)),
+                    ("hub".to_owned(), Value::Bool(*hub == "hub")),
+                    ("kind".to_owned(), s(hub)),
+                    ("collection".to_owned(), s(col)),
+                    ("source".to_owned(), s(src)),
+                ])
+            })
+            .collect();
+        let notes = unavailable.iter().map(|n| s(n)).collect();
         let doc = Value::Object(vec![
-            ("hubs".to_owned(), Value::Array(items)),
+            ("repos".to_owned(), Value::Array(items)),
             ("unavailable".to_owned(), Value::Array(notes)),
         ]);
         println!("{}", doc.to_json());
         return 0;
     }
-    if rows.is_empty() {
-        println!("no hubs; add a source under hub.sources, then run hub sync");
-    }
-    for r in &rows {
-        let at = if r.path.is_empty() {
-            String::new()
-        } else {
-            format!(" at {}", r.path)
+    for (url, hub, col, src) in &rows {
+        let mark = match (*hub, col.is_empty()) {
+            ("hub", false) => format!("hub {col}"),
+            ("hub", true) => "hub, not synced".to_owned(),
+            ("empty", _) => "empty (no default branch)".to_owned(),
+            _ => "not a hub".to_owned(),
         };
-        println!(
-            "{} {} {} from {}{at}",
-            r.collection, r.tier, r.state, r.from
-        );
+        println!("{url}  {mark}  (source {src})");
     }
-    for note in &notes {
-        println!("source {note}: unavailable; its hubs are not listed");
+    for id in &unavailable {
+        println!("source {id}: unavailable; its repos are not listed");
     }
     0
 }
 
-/// `(collection, tier, status, hub)` for every hub a dry-run sync lists, and
-/// the sources it could not read.
-type Remote = (Vec<(String, String, String, String)>, Vec<String>);
+/// A stderr "reading <source>… Ns" ticker while a source is listed, only on a
+/// terminal; cleared when dropped. The forge listing has no per-repo hook.
+struct Progress {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
 
-fn remote_hubs(verbose: bool) -> Result<Remote, String> {
-    let hubs = registry::hubs_dir().map_err(|e| e.to_string())?;
-    let deps = Deps {
-        forge: &super::forge::ProcessRunner,
-        qmd: &super::index::ProcessQmd::new(&hubs),
-        git: super::engine::GitPolicy::production(),
-    };
-    let args = cli::Args {
-        dry_run: true,
-        json: true,
-        verbose,
-        ..cli::Args::default()
-    };
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = cli::execute(&deps, &args, &mut out, &mut err);
-    let text = String::from_utf8_lossy(&out);
-    let doc = crate::json::parse(text.trim()).map_err(|_| {
-        format!(
-            "hub sync --dry-run exited {code}: {}",
-            String::from_utf8_lossy(&err).trim()
-        )
-    })?;
-    let field = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
-    let found = doc
-        .get("hubs")
-        .and_then(Value::as_array)
-        .unwrap_or_default()
-        .iter()
-        .map(|h| {
-            (
-                field(h, "collection"),
-                field(h, "tier"),
-                field(h, "status"),
-                field(h, "hub"),
-            )
-        })
-        .collect();
-    let unavailable = doc
-        .get("sources")
-        .and_then(Value::as_array)
-        .unwrap_or_default()
-        .iter()
-        .filter(|s| field(s, "status") == "unavailable")
-        .map(|s| field(s, "source"))
-        .collect();
-    Ok((found, unavailable))
+impl Progress {
+    fn start(source: &str) -> Progress {
+        use std::io::{IsTerminal, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        if !std::io::stderr().is_terminal() {
+            return Progress { stop, handle: None };
+        }
+        let (flag, source) = (stop.clone(), source.to_owned());
+        let handle = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            while !flag.load(Ordering::Relaxed) {
+                let mut err = std::io::stderr();
+                let _ = write!(
+                    err,
+                    "\rreading source {source} (checking each repo for a hub marker)… {}s",
+                    started.elapsed().as_secs()
+                );
+                let _ = err.flush();
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            let _ = write!(std::io::stderr(), "\r\x1b[2K");
+        });
+        Progress {
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }

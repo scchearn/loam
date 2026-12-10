@@ -141,7 +141,12 @@ pub struct Source {
     pub account: String,
     pub role: Role,
     pub match_rule: Match,
+    /// The cap every hub from this source gets; `Org` (no cap) when
+    /// `tier_from_marker`.
     pub tier: Tier,
+    /// `"tier": "marker"`: each hub's own `.loam-hub.json` declares its tier
+    /// (owner-reviewed); a marker without one makes the hub restricted.
+    pub tier_from_marker: bool,
     pub engagement: Option<String>,
 }
 
@@ -409,8 +414,9 @@ fn parse_source(value: &Value) -> Result<Source, ConfigError> {
         other => return Err(ConfigError::UnknownRole(echo(other))),
     };
     let match_rule = parse_match(req_str(value, "match")?)?;
+    let tier_from_marker = req_str(value, "tier")? == "marker";
     let tier = match req_str(value, "tier")? {
-        "org" => Tier::Org,
+        "org" | "marker" => Tier::Org,
         "engagement" => Tier::Engagement,
         "restricted" => Tier::Restricted,
         other => return Err(ConfigError::UnknownTier(echo(other))),
@@ -465,6 +471,7 @@ fn parse_source(value: &Value) -> Result<Source, ConfigError> {
         role,
         match_rule,
         tier,
+        tier_from_marker,
         engagement,
     })
 }
@@ -562,7 +569,14 @@ pub fn render(config: &HubConfig) -> String {
                 ("account".to_owned(), s(&src.account)),
                 ("role".to_owned(), s(src.role.name())),
                 ("match".to_owned(), s(&src.match_rule.render())),
-                ("tier".to_owned(), s(src.tier.name())),
+                (
+                    "tier".to_owned(),
+                    s(if src.tier_from_marker {
+                        "marker"
+                    } else {
+                        src.tier.name()
+                    }),
+                ),
             ];
             if let Some(eng) = &src.engagement {
                 e.push(("engagement".to_owned(), s(eng)));
@@ -1330,5 +1344,15 @@ mod tests {
         assert_eq!(absent.unwrap(), HubConfig::default());
         assert_eq!(present.unwrap().sources.len(), 1);
         assert_eq!(broken.unwrap_err().code(), "hub_config_malformed");
+    }
+
+    #[test]
+    fn tier_marker_parses_as_delegated_and_round_trips() {
+        let text = r#"{"hub":{"sources":[{"id":"all","forge":"azure-devops","scope":"acme","account":"me@x.com","role":"ours","match":"marker","tier":"marker"}]}}"#;
+        let cfg = parse(text).unwrap();
+        assert!(cfg.sources[0].tier_from_marker);
+        assert_eq!(cfg.sources[0].tier, Tier::Org);
+        let plain = parse(&text.replace(r#""tier":"marker""#, r#""tier":"org""#)).unwrap();
+        assert!(!plain.sources[0].tier_from_marker);
     }
 }

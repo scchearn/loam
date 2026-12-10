@@ -8,18 +8,26 @@ All notable changes to loam are documented here. This file follows
 
 ### Added
 
-- **`loam hub list [--remote] [--json] [--verbose]`** prints each hub this
-  machine syncs: collection, tier, state and granting source. Registry read
-  only; paths are restricted tags unless `--verbose`. `--remote` also lists
-  the hubs your configured sources can see that are not synced here yet
-  (a dry-run forge listing; nothing is written).
+- **`loam hub list [--local] [--json] [--verbose]`** lists every repo the
+  configured sources can read and marks each `hub <collection>`, `hub, not
+  synced`, `not a hub` or `empty (no default branch)`. Forge reads only;
+  nothing is written. `--local` lists the hubs synced here from the registry,
+  with no network. Repo URLs and paths are restricted tags unless `--verbose`.
+- **`"tier": "marker"` on a hub source.** Each hub's own `.loam-hub.json`
+  declares its tier (owner-reviewed; a widening is still held for
+  `--accept`), and a marker without a tier makes the hub `restricted`. One
+  org-wide source can then carry org, engagement and restricted hubs.
 
 ### Fixed
 
 - **Azure DevOps sources accept a bare `<org>` scope**, as documented: sync
-  lists every project the account can read (the org-level repositories
-  endpoint), and each hub's clone URL names its own project. It used to stop
-  with `bad_scope`.
+  lists every project the account can read, and each hub's clone URL names
+  its own project. It used to stop with `bad_scope`.
+
+### Changed
+
+- **Azure DevOps marker checks run in parallel** (up to 8 at once), so an
+  org-wide marker source lists in seconds instead of minutes.
 
 ## [1.5.5]
 

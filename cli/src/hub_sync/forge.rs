@@ -71,6 +71,9 @@ pub struct Listing {
     /// Repo ids whose marker-cache entry this listing consulted (marker match
     /// only). Everything else in the cache is stale and may be dropped.
     pub checked: std::collections::BTreeSet<String>,
+    /// Repos the account can read that have no default branch (empty, or
+    /// disabled): never hubs, listed only for `hub list`.
+    pub empty: Vec<ListedRepo>,
 }
 
 /// Marker-check results keyed by `forge_repo_id`, one default-branch commit
@@ -79,7 +82,7 @@ pub type MarkerCache = BTreeMap<String, MarkerEntry>;
 
 /// The seam between the adapters and the outside world. Production spawns the
 /// tool; tests may substitute anything that answers the same calls.
-pub trait ForgeRunner {
+pub trait ForgeRunner: Sync {
     /// Runs `program args` with exactly `env` as credentials (the process's
     /// own credential variables are scrubbed). Returns stdout.
     fn run(&self, program: &str, args: &[String], env: &[(String, String)])
@@ -122,15 +125,17 @@ pub fn list<R: ForgeRunner>(
     cache: &mut MarkerCache,
 ) -> Result<Listing, Unavailable> {
     let mut checked = std::collections::BTreeSet::new();
+    let mut empty = Vec::new();
     let repos = match source.forge.kind {
-        ForgeKind::Github => github(runner, source)?,
-        ForgeKind::AzureDevops => azure(runner, source, cache, &mut checked)?,
+        ForgeKind::Github => github(runner, source, &mut empty)?,
+        ForgeKind::AzureDevops => azure(runner, source, cache, &mut checked, &mut empty)?,
         ForgeKind::Gitlab | ForgeKind::Gitea => return Err(Unavailable::new("unsupported_forge")),
     };
     Ok(Listing {
         source: source.id.clone(),
         repos,
         checked,
+        empty,
     })
 }
 
@@ -243,7 +248,11 @@ impl<R: ForgeRunner> GhSession<'_, R> {
     }
 }
 
-fn github<R: ForgeRunner>(runner: &R, source: &Source) -> Result<Vec<ListedRepo>, Unavailable> {
+fn github<R: ForgeRunner>(
+    runner: &R,
+    source: &Source,
+    empty: &mut Vec<ListedRepo>,
+) -> Result<Vec<ListedRepo>, Unavailable> {
     let host = &source.forge.host;
     // The token for exactly this account; never `gh auth switch`.
     let args: Vec<String> = [
@@ -306,13 +315,16 @@ fn github<R: ForgeRunner>(runner: &R, source: &Source) -> Result<Vec<ListedRepo>
             } => github_property(repo, pn, pv),
             Match::Marker => return Err(Unavailable::new("unsupported_match")),
         };
-        if keep && !branch.is_empty() {
-            out.push(ListedRepo {
-                forge_repo_id: qualified_repo_id("github", host, &id),
-                name: name.to_owned(),
-                clone_url: format!("https://{host}/{org}/{name}.git"),
-                default_branch: branch.to_owned(),
-            });
+        let listed = ListedRepo {
+            forge_repo_id: qualified_repo_id("github", host, &id),
+            name: name.to_owned(),
+            clone_url: format!("https://{host}/{org}/{name}.git"),
+            default_branch: branch.to_owned(),
+        };
+        if branch.is_empty() {
+            empty.push(listed);
+        } else if keep {
+            out.push(listed);
         }
     }
     Ok(out)
@@ -395,6 +407,7 @@ fn azure<R: ForgeRunner>(
     source: &Source,
     cache: &mut MarkerCache,
     checked: &mut std::collections::BTreeSet<String>,
+    empty: &mut Vec<ListedRepo>,
 ) -> Result<Vec<ListedRepo>, Unavailable> {
     let host = &source.forge.host;
     az_verify(runner, &source.account)?;
@@ -425,7 +438,8 @@ fn azure<R: ForgeRunner>(
         Some(Value::Number(n)) if n.parse::<usize>().ok() == Some(list.len()) => {}
         _ => return Err(Unavailable::new("short_page")),
     }
-    let mut out = Vec::new();
+    // (repo, project, branch, forge_repo_id) for every readable repo.
+    let mut candidates = Vec::new();
     for repo in list {
         let (Some(id), Some(name)) = (id_of(repo, "id"), str_of(repo, "name")) else {
             return Err(Unavailable::new("bad_reply"));
@@ -434,54 +448,105 @@ fn azure<R: ForgeRunner>(
         let branch = str_of(repo, "defaultBranch")
             .map(|b| b.strip_prefix("refs/heads/").unwrap_or(b))
             .unwrap_or("");
-        if disabled || branch.is_empty() {
-            continue;
-        }
         // An org-wide listing names each repo's own project in its clone URL.
         let Some(repo_project) =
             project.or_else(|| repo.get("project").and_then(|p| str_of(p, "name")))
         else {
             return Err(Unavailable::new("bad_reply"));
         };
-        let forge_repo_id = qualified_repo_id("azure-devops", host, &id);
-        let keep = match &source.match_rule {
-            Match::None => true,
-            Match::Prefix(p) => name.starts_with(p.as_str()),
-            Match::Marker => {
-                let found = ado_marker(runner, &base, &id, &forge_repo_id, branch, cache)?;
-                checked.insert(forge_repo_id.clone());
-                found
-            }
-            Match::Property { .. } | Match::Topic(_) => {
-                return Err(Unavailable::new("unsupported_match"))
-            }
+        let listed = ListedRepo {
+            forge_repo_id: qualified_repo_id("azure-devops", host, &id),
+            name: name.to_owned(),
+            clone_url: format!("{org_base}/{}/_git/{}", encode(repo_project), encode(name)),
+            default_branch: branch.to_owned(),
         };
-        if keep {
-            out.push(ListedRepo {
-                forge_repo_id,
-                name: name.to_owned(),
-                clone_url: format!("{org_base}/{}/_git/{}", encode(repo_project), encode(name)),
-                default_branch: branch.to_owned(),
-            });
+        if disabled || branch.is_empty() {
+            empty.push(listed);
+            continue;
         }
+        candidates.push((id, listed));
     }
+    let keep: Vec<bool> = match &source.match_rule {
+        Match::None => vec![true; candidates.len()],
+        Match::Prefix(p) => candidates
+            .iter()
+            .map(|(_, r)| r.name.starts_with(p.as_str()))
+            .collect(),
+        Match::Marker => {
+            let found = ado_markers(runner, &base, &candidates, cache)?;
+            checked.extend(candidates.iter().map(|(_, r)| r.forge_repo_id.clone()));
+            found
+        }
+        Match::Property { .. } | Match::Topic(_) => {
+            return Err(Unavailable::new("unsupported_match"))
+        }
+    };
+    let out = candidates
+        .into_iter()
+        .zip(keep)
+        .filter_map(|((_, r), k)| k.then_some(r))
+        .collect();
     // The signed-in account must not have changed while we were reading.
     az_verify(runner, &source.account)?;
     Ok(out)
 }
 
-/// `.loam-hub.json` at the default-branch root, cached per repo at the
-/// default-branch commit. An unchanged repo still costs one ref call (the
-/// repo list carries no head commit and ADO has no project-wide ref list),
-/// but no item call.
+/// Marker presence for every candidate, checked on up to 8 threads (each
+/// check is two `az` calls, about a second each). Results fold into `cache`
+/// in order; the first failure fails the listing.
+fn ado_markers<R: ForgeRunner>(
+    runner: &R,
+    base: &str,
+    candidates: &[(String, ListedRepo)],
+    cache: &mut MarkerCache,
+) -> Result<Vec<bool>, Unavailable> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<Result<MarkerEntry, Unavailable>>>> =
+        Mutex::new(candidates.iter().map(|_| None).collect());
+    let snapshot = &*cache;
+    std::thread::scope(|scope| {
+        for _ in 0..candidates.len().min(8) {
+            scope.spawn(|| loop {
+                let at = next.fetch_add(1, Ordering::Relaxed);
+                let Some((id, repo)) = candidates.get(at) else {
+                    break;
+                };
+                let hit = ado_marker(
+                    runner,
+                    base,
+                    id,
+                    &repo.default_branch,
+                    snapshot.get(&repo.forge_repo_id),
+                );
+                results.lock().unwrap_or_else(|e| e.into_inner())[at] = Some(hit);
+            });
+        }
+    });
+    let mut found = Vec::with_capacity(candidates.len());
+    for ((_, repo), result) in candidates
+        .iter()
+        .zip(results.into_inner().unwrap_or_else(|e| e.into_inner()))
+    {
+        let entry = result.unwrap_or_else(|| Err(Unavailable::new("forge_error")))?;
+        found.push(entry.found);
+        cache.insert(repo.forge_repo_id.clone(), entry);
+    }
+    Ok(found)
+}
+
+/// `.loam-hub.json` at the default-branch root, reusing `cached` when the
+/// default-branch commit is unchanged. An unchanged repo still costs one ref
+/// call (the repo list carries no head commit and ADO has no project-wide ref
+/// list), but no item call.
 fn ado_marker<R: ForgeRunner>(
     runner: &R,
     base: &str,
     id: &str,
-    forge_repo_id: &str,
     branch: &str,
-    cache: &mut MarkerCache,
-) -> Result<bool, Unavailable> {
+    cached: Option<&MarkerEntry>,
+) -> Result<MarkerEntry, Unavailable> {
     let refs = az_get(
         runner,
         &format!(
@@ -500,9 +565,9 @@ fn ado_marker<R: ForgeRunner>(
         .and_then(|r| str_of(r, "objectId"))
         .ok_or_else(|| Unavailable::new("bad_reply"))?
         .to_owned();
-    if let Some(hit) = cache.get(forge_repo_id) {
+    if let Some(hit) = cached {
         if hit.oid == oid {
-            return Ok(hit.found);
+            return Ok(hit.clone());
         }
     }
     let url = format!(
@@ -515,8 +580,7 @@ fn ado_marker<R: ForgeRunner>(
         Err(e) if e.reason() == "not_found" => false,
         Err(e) => return Err(e),
     };
-    cache.insert(forge_repo_id.to_owned(), MarkerEntry { oid, found });
-    Ok(found)
+    Ok(MarkerEntry { oid, found })
 }
 
 #[cfg(test)]

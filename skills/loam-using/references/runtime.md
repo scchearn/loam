@@ -120,7 +120,7 @@ Skill-relevant subcommands (all run through `<native-runtime-command>`):
   1 usage. Restricted names print as `<restricted:N>` unless `--verbose`; never
   paste verbose output into public text.
 
-- `hub list [--json] [--verbose]` — the hubs this machine syncs (collection, tier, state, source); registry read only. `--remote` adds hubs the sources can see but this machine does not sync yet (forge listing, no write).
+- `hub list [--local] [--json] [--verbose]` — every repo the configured sources can read, marked `hub <collection>`, `hub, not synced`, `not a hub` or `empty` (forge reads, no write); `--local` lists only the hubs synced here (registry, no network).
 - `hub sync [--dry-run] [--accept <collection-or-repo-id>@<full-oid>]... [--accept-revocations <source>]... [--prune] [--verbose] [--json]`
   — gives this machine the hubs its forge accounts can read: lists each
   `hub.sources` entry, clones or fast-forwards the hubs, indexes them in qmd

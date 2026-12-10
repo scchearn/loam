@@ -139,6 +139,7 @@ fn listing(src: &config::Source, repos: Vec<ListedRepo>) -> Vec<SourceListing> {
             source: src.id.clone(),
             repos,
             checked: BTreeSet::new(),
+            empty: Vec::new(),
         }),
     }]
 }

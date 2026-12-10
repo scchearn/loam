@@ -141,6 +141,19 @@ pub fn effective_tier(source: Tier, marker: Option<Tier>) -> (Tier, Option<TierN
     }
 }
 
+/// The tier a hub gets from its granting sources and its marker. `cap` is the
+/// narrowest tier any source assigns (`Org` for a `tier: "marker"` source,
+/// which caps nothing). When any granting source delegates to the marker, a
+/// marker that names no tier makes the hub restricted.
+pub fn hub_tier(cap: Tier, delegated: bool, marker: Option<Tier>) -> Tier {
+    let marker = if delegated {
+        Some(marker.unwrap_or(Tier::Restricted))
+    } else {
+        marker
+    };
+    effective_tier(cap, marker).0
+}
+
 /// Links a hub's marker contributes, validated. `refused` lists why each
 /// dropped link was dropped (never the link text).
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -151,7 +164,8 @@ pub struct Followable {
 }
 
 /// Only a hub whose source tier and effective tier are both Engagement
-/// contributes links, and every link must pass the shape rule.
+/// contributes links, and every link must pass the shape rule. A hub from a
+/// `tier: "marker"` source passes its effective tier as `source_tier`.
 pub fn followable(source_tier: Tier, effective: Tier, marker: &Marker) -> Followable {
     let mut out = Followable::default();
     if source_tier != Tier::Engagement || effective != Tier::Engagement {
@@ -454,6 +468,17 @@ mod tests {
         }
         let many = format!(r#"{{"code":[{}]}}"#, vec!["\"a\""; MAX_LINKS + 1].join(","));
         assert!(parse_marker(&many).is_err());
+    }
+
+    #[test]
+    fn a_delegated_tier_comes_from_the_marker_and_defaults_to_restricted() {
+        use Tier::*;
+        assert_eq!(hub_tier(Org, true, None), Restricted);
+        assert_eq!(hub_tier(Org, true, Some(Engagement)), Engagement);
+        assert_eq!(hub_tier(Org, true, Some(Org)), Org);
+        // An explicit cap still holds when another source delegates.
+        assert_eq!(hub_tier(Engagement, true, Some(Org)), Engagement);
+        assert_eq!(hub_tier(Engagement, false, None), Engagement);
     }
 
     #[test]

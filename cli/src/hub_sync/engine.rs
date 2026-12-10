@@ -30,7 +30,7 @@ use super::checkouts::{self, Record};
 use super::clones;
 use super::config::{ForgeKind, HubConfig, Role, Source};
 use super::forge::{self, az_verify, ForgeRunner, ListedRepo, Listing, MarkerCache, Unavailable};
-use super::links::{breadth, effective_tier, parse_marker, Marker, MAX_MARKER_BYTES};
+use super::links::{breadth, hub_tier, parse_marker, Marker, MAX_MARKER_BYTES};
 use super::registry::{
     collection_name, normalize_repo_id, Entry, Registry, RegistryError, State, SyncLock,
 };
@@ -849,13 +849,31 @@ struct Desired {
 }
 
 impl Desired {
-    /// The narrowest tier any granting source assigns.
+    /// The narrowest tier any granting source assigns: the tier a new entry
+    /// starts at before its marker is read. Restricted when a source
+    /// delegates the tier to the marker, until the marker says otherwise.
     fn source_tier(&self) -> Tier {
+        if self.delegated() {
+            return Tier::Restricted;
+        }
+        self.cap()
+    }
+
+    fn cap(&self) -> Tier {
         self.sources
             .iter()
             .map(|s| s.tier)
             .max_by_key(|t| breadth(*t))
             .unwrap_or(Tier::Restricted)
+    }
+
+    fn delegated(&self) -> bool {
+        self.sources.iter().any(|s| s.tier_from_marker)
+    }
+
+    /// The hub's tier under `marker` (see [`hub_tier`]).
+    fn tier_under(&self, marker: Option<Tier>) -> Tier {
+        hub_tier(self.cap(), self.delegated(), marker)
     }
 }
 
@@ -1338,7 +1356,7 @@ impl<R: ForgeRunner> Engine<'_, R> {
         }
         // Registered `pending` + cloned until the marker and tier are read.
         let marker = read_marker(&self.git, &final_dir, "HEAD");
-        let (tier, _) = effective_tier(d.source_tier(), marker.marker_tier());
+        let tier = d.tier_under(marker.marker_tier());
         let idx = self
             .registry
             .entries
@@ -1806,7 +1824,7 @@ impl<R: ForgeRunner> Engine<'_, R> {
             // What was confirmed is now in place, with its tier; the rest of
             // the fetch is judged afresh below.
             let confirmed = read_marker(&self.git, &dir, &head);
-            let (tier, _) = effective_tier(d.source_tier(), confirmed.marker_tier());
+            let tier = d.tier_under(confirmed.marker_tier());
             if moved && self.deleted_since(&dir, &pre_head) {
                 pin_deleted = true;
                 self.arm_reindex(idx);
@@ -1883,7 +1901,7 @@ impl<R: ForgeRunner> Engine<'_, R> {
         } else {
             read_marker(&self.git, &dir, &target)
         };
-        let (new_tier, _) = effective_tier(d.source_tier(), new_marker.marker_tier());
+        let new_tier = d.tier_under(new_marker.marker_tier());
         let tier_order = narrowing(entry.tier, new_tier);
         // A marker-only change is not held when it parses, keeps the same
         // links and does not widen the tier (a widening is held on its own).
@@ -2099,8 +2117,8 @@ mod tests {
     #[test]
     fn list_all_never_lists_or_runs_for_client_code_sources() {
         use super::super::config;
-        use std::cell::RefCell;
-        struct Recorder(RefCell<Vec<Vec<String>>>);
+        use std::sync::Mutex;
+        struct Recorder(Mutex<Vec<Vec<String>>>);
         impl ForgeRunner for Recorder {
             fn run(
                 &self,
@@ -2108,7 +2126,7 @@ mod tests {
                 args: &[String],
                 _env: &[(String, String)],
             ) -> Result<String, Fail> {
-                self.0.borrow_mut().push(args.to_vec());
+                self.0.lock().unwrap().push(args.to_vec());
                 Ok("[]".to_owned())
             }
         }
@@ -2117,11 +2135,11 @@ mod tests {
             {"id":"cc","forge":"github","host":"github.com","scope":"clientorg","account":"carol","role":"client-code","match":"none","tier":"engagement","engagement":"ours/hub-1"}
         ]}}"#;
         let cfg = config::parse(text).unwrap();
-        let runner = Recorder(RefCell::new(Vec::new()));
+        let runner = Recorder(Mutex::new(Vec::new()));
         let (listings, _) = list_all(&runner, &cfg, &MarkerCache::default());
         let ids: Vec<&str> = listings.iter().map(|l| l.source.id.as_str()).collect();
         assert_eq!(ids, ["ours"]);
-        assert!(runner.0.borrow().iter().all(|args| !args
+        assert!(runner.0.lock().unwrap().iter().all(|args| !args
             .iter()
             .any(|a| a.contains("clientorg") || a.contains("carol"))));
     }

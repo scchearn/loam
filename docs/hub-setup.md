@@ -184,11 +184,11 @@ Run `loam hub check` on a schedule (for example daily) from a machine or pipelin
 
 `loam hub sync` gives a person exactly the hubs their forge accounts can read: it lists each configured source (`hub.sources` in `config.json`; see [Configuring sources](#configuring-sources)), clones or fast-forwards the hubs, registers and indexes them under opaque names, and revokes honestly when access ends. It never runs at session start and never writes into a clone's working tree. It never clones, fetches, writes or deletes client code repos (see [Client code repos](#client-code-repos)).
 
-`hub list` prints each hub this machine syncs: collection, tier, state and the source that grants it. It reads the registry only (no network, no write); paths show as `<restricted:N>` unless `--verbose`. `--remote` also asks the forges (a `hub sync --dry-run`, nothing written) and adds every hub your sources can see that this machine does not sync yet, as `not synced (would_clone)`; it names any source it could not read. Hubs outside your configured sources are never seen.
+`hub list` asks each configured source's forge for every repo its account can read and marks each one `hub <collection>` (synced here), `hub, not synced`, `not a hub` or `empty (no default branch)`. It writes nothing. `--local` lists only the hubs this machine syncs, from the registry, with no network. Repo URLs and paths show as `<restricted:N>` unless `--verbose`. A repo outside every configured source is never seen; the repo itself decides whether it is a hub (its marker, property or name), never a local command.
 
 ```
 <native-runtime-command> hub sync [--dry-run] [--accept <collection-or-repo-id>@<full-oid>]... [--accept-revocations <source>]... [--prune] [--verbose] [--json]
-<native-runtime-command> hub list [--json] [--verbose]
+<native-runtime-command> hub list [--local] [--json] [--verbose]
 ```
 
 - `--dry-run` lists what would happen and touches nothing: no lock, no clone or fetch, no qmd call, no registry or last-run write. It still reads the forges' listings.
@@ -229,8 +229,17 @@ A source tells sync where to list hubs: one forge org or project, read with one 
 | `account` | yes | The login the forge CLI (`gh`, `az`) already holds. Never a token: a value that looks like one is refused. |
 | `role` | yes | `ours` for hubs. (`client-code` is a 1.3.x leftover: it still parses but sync ignores it.) |
 | `match` | yes | Which repos in the scope are hubs; see below. |
-| `tier` | yes | `org`, `engagement` or `restricted`: the tier every hub from this source gets. Use a separate source per tier. |
+| `tier` | yes | `org`, `engagement` or `restricted`: the tier every hub from this source gets (a hub's marker may narrow it, never widen it). Or `marker`: each hub's own `.loam-hub.json` `tier` decides, and a marker without one makes the hub `restricted`. |
 | `engagement` | no | `<ours-source-id>/<repo-name>`; only for a 1.3.x `client-code` source. |
+
+One source per organization is enough when the hubs declare their own tier. On Azure DevOps, scope the source to the organization and match on the marker:
+
+```json
+{ "id": "acme-all", "forge": "azure-devops", "scope": "acme", "account": "<az login>",
+  "role": "ours", "match": "marker", "tier": "marker" }
+```
+
+Every repo in any project the account can read that carries `.loam-hub.json` on its default branch is then a hub, at the tier its marker names (`{"tier": "engagement"}`). `.loam-hub.json` is a protected path, so a hub's tier is an owner-reviewed declaration; a change that widens it is held until accepted with `hub sync --accept`. With `tier: "marker"` the people who configure the source trust each hub's owners to declare its readership. Keep explicit tiers (one source per tier) when they should not.
 
 `match` values:
 

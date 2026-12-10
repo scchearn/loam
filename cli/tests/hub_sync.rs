@@ -542,9 +542,10 @@ fn listing_ado_org_scope_lists_every_project_with_its_own_clone_url() {
     w.az(
         user,
         "https://dev.azure.com/org/_apis/git/repositories?api-version=7.1",
-        r#"{"count":2,"value":[
+        r#"{"count":3,"value":[
             {"id":"g-a","name":"hub-a","defaultBranch":"refs/heads/main","project":{"name":"Client One"}},
-            {"id":"g-b","name":"hub-b","defaultBranch":"refs/heads/main","project":{"name":"Internal"}}]}"#,
+            {"id":"g-b","name":"hub-b","defaultBranch":"refs/heads/main","project":{"name":"Internal"}},
+            {"id":"g-c","name":"hub-empty","project":{"name":"Internal"}}]}"#,
     );
     w.az(
         user,
@@ -564,6 +565,9 @@ fn listing_ado_org_scope_lists_every_project_with_its_own_clone_url() {
             "https://dev.azure.com/org/Internal/_git/hub-b".to_owned(),
         ])
     );
+    // A repo with no default branch is never a hub, but `hub list` sees it.
+    assert_eq!(listing.empty.len(), 1);
+    assert_eq!(listing.empty[0].name, "hub-empty");
 }
 
 #[test]
@@ -834,6 +838,7 @@ fn listing_of(src: &config::Source, repos: Vec<ListedRepo>) -> SourceListing {
             source: src.id.clone(),
             repos,
             checked: BTreeSet::new(),
+            empty: Vec::new(),
         }),
     }
 }
@@ -1536,6 +1541,7 @@ fn materialize_trims_the_marker_cache_to_the_current_listing() {
             source: src.id.clone(),
             repos: vec![],
             checked: BTreeSet::from(["azure-devops:dev.azure.com:g-keep".to_owned()]),
+            empty: Vec::new(),
         }),
     };
     let opts = m.options();
@@ -6222,7 +6228,7 @@ fn hub_list_names_each_synced_hub_with_its_tier_and_hides_paths() {
     let c = code_world(&[CLIENT_URL], &[]);
     let run = |args: &[&str]| {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_loam"))
-            .args(["hub", "list"])
+            .args(["hub", "list", "--local"])
             .args(args)
             .output()
             .unwrap();
@@ -6259,11 +6265,10 @@ fn hub_list_names_each_synced_hub_with_its_tier_and_hides_paths() {
 }
 
 #[test]
-fn hub_list_remote_adds_hubs_the_sources_see_but_this_machine_does_not_sync() {
+fn hub_list_shows_every_repo_the_sources_see_marked_hub_or_not() {
     let w = World::new();
     cli_config(&w, &[ENG_SRC]);
-    let remotes = cli_forge(&w, &[(42, "hub-e")]);
-    remotes[0].commit(&[(".loam-hub.json", &marker_with(&[CLIENT_URL]))]);
+    cli_forge(&w, &[(42, "hub-e")]);
     let run = |args: &[&str]| {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_loam"))
             .args(["hub", "list"])
@@ -6275,22 +6280,57 @@ fn hub_list_remote_adds_hubs_the_sources_see_but_this_machine_does_not_sync() {
             String::from_utf8_lossy(&out.stdout).into_owned(),
         )
     };
-    let (code, local) = run(&[]);
+    let (code, local) = run(&["--local"]);
     assert_eq!(code, Some(0), "{local}");
     assert!(local.starts_with("no hubs"), "{local}");
-    let (code, text) = run(&["--remote"]);
+    let (code, text) = run(&["--verbose"]);
     assert_eq!(code, Some(0), "{text}");
-    assert!(
-        text.contains("engagement not synced (would_clone)"),
-        "{text}"
-    );
+    assert!(text.contains("hub-e.git  hub, not synced"), "{text}");
     assert!(
         !w.root.join("config/hubs/registry.json").exists() || {
             let reg = Registry::load(&w.root.join("config/hubs/registry.json")).unwrap();
             reg.entries.is_empty()
         }
     );
-    let (_, json) = run(&["--remote", "--json"]);
+    let (_, json) = run(&["--json"]);
     let doc = loam::json::parse(json.trim()).unwrap();
-    assert_eq!(doc.get("hubs").and_then(|v| v.as_array()).unwrap().len(), 1);
+    let repos = doc.get("repos").and_then(|v| v.as_array()).unwrap();
+    assert!(repos
+        .iter()
+        .any(|r| matches!(r.get("hub"), Some(loam::json::Value::Bool(true)))));
+}
+
+#[test]
+fn a_marker_tier_source_takes_each_hubs_tier_from_its_marker_and_defaults_to_restricted() {
+    let w = World::new();
+    let src = ENG_SRC.replace(r#""tier":"engagement""#, r#""tier":"marker""#);
+    cli_config(&w, &[&src]);
+    let remotes = cli_forge(&w, &[(42, "hub-e"), (43, "hub-r"), (44, "hub-o")]);
+    remotes[0].commit(&[(
+        ".loam-hub.json",
+        &format!("{{\"tier\":\"engagement\",\"code\":[\"{CLIENT_URL}\"]}}\n"),
+    )]);
+    remotes[1].commit(&[(".loam-hub.json", "{}\n")]);
+    remotes[2].commit(&[(".loam-hub.json", "{\"tier\":\"org\"}\n")]);
+    let q = FakeQmd::default();
+    let r = cli_with(&w, &q, &[]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    let reg = Registry::load(&w.root.join("config/hubs/registry.json")).unwrap();
+    let tier = |id: u32| {
+        reg.entries
+            .iter()
+            .find(|e| e.forge_repo_id == format!("github:github.com:{id}"))
+            .unwrap()
+            .tier
+    };
+    assert_eq!(tier(42), Tier::Engagement);
+    assert_eq!(
+        tier(43),
+        Tier::Restricted,
+        "no tier in the marker: restricted"
+    );
+    assert_eq!(tier(44), Tier::Org);
+    // The engagement hub's code links are followed under a marker-tier source.
+    let map = fs::read_to_string(w.root.join("config/hubs/code-clones.json")).unwrap();
+    assert!(map.contains("clientorg/app"), "{map}");
 }
