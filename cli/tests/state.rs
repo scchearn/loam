@@ -886,20 +886,34 @@ mod engagement {
         assert!(state.get("engagement_hub").is_none());
         assert_eq!(hint_kinds(&state), vec!["memory_missing"]);
 
-        // A clone with its own wiki is a loam: no engagement field at all.
+        // A bound clone with its own wiki keeps its memory: the hub is
+        // linked for context, never the memory route.
         world.registry.entries[0].state = State::Live;
         world.write();
         fs::create_dir_all(world.clone.join("wiki")).unwrap();
         fs::write(world.clone.join("wiki/index.md"), "# Index\n").unwrap();
         let state = world.state(&world.clone);
         assert_ne!(s(&state, "wiki_root"), "");
-        for key in [
-            "engagement_hub",
-            "engagement_candidate",
-            "engagement_ambiguous",
-        ] {
-            assert!(state.get(key).is_none(), "{key}");
-        }
+        assert!(state.get("engagement_hub").is_none());
+        let linked = state.get("linked_hub").expect("linked_hub");
+        assert_eq!(s(linked, "collection"), collection);
+        assert_eq!(s(linked, "tier"), "engagement");
+        assert!(hint_kinds(&state).contains(&"linked_hub".to_owned()));
+    }
+
+    #[test]
+    fn an_unbound_repo_with_its_own_wiki_is_proposed_and_keeps_its_memory() {
+        let world = World::new();
+        world.write();
+        fs::create_dir_all(world.clone.join("wiki")).unwrap();
+        fs::write(world.clone.join("wiki/index.md"), "# Index\n").unwrap();
+        let before = world.map_bytes();
+        let state = world.state(&world.clone);
+        assert_ne!(s(&state, "wiki_root"), "");
+        assert!(state.get("engagement_candidate").is_some(), "{state:?}");
+        assert!(state.get("engagement_hub").is_none());
+        assert!(state.get("linked_hub").is_none());
+        assert_eq!(world.map_bytes(), before, "state wrote the clone map");
     }
 
     #[test]

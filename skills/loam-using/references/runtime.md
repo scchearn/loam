@@ -199,7 +199,9 @@ Skill-relevant subcommands (all run through `<native-runtime-command>`):
   listed repo, `engagement_candidate: {url, collections, toplevel}` or
   `engagement_ambiguous: {urls, collections, toplevel}`, rendered as a
   `Possible engagement repo` line with the confirm command. These replace the
-  `memory_missing` hint there. Routing rules: `references/hubs.md`
+  `memory_missing` hint there. A bound or matching repo with its own wiki
+  keeps its full state and adds `linked_hub: {path, wiki_root, collection,
+  tier}` (a `Linked engagement hub:` line) or the candidate field. Routing rules: `references/hubs.md`
   `## Engagement repos`.
 
   Unattended runs: schedule `<native-runtime-command> hub sync --json`. The

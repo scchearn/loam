@@ -240,14 +240,8 @@ fn add(path: &str, link: Option<&str>, hub: Option<&str>) -> Result<String, Refu
     let top = clones::toplevel(&given)
         .ok_or_else(|| refuse(EXIT_USAGE, clones::GitError::NotGit.code()))?;
     clones::path_allowed(&top, &registry).map_err(path_refused)?;
-    if crate::state::resolve_wiki_root(&given).is_some()
-        || crate::state::resolve_wiki_root(&top).is_some()
-    {
-        return Err(refuse(
-            EXIT_USAGE,
-            "code_clone_is_loam: a loam workspace keeps its own memory",
-        ));
-    }
+    // A repo with its own loam binds too: it keeps its own memory, and the
+    // binding links it to the hub for context and promotion.
     let listed = listed_keys(&registry, &map);
     let (key, matched, remote_name) = match link {
         Some(url) => {

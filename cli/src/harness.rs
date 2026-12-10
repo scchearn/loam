@@ -1002,6 +1002,11 @@ fn workspace_state_section(workspace: &Path) -> String {
         if let Some(line) = hub_candidate_line(&state) {
             lines.push(line);
         }
+        if let Some(hub) = state.get("linked_hub") {
+            lines.push(linked_hub_line(hub));
+        } else if let Some(line) = engagement_candidate_line(&state) {
+            lines.push(line);
+        }
     } else if let Some(hub) = state.get("engagement_hub") {
         lines.extend(engagement_hub_lines(hub));
     } else {
@@ -1201,6 +1206,20 @@ fn engagement_hub_lines(hub: &Value) -> Vec<String> {
     )];
     lines.extend(hub_tier_line(hub.get("tier").and_then(Value::as_str)));
     lines
+}
+
+/// A repo with its own loam linked to an engagement hub: its memory stays
+/// here; the hub is context and the promotion target.
+fn linked_hub_line(hub: &Value) -> String {
+    let mut line = format!(
+        "Linked engagement hub: {} · {} · this repo keeps its own memory; read the hub for engagement context and promote engagement-level findings to it",
+        shown_path(field(hub, "path")),
+        clean_text(field(hub, "collection"), CONTEXT_LIMIT)
+    );
+    if let Some(tier) = hub.get("tier").and_then(Value::as_str) {
+        line.push_str(&format!(" ({} tier)", clean_text(tier, CONTEXT_LIMIT)));
+    }
+    line
 }
 
 /// The repo side of an unbound clone that matches listed repos: a proposal,
@@ -1892,6 +1911,10 @@ mod tests {
                 "Engagement hub: /srv/hubs/acme · hub-0123abcd · memory goes to the hub, never into this repo".to_owned(),
                 super::hub_tier_line(Some("engagement")).unwrap(),
             ]
+        );
+        assert_eq!(
+            super::linked_hub_line(&hub),
+            "Linked engagement hub: /srv/hubs/acme · hub-0123abcd · this repo keeps its own memory; read the hub for engagement context and promote engagement-level findings to it (engagement tier)"
         );
         let candidate = parse(
             r#"{"engagement_candidate":{"url":"https://github.com/acme/app","collections":["hub-0123abcd"],"toplevel":"/srv/work/app"}}"#,

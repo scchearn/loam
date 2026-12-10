@@ -6,6 +6,28 @@ All notable changes to loam are documented here. This file follows
 
 ## [Unreleased]
 
+## [1.5.5]
+
+Plugin 1.5.5 and runtime 1.5.5 ship together. A repo with its own loam can
+be bound to an engagement hub and keeps its own memory.
+
+### Fixed
+
+- **`hub code add` binds a repo that has its own wiki.** It used to refuse
+  with `code_clone_is_loam`, so a company repo with its own loam could never
+  be linked to its engagement hub.
+
+### Changed
+
+- **A bound repo with its own wiki keeps its memory.** Its wiki stays the
+  memory for every skill; background harvest and memory commits keep running
+  in it; codegraph resolves its wiki as usual. State adds
+  `linked_hub: {path, wiki_root, collection, tier}` and SessionStart shows a
+  `Linked engagement hub:` line: the hub is extra context and the target for
+  `/loam::promoting-to-hub`. A matching unbound repo with its own wiki is
+  offered as a `Possible engagement repo` without hiding its own state.
+- Repos without a wiki behave as before: their memory routes to the hub.
+
 ## [1.5.4]
 
 Plugin 1.5.4 and runtime 1.5.4 ship together. `hub check` on Azure DevOps

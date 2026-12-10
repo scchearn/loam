@@ -151,6 +151,8 @@ test('boundary gate skips bound and candidate engagement clones, not released on
   const configDir = await ws.tempDir('config');
   const env = { ...ON, LOAM_CONFIG_DIR: configDir };
   try {
+    await rm(join(ws.root, 'wiki'), { recursive: true, force: true }); // a clone without its own loam
+    await mkdir(join(ws.root, 'src'), { recursive: true });
     for (const state of ['bound', 'candidate']) {
       await writeCloneMap(configDir, { records: [[ws.root, state]] });
       const result = await gate({ harness: 'claude', payload: { cwd: join(ws.root, 'src') }, globalRoot, env });

@@ -432,10 +432,20 @@ test('isHubWorkspace: bound and candidate engagement clones count, released ones
     const env = { LOAM_CONFIG_DIR: configDir };
     assert.equal(await isHubWorkspace(ws.root, { env }), false, 'no map means no clones');
     assert.equal(await isHubWorkspace(ws.root, { env: {} }), false, 'no config root means no clones');
+    // A repo with its own loam keeps its memory: bound or not, it is never skipped.
+    for (const state of ['bound', 'candidate']) {
+      await writeCloneMap(configDir, { records: [[ws.root, state]] });
+      assert.equal(await isHubWorkspace(ws.root, { env }), false, `${state} with its own wiki`);
+    }
+    await writeCloneMap(configDir, { text: '{not json' });
+    assert.equal(await isHubWorkspace(ws.root, { env }), false, 'own wiki, unreadable map');
+    // Without a wiki of its own, a bound or candidate clone is skipped.
+    await rm(join(ws.root, 'wiki'), { recursive: true, force: true });
     for (const state of ['bound', 'candidate']) {
       await writeCloneMap(configDir, { records: [[ws.root, state]] });
       assert.equal(await isHubWorkspace(ws.root, { env }), true, state);
-      assert.equal(await isHubWorkspace(ws.wiki, { env }), true, `${state} from a subdirectory`);
+      await mkdir(join(ws.root, 'src'), { recursive: true });
+      assert.equal(await isHubWorkspace(join(ws.root, 'src'), { env }), true, `${state} from a subdirectory`);
     }
     await writeCloneMap(configDir, { records: [[ws.root, 'released'], [join(ws.root, 'other'), 'bound']] });
     assert.equal(await isHubWorkspace(ws.root, { env }), false, 'released and other paths are not skipped');
@@ -563,21 +573,18 @@ test('isHubWorkspace: reads the clone map `loam hub code add` writes and forgets
   }
 });
 
-test('memory_commit: a bound engagement clone never receives a commit', async () => {
+test('memory_commit: a bound repo with its own loam keeps committing its own memory', async () => {
   await withWorkspace(async (ws) => {
     const configDir = await ws.tempDir('config');
     await writeCloneMap(configDir, { records: [[ws.root, 'bound']] });
     const env = { ...ws.env, LOAM_CONFIG_DIR: configDir };
     const snapshot = await snapshotMemory({ wikiRoot: ws.wiki, config: { enabled: true }, env });
-    assert.deepEqual(snapshot, { skip: 'hub_workspace' });
+    assert.equal(snapshot.skip, undefined, 'own wiki: not skipped');
     await ws.write('wiki/topics/new.md', '# New\n');
     const before = ws.commitCount();
     const result = await commitMemoryWrites({ snapshot, kind: 'harvest', summary: 's', env });
-    assert.equal(result.memory_commit, 'commit_skipped:hub_workspace');
-    assert.equal(ws.commitCount(), before);
-    await writeCloneMap(configDir, { records: [[ws.root, 'released']] });
-    const released = await snapshotMemory({ wikiRoot: ws.wiki, config: { enabled: true }, env });
-    assert.equal(released.skip, undefined, 'a released record is not skipped');
+    assert.equal(result.memory_commit, 'committed');
+    assert.equal(ws.commitCount(), before + 1);
   });
 });
 
