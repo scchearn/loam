@@ -36,6 +36,82 @@ async function verifyIngestExclusions(skillsRoot) {
   catch (error) { return { ready: false, category: error.reason || 'exclusions_unavailable' }; }
 }
 
+// OpenCode 2.x loads the same file through `default.setup(ctx)`. Build the
+// setup with stubbed spawn and listener seams (never the real `default.setup`:
+// no runtime spawn, no network listener), run it against a minimal fake v2 ctx,
+// fire one `context` event and expect exactly one text system entry. A v1-only
+// asset has no `createOpenCodeV2Setup` and fails here, as does a setup that
+// registers no `context` hook.
+async function verifyOpenCodeV2Envelope(module, workspace, context) {
+  const build = module.LoamPlugin?.createOpenCodeV2Setup;
+  if (typeof build !== 'function') return false;
+  // The record OpenCode 2.x decodes: id + setup. `server` stays the v1 factory.
+  const record = module.default;
+  if (record?.id !== 'loam' || typeof record.setup !== 'function' || record.server !== module.LoamPlugin) return false;
+
+  const hooks = new Map();
+  const abort = new AbortController();
+  const ctx = {
+    // Silent logger: without `app.log` the adapter breadcrumbs fall back to stderr.
+    app: { version: 'verify', log: async () => {} },
+    location: { directory: workspace },
+    session: {
+      hook: async (name, callback) => { hooks.set(name, callback); },
+      // Present so wake/drain wiring layered on the core never silently
+      // changes what this check exercises; they must never be reached here.
+      prompt: async () => ({}),
+      synthetic: async () => ({}),
+      get: async () => ({}),
+    },
+    event: {
+      // An async iterable that ends when the plugin aborts it, so a
+      // subscription loop cannot keep the verifying process alive.
+      subscribe: ({ signal } = {}) => ({
+        async *[Symbol.asyncIterator]() {
+          const done = new Promise((resolve) => {
+            const stop = signal ?? abort.signal;
+            if (stop.aborted) resolve();
+            else stop.addEventListener('abort', resolve, { once: true });
+          });
+          await done;
+        },
+      }),
+    },
+  };
+
+  const previous = process.env.LOAM_INGEST_BACKGROUND;
+  process.env.LOAM_INGEST_BACKGROUND = '0';
+  let cleanup;
+  try {
+    cleanup = await build({
+      // Only the baseline carries context; the per-turn drain renders empty.
+      getContext: async ({ event } = {}) => (event === 'UserPromptSubmit' ? '' : context),
+      wakeServer: async () => ({ wakeRef: 'notify-tcp://127.0.0.1:0', registered: false, close: async () => {} }),
+    })(ctx);
+    const hook = hooks.get('context');
+    if (typeof hook !== 'function') return false;
+    const event = { sessionID: 'verify-v2', system: [] };
+    await hook(event);
+    const baselineOk = event.system.length === 1
+      && event.system[0]?.type === 'text'
+      && event.system[0]?.text === context;
+    if (!baselineOk) return false;
+    // The prompt hook must leave the user's text intact when nothing is drained.
+    const prompt = hooks.get('prompt');
+    if (typeof prompt === 'function') {
+      const turn = { sessionID: 'verify-v2', messageID: 'verify-message', prompt: { text: 'hello' } };
+      await prompt(turn);
+      if (turn.prompt.text !== 'hello') return false;
+    }
+    return true;
+  } finally {
+    abort.abort();
+    if (typeof cleanup === 'function') await cleanup();
+    if (previous === undefined) delete process.env.LOAM_INGEST_BACKGROUND;
+    else process.env.LOAM_INGEST_BACKGROUND = previous;
+  }
+}
+
 async function verifyAdapterEnvelope(id, assetPath, workspace, integrationPath, globalRoot) {
   const hadIntegrationPath = Object.hasOwn(process.env, 'LOAM_INTEGRATION_PATH');
   const previousIntegrationPath = process.env.LOAM_INTEGRATION_PATH;
@@ -52,6 +128,8 @@ async function verifyAdapterEnvelope(id, assetPath, workspace, integrationPath, 
     // The plugin file exports only LoamPlugin (OpenCode's loader calls every
     // top-level export as a plugin factory); the adapter factory rides on it.
     const adapter = await module.LoamPlugin.createOpenCodeAdapter({
+      // Silent logger: without a client the adapter breadcrumbs go to stderr.
+      client: { app: { log: async () => {} } },
       getContext: async () => context,
       // The envelope check fires the system-transform, which starts the notify
       // listener on its first fire; a real listener would keep the process
@@ -75,8 +153,9 @@ async function verifyAdapterEnvelope(id, assetPath, workspace, integrationPath, 
         else process.env.LOAM_INGEST_GLOBAL_ROOT = previousGlobal;
       }
     }
-    return output.system.filter((entry) => entry === context).length === 1
+    const v1Ready = output.system.filter((entry) => entry === context).length === 1
       && typeof adapter.event === 'function';
+    return v1Ready && (await verifyOpenCodeV2Envelope(module, workspace, context));
   }
   const result = await module.handleCursorHook({ cwd: workspace }, { getContext: async () => context });
   return result?.additional_context === context;

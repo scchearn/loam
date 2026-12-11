@@ -6,6 +6,33 @@ All notable changes to loam are documented here. This file follows
 
 ## [Unreleased]
 
+## [1.6.0]
+
+Plugin 1.6.0 adds OpenCode 2.x; the runtime stays 1.5.6. Existing OpenCode
+users must re-run `npx @scchearn/loam setup` after updating, so the new plugin
+file is written and loam's old `opencode.json` entry is removed.
+
+### Added
+
+- **OpenCode 2.x support (from v2.5.0).** The installed plugin is one file
+  with a dual-shape default export (`id`, `server`, `setup`): 1.x reads
+  `server`, 2.x reads `setup`, so the same `loam.js` loads on both.
+
+### Changed
+
+- **Setup removes loam's `plugin` entry from `opencode.json`** (the plugin is
+  auto-discovered; a file entry breaks 2.x). It warns with a reason when the
+  config cannot be parsed or is policy-owned. Uninstall removes it too and
+  keeps user backup files.
+
+### Fixed
+
+- **OpenCode plugin breadcrumbs are no longer lost when the host has no
+  `app.log`** (as on 2.x): they fall back to one stderr line each.
+- **Setup and uninstall no longer leave a `.backup-*` file behind** when an
+  OpenCode config write fails, and report an unwritable config directory as a
+  warning instead of aborting.
+
 ## [1.5.6]
 
 Plugin 1.5.6 and runtime 1.5.6 ship together. `hub list` shows every repo

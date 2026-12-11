@@ -38,7 +38,7 @@ tools or machines.
 - **Connector recovery and honest status.** The background connector retries
   failed broker sessions and the session context says when collaboration is
   live or temporarily unavailable rather than presenting stale data as live.
-- **Automatic session delivery** in Claude Code, Codex CLI, and OpenCode. Cursor
+- **Automatic session delivery** in Claude Code, Codex CLI, and OpenCode (1.x and 2.x). Cursor
   gets the skills and the federation CLI, but no automatic collaboration claim
   is made there yet.
 - **Independent plugin and runtime releases**, so a skills or integration

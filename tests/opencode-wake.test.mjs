@@ -13,8 +13,8 @@ import { LoamPlugin } from '../adapters/opencode.mjs';
 // tests need are hung off it as properties.
 const { buildInjectArgs, createOpenCodeAdapter, startLoamNotifyServer } = LoamPlugin;
 
-test('export surface: the plugin file exposes the V1 default record and only LoamPlugin besides it', () => {
-  // Two contracts at once, both verified against the opencode plugin loader
+test('export surface: the plugin file exposes the dual-shape default record and only LoamPlugin besides it', () => {
+  // Three contracts at once; the first two verified against the opencode plugin loader
   // source (packages/opencode/src/plugin/shared.ts + index.ts):
   //
   // (1) V1 PREFERRED PATH. applyPlugin (index.ts) does:
@@ -39,13 +39,20 @@ test('export surface: the plugin file exposes the V1 default record and only Loa
   //     throws under such a call (join(undefined, run)). So besides `default`, the
   //     ONLY export may be `LoamPlugin`; every helper stays a property, never an
   //     export. This is why the namespace is pinned to exactly two names.
-  const contract = 'adapters/opencode.mjs must export exactly `default` (the V1 record { id: "loam", server: LoamPlugin }) and the named `LoamPlugin`, nothing else. OpenCode registers mod.default via readV1Plugin/applyPlugin (server called as server(input, options)); if it ever falls back to getLegacyPlugins it calls every top-level export as a plugin factory, so no stray function export may exist. Hang helpers off LoamPlugin as properties.';
+  //
+  // (3) DUAL SHAPE. OpenCode 2.x decodes the same default record as a v2 `Module`,
+  //     reading `id` + `setup`; OpenCode 1.x ignores `setup` and reads `id` +
+  //     `server`. The record therefore carries all three keys, and `setup` is a
+  //     property of the record, never a named export (the legacy path would call
+  //     a function export as a factory). Do not "fix" `setup` away: v2 needs it.
+  const contract = 'adapters/opencode.mjs must export exactly `default` (the dual-shape record { id: "loam", server: LoamPlugin, setup } — v1 reads id/server, v2 reads id/setup) and the named `LoamPlugin`, nothing else. OpenCode registers mod.default via readV1Plugin/applyPlugin (server called as server(input, options)); if it ever falls back to getLegacyPlugins it calls every top-level export as a plugin factory, so no stray function export may exist. Hang helpers off LoamPlugin as properties.';
   // Module-namespace keys are sorted by code unit: "LoamPlugin" (0x4C) before "default" (0x64).
   assert.deepEqual(Object.keys(adapterModule), ['LoamPlugin', 'default'], contract);
   assert.ok(adapterModule.default && typeof adapterModule.default === 'object' && !Array.isArray(adapterModule.default), 'default must be a record (isRecord), never a function — a function default fails detection and falls through to legacy');
   assert.equal(adapterModule.default.id, 'loam', contract);
   assert.equal(typeof adapterModule.default.server, 'function', contract);
   assert.equal(adapterModule.default.server, adapterModule.LoamPlugin, 'the V1 server must be the LoamPlugin function');
+  assert.equal(typeof adapterModule.default.setup, 'function', 'the v2 Module decode reads setup; it must be a function on the default record');
 });
 
 test('LoamPlugin logs a loading breadcrumb through the opencode app logger and returns hooks', async () => {

@@ -200,37 +200,20 @@ async function startLoamNotifyServer({
   };
 }
 
-function createOpenCodeAdapter({
-  client,
-  integrationPath,
-  getContext = defaultContext,
-  ingestion = {},
-  hookRuns = {},
-  wakeServer = startLoamNotifyServer,
-} = {}) {
-  const childSessions = new Set();
-  const completedChildSessions = new Set();
-  const completedOrder = [];
-  const COMPLETED_CHILD_MAX = 64;
-  // Live wake state (live-push T4), kept per adapter instance so tests that
-  // create several adapters in one process cannot cross-contaminate.
-  const loamWake = { server: null, pending: false, sessionId: null };
-  // sdk is assigned in the inner function below; declared here so injectWake's
-  // closure can see it (it's in the outer scope, not the inner return function).
-  let sdk = null;
-
-  const resolveLoamRoot = () => {
-    if (process.env.LOAM_HOME && isAbsolute(process.env.LOAM_HOME)) return process.env.LOAM_HOME;
-    return join(homedir(), '.agents', 'loam');
-  };
-
+/**
+ * Lifecycle breadcrumbs and native-context rendering, shared by the v1 adapter
+ * and the v2 setup. `getLogClient` is read at call time (v1 learns its client
+ * per invocation; v2 passes the setup ctx). Closure state only — one renderer
+ * per adapter/setup, never module-level, so hot reload rebuilds it.
+ */
+function createRenderer({ getContext, integrationPath, getLogClient }) {
   // Lifecycle breadcrumbs (all via the deadlock-guarded appLog, service "loam").
   // The rules: only stage names, ids, ports, exit codes, and counts ever reach
   // the log — never message or summary CONTENT; lifecycle transitions log always;
   // per-turn paths log first-fire + failures only (logStageOnce), never per-turn
   // spam; and a logging failure can never break the plugin (appLog swallows it).
   const loggedStages = new Set();
-  const logStage = (level, message, extra) => appLog(sdk, level, message, extra);
+  const logStage = (level, message, extra) => appLog(getLogClient(), level, message, extra);
   const logStageOnce = (key, level, message, extra) => {
     if (loggedStages.has(key)) return Promise.resolve();
     loggedStages.add(key);
@@ -259,6 +242,43 @@ function createOpenCodeAdapter({
     else await logStage('warn', 'getContext', extra);
     return context;
   };
+
+  return { logStage, logStageOnce, renderContext };
+}
+
+// Global loam root for the wake listener's `inject register/drop` calls.
+function resolveLoamRoot() {
+  if (process.env.LOAM_HOME && isAbsolute(process.env.LOAM_HOME)) return process.env.LOAM_HOME;
+  return join(homedir(), '.agents', 'loam');
+}
+
+function createOpenCodeAdapter({
+  client,
+  integrationPath,
+  getContext = defaultContext,
+  ingestion = {},
+  hookRuns = {},
+  wakeServer = startLoamNotifyServer,
+} = {}) {
+  const childSessions = new Set();
+  const completedChildSessions = new Set();
+  const completedOrder = [];
+  const COMPLETED_CHILD_MAX = 64;
+  // Live wake state (live-push T4), kept per adapter instance so tests that
+  // create several adapters in one process cannot cross-contaminate.
+  const loamWake = { server: null, pending: false, sessionId: null };
+  // sdk is assigned in the inner function below; declared here so injectWake's
+  // closure can see it (it's in the outer scope, not the inner return function).
+  let sdk = null;
+
+  // Lifecycle breadcrumbs and the native render, shared with the v2 setup via
+  // createRenderer. `sdk` is assigned per invocation below, so the logger client
+  // is read lazily.
+  const { logStage, logStageOnce, renderContext } = createRenderer({
+    getContext,
+    integrationPath,
+    getLogClient: () => sdk,
+  });
 
   // Wake injection (wake-injection-delta): the native `Wake` event drains this
   // session's connector mailbox — the single per-session seen-set authority, the
@@ -676,15 +696,499 @@ function createOpenCodeAdapter({
  * ready — so the guard is load-bearing, not decorative; stderr is the fallback.
  */
 async function appLog(client, level, message, extra) {
+  const stderrLine = () => {
+    const line = `[loam] ${level.toUpperCase()}: ${message}`;
+    console.error(extra ? `${line} ${JSON.stringify(extra)}` : line);
+  };
+  // OpenCode 2.x contexts carry `ctx.app` metadata but no `client.app.log`, so
+  // without this branch every breadcrumb would vanish silently.
+  if (typeof client?.app?.log !== 'function') {
+    stderrLine();
+    return;
+  }
   try {
-    await client?.app?.log?.({
+    await client.app.log({
       body: { service: 'loam', level, message, ...(extra ? { extra } : {}) },
     });
   } catch {
-    const line = `[loam] ${level.toUpperCase()}: ${message}`;
-    console.error(extra ? `${line} ${JSON.stringify(extra)}` : line);
+    stderrLine();
   }
 }
+
+// ---------------------------------------------------------------------------
+// OpenCode 2.x setup. One plugin instance serves every session of a location,
+// so all per-session state lives in one bounded LRU owned by the setup closure
+// (never module-level: v2 hot reload re-runs setup and must rebuild it).
+// ---------------------------------------------------------------------------
+
+const SESSION_CAP = 256;
+// Per-`messageID` drain results kept so OpenCode's repeated `prompt` fires for one
+// message apply the same text without a second (consuming) drain.
+const PROMPT_CACHE_CAP = 512;
+// Upper bound on any one wake teardown step (an in-flight open, a listener
+// close). A hung runtime spawn or `session.get` must never stall event handling
+// or cleanup.
+const WAKE_CLOSE_TIMEOUT_MS = 5000;
+// Event types the v2 subscription reads (all carry `data.sessionID`).
+// v2.5.0 emits no `session.idle`: idle arrives as one of the three
+// `session.execution.*` terminal events. `session.idle` stays listed so a host
+// that does emit it still triggers the idle path.
+const SESSION_END_TYPES = ['session.deleted', 'session.archived'];
+const SESSION_IDLE_TYPES = [
+  'session.idle',
+  'session.execution.succeeded',
+  'session.execution.failed',
+  'session.execution.interrupted',
+];
+
+/**
+ * Insertion-ordered LRU: `get` and `set` touch recency; exceeding `cap` evicts
+ * the least recently used entry and hands it to `onEvict(id, state)` so owners
+ * can release resources (wake listeners). Eviction never takes the entry that
+ * was just written.
+ */
+function createLru(cap, onEvict = () => {}) {
+  const map = new Map();
+  const touch = (id, state) => { map.delete(id); map.set(id, state); };
+  return {
+    get(id) {
+      if (!map.has(id)) return undefined;
+      const state = map.get(id);
+      touch(id, state);
+      return state;
+    },
+    set(id, state) {
+      touch(id, state);
+      while (map.size > cap) {
+        const [oldestId, oldest] = map.entries().next().value;
+        map.delete(oldestId);
+        try { onEvict(oldestId, oldest); } catch {}
+      }
+    },
+    // `has`/`values` read without touching recency.
+    has: (id) => map.has(id),
+    values: () => [...map.values()],
+    delete: (id) => map.delete(id),
+    clear: () => map.clear(),
+  };
+}
+
+/**
+ * Build the OpenCode 2.x `setup(ctx)` function. The seam (`getContext`,
+ * `wakeServer`, `ingestion`, `now`) lets tests and `setup/verify.mjs` drive the
+ * real hook wiring with stubbed spawn and listener; the shipped `setup` uses
+ * the real defaults. `wakeServer`, `ingestion` and `now` are consumed by the
+ * wake/idle wiring layered on this core.
+ *
+ * Fail-open contract: a rejected `setup` is a plugin-load failure and a throw
+ * in a hook can break a model call, so neither ever rejects or throws.
+ */
+function createOpenCodeV2Setup({
+  getContext = defaultContext,
+  wakeServer = startLoamNotifyServer,
+  ingestion = {},
+  now = Date.now,
+  closeTimeoutMs = WAKE_CLOSE_TIMEOUT_MS,
+} = {}) {
+  return async function setup(ctx) {
+    // A 1.x host that calls `setup`, or a v2 ctx without the session service,
+    // gets a silent no-op.
+    if (typeof ctx?.session?.hook !== 'function') return undefined;
+
+    const workspace = ctx.location?.directory || process.cwd();
+    const { logStage, logStageOnce, renderContext } = createRenderer({
+      getContext,
+      integrationPath: undefined,
+      getLogClient: () => ctx,
+    });
+    // The one bound on wake listeners is the session LRU: each session owns at
+    // most one listener, so evicting a session closes its listener (it would
+    // otherwise leak). The next `context` fire re-creates both.
+    const sessions = createLru(SESSION_CAP, (_id, state) => {
+      trackClose(closeWake(state.wake));
+    });
+    // Set by cleanup: from then on every hook and event is a no-op, so a fire
+    // that was in flight (or a host that has not yet unregistered the hooks)
+    // can never recreate state or open a listener nothing would close.
+    let disposed = false;
+    // Teardowns running detached from the event loop; cleanup awaits them.
+    const closing = new Set();
+    function trackClose(promise) {
+      closing.add(promise);
+      void promise.finally(() => closing.delete(promise));
+      return promise;
+    }
+
+    // Fail-open wrapper: log the stage and swallow, so a hook never rejects.
+    const guarded = (stage, fn) => async (event) => {
+      try {
+        await fn(event);
+      } catch (error) {
+        await logStage('error', `v2 ${stage} hook failed`, { error: String(error) }).catch(() => {});
+      }
+    };
+
+    // The SessionStart render is cached per session as a promise: concurrent
+    // first fires for one session share a single spawn, while different
+    // sessions render independently (no cross-session lock).
+    const stateFor = (sessionId) => {
+      let state = sessions.get(sessionId);
+      if (!state) {
+        // `child` is unknown (undefined) until the first parent lookup resolves.
+        state = { baseline: null, wake: null, child: undefined };
+        sessions.set(sessionId, state);
+      }
+      return state;
+    };
+    const baselineFor = (sessionId) => {
+      const state = stateFor(sessionId);
+      if (state.baseline === null) {
+        // No session id on SessionStart: the runtime registers and
+        // drain-and-discards itself, so per-turn drains start from a clean
+        // mailbox (same contract as v1).
+        state.baseline = renderContext('SessionStart', workspace, null).then((rendered) => rendered || '');
+      }
+      return state.baseline;
+    };
+
+    // v2 `e.system` entries are objects, not the strings v1 pushes.
+    const pushBaseline = (event, text) => {
+      if (text) event.system.push({ type: 'text', text });
+    };
+
+    // Per-turn drain (`prompt` hook). OpenCode may fire this hook more than once
+    // for one message, and a drain consumes the mailbox, so the in-flight promise
+    // is cached per `messageID`: every fire for that message appends the same
+    // text and the runtime spawns once. Bounded, insertion-order eviction.
+    const drains = new Map();
+    const drainFor = (event, sessionId) => {
+      const messageId = typeof event.messageID === 'string' && event.messageID ? event.messageID : null;
+      if (messageId && drains.has(messageId)) return drains.get(messageId);
+      if (!messageId) void logStageOnce('prompt:no-message-id', 'warn', 'v2 prompt without messageID: draining uncached');
+      // renderContext never rejects; UNAVAILABLE is surfaced once via the
+      // baseline, never appended to a persisted user message every turn.
+      const drain = renderContext('UserPromptSubmit', workspace, sessionId)
+        .then((rendered) => (!rendered || rendered === UNAVAILABLE ? '' : rendered));
+      if (messageId) {
+        drains.set(messageId, drain);
+        while (drains.size > PROMPT_CACHE_CAP) drains.delete(drains.keys().next().value);
+      }
+      return drain;
+    };
+
+    // ---- Per-session wake -------------------------------------------------
+    // One listener per root session, each registered with its own `--session-id`
+    // and delivering only into that session. (The connector wakes every
+    // registered session of the project; routing is per listener, not per
+    // project.) v1's single last-writer-wins listener is deliberately not reused.
+
+    // Subagent (task) sessions are full sessions with their own `context` fires,
+    // but the parent id is on no hook event: only `session.get` carries it.
+    // Fail-open: a lookup that throws or is unavailable means "root session".
+    const isChildSession = async (sessionId) => {
+      if (typeof ctx.session.get !== 'function') return false;
+      try {
+        const info = await ctx.session.get({ sessionID: sessionId });
+        return Boolean(info?.parentID);
+      } catch {
+        return false;
+      }
+    };
+
+    // Wait for `promise`, but never longer than the close bound. Resolves to
+    // true when it settled in time, false on timeout. Never rejects.
+    const settleWithin = (promise) => new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(false), closeTimeoutMs);
+      timer.unref?.();
+      Promise.resolve(promise).then(() => true, () => true).then((ok) => {
+        clearTimeout(timer);
+        resolve(ok);
+      });
+    });
+
+    // Close a wake: mark it closed, wait (bounded) for an in-flight open to
+    // settle so the listener it produces is closed too, then tear the server
+    // down (bounded). An open that outlives the bound closes its own listener
+    // when it lands (see openWake). Never throws.
+    const closeWake = async (wake) => {
+      if (!wake || wake.closed) return;
+      wake.closed = true;
+      if (wake.ready && !(await settleWithin(wake.ready))) {
+        await logStage('warn', 'wake close timed out', { stage: 'open' }).catch(() => {});
+      }
+      const server = wake.server;
+      wake.server = null;
+      if (typeof server?.close !== 'function') return;
+      const closed = (async () => {
+        try {
+          await server.close();
+        } catch (error) {
+          await logStage('warn', 'wake listener close failed', { error: String(error) }).catch(() => {});
+        }
+      })();
+      if (!(await settleWithin(closed))) {
+        await logStage('warn', 'wake close timed out', { stage: 'close' }).catch(() => {});
+      }
+    };
+
+    // Render `Wake` for this session and deliver it. The pending guard collapses
+    // overlapping wakes: a second frame arriving mid-delivery finds the mailbox
+    // being drained by the first. Best-effort throughout; a failed delivery
+    // degrades to the next per-turn drain.
+    const deliverWake = async (sessionId, wake) => {
+      if (wake.closed) return;
+      if (wake.pending) {
+        await logStage('info', 'wake inject skipped', { reason: 'pending' });
+        return;
+      }
+      wake.pending = true;
+      try {
+        const text = await renderContext('Wake', workspace, sessionId);
+        // Count of terse element tags: a structural token, never sender content.
+        const drained = typeof text === 'string' ? (text.match(/<io\.loam/g) || []).length : 0;
+        if (!text || text === UNAVAILABLE) {
+          await logStage('info', 'wake inject', { outcome: 'empty', drained: 0 });
+          return;
+        }
+        // `synthetic` is the verified wake call (live-probed on v2.5.0): it wakes
+        // an idle session and never fires our own `prompt` hook, so a wake cannot
+        // re-enter the drain. `prompt` is the verified fallback; there the
+        // metadata tag makes the `prompt` hook skip the drain.
+        const send = typeof ctx.session.synthetic === 'function'
+          ? ctx.session.synthetic.bind(ctx.session)
+          : (typeof ctx.session.prompt === 'function' ? ctx.session.prompt.bind(ctx.session) : null);
+        if (!send) {
+          await logStage('warn', 'wake inject', { outcome: 'no-session-api', drained });
+          return;
+        }
+        const result = await send({ sessionID: sessionId, text, metadata: { loam: 'wake' }, delivery: 'steer' });
+        // A resolved `{error}` is a failed delivery, not a success.
+        if (result && result.error) {
+          await logStage('warn', 'wake inject', { outcome: 'resolved-error', drained });
+          return;
+        }
+        await logStage('info', 'wake inject', { outcome: 'ok', drained });
+      } catch {
+        await logStage('warn', 'wake inject', { outcome: 'threw' });
+      } finally {
+        wake.pending = false;
+      }
+    };
+
+    // Open this session's listener, fire-and-forget, on a `context` fire. It is
+    // unconditional and independent of the render gate (as on v1): a session
+    // whose first render is empty must still register and wake. A session that
+    // already has a listener (or an open in flight), or is known to be a child,
+    // is left alone.
+    const openWake = (sessionId, state) => {
+      if (disposed || state.child === true || state.wake) return;
+      const wake = { state, server: null, pending: false, closed: false, ready: null };
+      state.wake = wake;
+      wake.ready = (async () => {
+        try {
+          if (state.child === undefined) state.child = await isChildSession(sessionId);
+          if (state.child || wake.closed) {
+            if (state.wake === wake) state.wake = null;
+            return;
+          }
+          const server = await wakeServer({
+            workspace,
+            sessionId,
+            globalRoot: resolveLoamRoot(),
+            onWake: () => deliverWake(sessionId, wake),
+            log: (message, extra) => logStage('info', message, extra),
+          });
+          if (wake.closed) {
+            // Closed while opening (and the closer may have stopped waiting):
+            // this listener is ours to close.
+            try { await server?.close?.(); } catch {}
+            return;
+          }
+          wake.server = server;
+          await logStage('info', 'wake listener opened', { port: wake.server?.port ?? null, registered: Boolean(wake.server?.registered) });
+        } catch (error) {
+          // No listener, no wake: the per-turn drain still delivers.
+          if (state.wake === wake) state.wake = null;
+          await logStage('error', 'wake listener failed', { error: String(error) }).catch(() => {});
+        }
+      })();
+    };
+
+    // ---- Event subscription -----------------------------------------------
+    const ingestGate = ingestion.gate || gate;
+    const ingestGlobalRoot = ingestion.resolveGlobalRoot || resolveGlobalRoot;
+    const hookBegin = ingestion.beginHookRun || beginHookRun;
+    const hookFinish = ingestion.finishHookRun || finishHookRun;
+
+    // Idle path: ask the read-only ingest gate and record the outcome so
+    // `ingest-status` shows it. v2 launches no background worker: a
+    // `spawn_worker` verdict is logged and recorded as a skip with reason
+    // `unsupported_on_v2`. `harvestTick` is never called here: on `spawn_worker`
+    // it writes a `pending` harvest state that no v2 worker would clear.
+    const handleIdle = async (sessionId, eventId) => {
+      const env = process.env;
+      let hookRun = null;
+      if (hookBegin && ingestGlobalRoot) {
+        try {
+          hookRun = await hookBegin({
+            globalRoot: ingestGlobalRoot({ env }),
+            harness: 'opencode',
+            hook: 'session_idle',
+            workspace,
+            sessionId,
+          });
+        } catch {}
+      }
+      let failure;
+      let outcome;
+      try {
+        if (!ingestGate || !ingestGlobalRoot) throw new Error('Loam ingestion integration is unavailable');
+        const gated = await ingestGate({
+          harness: 'opencode',
+          payload: { cwd: workspace, session_id: sessionId, ...(typeof eventId === 'string' ? { event_id: eventId } : {}) },
+          globalRoot: ingestGlobalRoot({ env }),
+          env,
+          now: now(),
+        });
+        if (gated?.action === 'spawn_worker') {
+          await logStage('info', 'ingest worker skipped', { reason: 'unsupported_on_v2' });
+          outcome = { action: 'skip', reason: 'unsupported_on_v2' };
+        } else {
+          outcome = {
+            action: gated?.action,
+            ...(gated?.reason !== undefined ? { reason: gated.reason } : {}),
+            ...(gated?.detail !== undefined ? { detail: gated.detail } : {}),
+          };
+        }
+      } catch (error) {
+        failure = error;
+      }
+      if (hookRun && hookFinish) {
+        try {
+          await hookFinish({
+            run: hookRun,
+            status: failure ? 'failed' : 'succeeded',
+            ...(failure ? { detail: failure instanceof Error ? failure.message : String(failure) } : outcome),
+          });
+        } catch {}
+      }
+    };
+
+    const handleSessionEnd = async (sessionId) => {
+      const state = sessions.get(sessionId);
+      if (!state) return;
+      sessions.delete(sessionId);
+      // Detached and bounded: one session's teardown never holds up the next event.
+      trackClose((async () => {
+        await closeWake(state.wake);
+        await logStage('info', 'wake listener closed', { reason: 'session-ended' }).catch(() => {});
+      })());
+    };
+
+    const handleEvent = async (event) => {
+      if (disposed) return;
+      const sessionId = event?.data?.sessionID;
+      if (typeof sessionId !== 'string' || !sessionId) return;
+      // Ids this instance never rendered for (other plugins' sessions, sessions
+      // evicted from the cache) are ignored.
+      if (!sessions.has(sessionId)) return;
+      if (SESSION_END_TYPES.includes(event.type)) await handleSessionEnd(sessionId);
+      else if (SESSION_IDLE_TYPES.includes(event.type)) await handleIdle(sessionId, event.id);
+    };
+
+    // A detached loop: it must outlive `setup` and can never reject into it.
+    // Cleanup aborts it; the host's iterable must end on abort.
+    const subscription = new AbortController();
+    const startSubscription = () => {
+      if (typeof ctx.event?.subscribe !== 'function') return;
+      void (async () => {
+        try {
+          const stream = await ctx.event.subscribe({
+            types: [...SESSION_END_TYPES, ...SESSION_IDLE_TYPES],
+            signal: subscription.signal,
+          });
+          for await (const event of stream) {
+            if (subscription.signal.aborted) break;
+            try {
+              await handleEvent(event);
+            } catch (error) {
+              await logStage('error', 'v2 event handler failed', { error: String(error) }).catch(() => {});
+            }
+          }
+        } catch (error) {
+          if (!subscription.signal.aborted) {
+            await logStage('error', 'v2 event subscription failed', { error: String(error) }).catch(() => {});
+          }
+        }
+      })();
+    };
+
+    const hooks = {
+      context: guarded('context', async (event) => {
+        const sessionId = typeof event?.sessionID === 'string' ? event.sessionID : null;
+        if (disposed || !sessionId || !Array.isArray(event?.system)) return;
+        openWake(sessionId, stateFor(sessionId));
+        pushBaseline(event, await baselineFor(sessionId));
+      }),
+      // Belt-and-braces, as on v1: `context` re-injects the baseline on every
+      // later model call. Only a session that already has a baseline is served;
+      // compaction never triggers a first render.
+      compaction: guarded('compaction', async (event) => {
+        const sessionId = typeof event?.sessionID === 'string' ? event.sessionID : null;
+        if (disposed || !sessionId || !Array.isArray(event?.system)) return;
+        const state = sessions.get(sessionId);
+        if (!state?.baseline) return;
+        pushBaseline(event, await state.baseline);
+      }),
+      // A throw here would make OpenCode refuse the user's prompt, hence guarded.
+      // The wake tag is read from `e.metadata` (top-level, not `e.prompt.metadata`;
+      // live-probed on v2.5.0). Wakes delivered via `synthetic` never reach this
+      // hook; the tag only matters for the `prompt` fallback path, where a drain
+      // here would race the wake's own drain.
+      prompt: guarded('prompt', async (event) => {
+        const sessionId = typeof event?.sessionID === 'string' ? event.sessionID : null;
+        if (disposed || !sessionId || typeof event?.prompt?.text !== 'string') return;
+        if (event.metadata?.loam === 'wake') return;
+        // Touch the session's LRU entry; best-effort per-turn re-registration of
+        // its wake listener (connector restarts drop the channel), as v1 does.
+        const state = sessions.get(sessionId);
+        void state?.wake?.server?.reregister?.()?.catch?.(() => {});
+        const drained = await drainFor(event, sessionId);
+        // Append, never prepend: mention `{start,end}` offsets stay valid.
+        if (drained) event.prompt.text = `${event.prompt.text}\n\n${drained}`;
+      }),
+    };
+
+    await logStage('info', 'plugin loading', { version: ctx.app?.version ?? null, workspace: Boolean(workspace) });
+    try {
+      // Registration returns a Promise: un-awaited, it races host startup.
+      for (const [name, callback] of Object.entries(hooks)) {
+        await ctx.session.hook(name, callback);
+      }
+    } catch (error) {
+      await logStage('error', 'v2 hook registration failed', { error: String(error) });
+    }
+    startSubscription();
+    await logStage('info', 'plugin built', { hooks: Object.keys(hooks) });
+
+    // Abort the subscription first so no event handler races the teardown, then
+    // close every listener (including any still opening). Never rejects.
+    return async () => {
+      disposed = true;
+      subscription.abort();
+      const wakes = sessions.values().map((state) => state.wake).filter(Boolean);
+      sessions.clear();
+      drains.clear();
+      // Every step is time-bounded and they run in parallel, so cleanup is too.
+      await Promise.allSettled([...wakes.map((wake) => closeWake(wake)), ...closing]);
+    };
+  };
+}
+
+// OpenCode 2.x setup entry (the `setup` key of the default record): the builder
+// with real defaults. It lives inside the default record, never as a named
+// export (v1's legacy loader calls every function export as a factory).
+const setupV2 = createOpenCodeV2Setup();
 
 // This file is copied verbatim as the OpenCode plugin file. OpenCode's loader
 // prefers the V1 record shape: `readV1Plugin` detects `mod.default` as a record
@@ -726,7 +1230,11 @@ LoamPlugin.buildInjectArgs = buildInjectArgs;
 LoamPlugin.buildHookArgs = buildHookArgs;
 LoamPlugin.startLoamNotifyServer = startLoamNotifyServer;
 LoamPlugin.createOpenCodeAdapter = createOpenCodeAdapter;
+LoamPlugin.appLog = appLog;
+LoamPlugin.createOpenCodeV2Setup = createOpenCodeV2Setup;
 
-// The V1 registration record: the preferred loader path. `id` gives the plugin
-// a stable identity; `server` is the plugin function above.
-export default { id: 'loam', server: LoamPlugin };
+// The dual-shape registration record. `id` gives the plugin a stable identity.
+// OpenCode 1.x (`readV1Plugin`) reads `id` + `server`, the preferred v1 path;
+// OpenCode 2.x decodes the same record as a `Module` and reads `id` + `setup`.
+// Each version ignores the other's key, so one file serves both.
+export default { id: 'loam', server: LoamPlugin, setup: setupV2 };

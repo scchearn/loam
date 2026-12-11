@@ -4,7 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 
 import { writeAtomicFile } from './atomic.mjs';
 import { PACKAGE_ROOT } from './constants.mjs';
-import { detectHarnesses, isOwnedCommand } from './harnesses.mjs';
+import { POLICY_OWNED_REASON, UNPARSED_REASON, detectHarnesses, isOwnedCommand, reconcileOpenCodePluginEntry } from './harnesses.mjs';
 import { classifyChild } from '../integration/ingest-process.mjs';
 import { inspectIntent } from '../integration/ingest.mjs';
 import { loadSkillInventory } from './inventory.mjs';
@@ -484,6 +484,37 @@ async function removeGlobalSkills({ packageRoot, expectedSource, runner, initial
     : { ready: true, names: found.names };
 }
 
+// Remove the adapter files and any `opencode.json[c]` plugin entry naming them,
+// so no config entry dangles at a deleted loam.js. The entry removal is the
+// same ownership-matched reconcile setup uses; an unparsed config is left
+// untouched and reported as `skipped`. Its transient merge backup is dropped
+// (the config no longer needs restoring once Loam is gone).
+async function removeOpenCodeAdapter(home) {
+  const pluginsDir = join(home, '.config', 'opencode', 'plugins');
+  let removedPath = null;
+  for (const name of ['loam.js', 'loam.mjs']) {
+    const path = join(pluginsDir, name);
+    if (await exists(path)) {
+      await rm(path, { force: true });
+      removedPath = path;
+    }
+  }
+  const config = await reconcileOpenCodePluginEntry(home, join(pluginsDir, 'loam.js'));
+  // Only the merge backup this reconcile just created: other `.backup-*` files
+  // are the user's (or an earlier tool's) and are never ours to delete.
+  if (config.backupPath) await rm(config.backupPath, { force: true });
+  return { removedPath, config: { path: config.path, action: config.action, reason: config.reason } };
+}
+
+// One warning line for a `skipped` OpenCode config reconcile, shared by
+// uninstall and setup's deselect path so neither leaves a dangling entry silently.
+export function openCodeConfigWarning(config) {
+  const why = config.reason === UNPARSED_REASON ? 'could not be parsed'
+    : config.reason === POLICY_OWNED_REASON ? 'is policy-owned and was left unchanged'
+    : `could not be updated (${config.reason})`;
+  return `OpenCode config warning: ${config.path} ${why}; remove any loam plugin entry by hand\n`;
+}
+
 // Tear down a specific set of harnesses (used when setup deselects a
 // previously-configured one). Reuses the same in-place cleaners as a full
 // uninstall, scoped to the given ids. Never touches the global root or skills.
@@ -520,11 +551,8 @@ export async function removeHarnesses({
       result.cursor = await cleanHarnessConfig(join(home, '.cursor', 'hooks.json'), root, cleanCursorConfig);
       await removeBackups(join(home, '.cursor'));
     } else if (id === 'opencode') {
-      for (const name of ['loam.js', 'loam.mjs']) {
-        const path = join(home, '.config', 'opencode', 'plugins', name);
-        if (await exists(path)) await rm(path, { force: true });
-      }
-      result.opencode = { action: 'removed' };
+      const { config } = await removeOpenCodeAdapter(home);
+      result.opencode = { action: 'removed', config };
     }
   }
   return result;
@@ -679,12 +707,11 @@ export async function uninstall({
   }
 
   // Remove the current OpenCode adapter and the legacy undiscoverable path.
-  for (const name of ['loam.js', 'loam.mjs']) {
-    const opencodePath = join(home, '.config', 'opencode', 'plugins', name);
-    if (await exists(opencodePath)) {
-      await rm(opencodePath, { force: true });
-      results.opencode = { path: opencodePath, action: 'removed' };
-    }
+  const opencode = await removeOpenCodeAdapter(home);
+  if (opencode.removedPath) results.opencode = { path: opencode.removedPath, action: 'removed', config: opencode.config };
+  else if (opencode.config.action === 'removed') results.opencode = { action: 'removed', config: opencode.config };
+  if (opencode.config.action === 'skipped') {
+    output.write(openCodeConfigWarning(opencode.config));
   }
 
   // Remove loam-owned optional-integration state that lives OUTSIDE the global
