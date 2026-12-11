@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 
 import { installHarnesses, detectHarnesses } from '../setup/harnesses.mjs';
-import { uninstall } from '../setup/uninstall.mjs';
+import { removeHarnesses, uninstall } from '../setup/uninstall.mjs';
 import { childIdentity } from '../integration/ingest-process.mjs';
 import { confirmUninstall } from '../setup/wizard.mjs';
 import { readLedger, runtimeStorePath, writeLedger } from '../integration/ledger.mjs';
@@ -186,6 +186,126 @@ test('uninstall restores a Codex profile preserved during setup', async () => {
   assert.equal(code, 0);
   assert.equal(await readFile(profilePath, 'utf8'), original);
   assert.equal(await exists(`${profilePath}.loam-backup`), false);
+});
+
+test('uninstall removes the dangling loam plugin entry from the opencode config and keeps the rest', async () => {
+  const { home, globalRoot } = await readyFixture();
+  const configDir = join(home, '.config', 'opencode');
+  const configPath = join(configDir, 'opencode.json');
+  const stable = join(configDir, 'plugins', 'loam.js');
+  await writeFile(configPath, JSON.stringify({
+    plugin: ['keep-plugin', stable, [stable, { enabled: true }], '/repo/.opencode/plugins/loam.js'],
+    mcp: { exa: { type: 'remote' } },
+  }));
+
+  let output = '';
+  const code = await uninstall({
+    home,
+    globalRoot,
+    yes: true,
+    runner: skillsRunner(),
+    output: { write: (chunk) => { output += chunk; } },
+  });
+
+  assert.equal(code, 0, output);
+  assert.equal(await exists(stable), false, 'adapter removed');
+  assert.deepEqual(JSON.parse(await readFile(configPath, 'utf8')), {
+    plugin: ['keep-plugin'],
+    mcp: { exa: { type: 'remote' } },
+  });
+  assert.deepEqual((await readdir(configDir)).filter((name) => name.includes('.backup-')), [], 'no merge backup is left behind');
+  assert.doesNotMatch(output, /OpenCode config warning/);
+});
+
+test('uninstall never rewrites an unparsed opencode config and warns instead', async () => {
+  const { home, globalRoot } = await readyFixture();
+  const configDir = join(home, '.config', 'opencode');
+  const configPath = join(configDir, 'opencode.jsonc');
+  const commented = `{\n  // mine\n  "plugin": [${JSON.stringify(join(configDir, 'plugins', 'loam.js'))}]\n}\n`;
+  await writeFile(configPath, commented);
+
+  let output = '';
+  const code = await uninstall({
+    home,
+    globalRoot,
+    yes: true,
+    runner: skillsRunner(),
+    output: { write: (chunk) => { output += chunk; } },
+  });
+
+  assert.equal(code, 0, output);
+  assert.equal(await readFile(configPath, 'utf8'), commented);
+  assert.match(output, /OpenCode config warning: .*opencode\.jsonc could not be parsed; remove any loam plugin entry by hand/);
+});
+
+test('uninstall keeps repeated values in unrelated opencode config arrays, drops only its own backup and keeps user backups', async () => {
+  const { home, globalRoot } = await readyFixture();
+  const configDir = join(home, '.config', 'opencode');
+  const configPath = join(configDir, 'opencode.json');
+  const stable = join(configDir, 'plugins', 'loam.js');
+  const command = ['docker', 'run', '-e', 'A=1', '-e', 'B=2', 'img'];
+  await writeFile(configPath, JSON.stringify({ plugin: [stable, 'keep'], mcp: { d: { command } } }));
+  await writeFile(`${configPath}.backup-stale`, '{}');
+  await writeFile(join(configDir, 'opencode.json.backup-mine'), '{"mine":true}');
+
+  let output = '';
+  const code = await uninstall({ home, globalRoot, yes: true, runner: skillsRunner(), output: { write: (c) => { output += c; } } });
+
+  assert.equal(code, 0, output);
+  assert.deepEqual(JSON.parse(await readFile(configPath, 'utf8')), { plugin: ['keep'], mcp: { d: { command } } });
+  assert.deepEqual(
+    (await readdir(configDir)).filter((name) => name.includes('.backup-')).sort(),
+    ['opencode.json.backup-mine', 'opencode.json.backup-stale'],
+    'only the merge backup this run created is removed',
+  );
+});
+
+test('uninstall neither warns about nor touches an opencode config loam never configured', async () => {
+  const { home, globalRoot } = await readyFixture();
+  const configDir = join(home, '.config', 'opencode');
+  const configPath = join(configDir, 'opencode.jsonc');
+  const commented = '{\n  // mine\n  "plugin": ["other"]\n}\n';
+  await rm(join(configDir, 'plugins'), { recursive: true, force: true });
+  await writeFile(configPath, commented);
+  await writeFile(join(configDir, 'opencode.jsonc.backup-user'), 'keep');
+
+  let output = '';
+  const code = await uninstall({ home, globalRoot, yes: true, runner: skillsRunner(), output: { write: (c) => { output += c; } } });
+  assert.equal(code, 0, output);
+  assert.doesNotMatch(output, /OpenCode config warning/);
+  assert.equal(await readFile(configPath, 'utf8'), commented);
+  assert.equal(await readFile(join(configDir, 'opencode.jsonc.backup-user'), 'utf8'), 'keep');
+});
+
+test('uninstall and deselect survive a policy-owned opencode config and warn', async () => {
+  const { home, globalRoot } = await readyFixture();
+  const configDir = join(home, '.config', 'opencode');
+  const configPath = join(configDir, 'opencode.json');
+  const body = JSON.stringify({ managed: true, plugin: [join(configDir, 'plugins', 'loam.js')] });
+  await writeFile(configPath, body);
+
+  const deselected = await removeHarnesses({ ids: ['opencode'], home, globalRoot, runner: skillsRunner() });
+  assert.equal(deselected.opencode.config.action, 'skipped');
+
+  let output = '';
+  const code = await uninstall({ home, globalRoot, yes: true, runner: skillsRunner(), output: { write: (c) => { output += c; } } });
+  assert.equal(code, 0, output);
+  assert.equal(await readFile(configPath, 'utf8'), body);
+  assert.match(output, /OpenCode config warning: .*opencode\.json is policy-owned and was left unchanged; remove any loam plugin entry by hand/);
+});
+
+test('deselecting opencode removes the adapter and its config entry', async () => {
+  const { home, globalRoot } = await readyFixture();
+  const configDir = join(home, '.config', 'opencode');
+  const configPath = join(configDir, 'opencode.json');
+  const stable = join(configDir, 'plugins', 'loam.js');
+  await writeFile(configPath, JSON.stringify({ plugin: [stable, 'keep-plugin'] }));
+
+  const result = await removeHarnesses({ ids: ['opencode'], home, globalRoot, runner: skillsRunner() });
+
+  assert.equal(result.opencode.action, 'removed');
+  assert.equal(await exists(stable), false);
+  assert.deepEqual(JSON.parse(await readFile(configPath, 'utf8')), { plugin: ['keep-plugin'] });
 });
 
 test('uninstall preserves the Loam config dir by default (#86)', async () => {

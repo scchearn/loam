@@ -25,7 +25,7 @@ import { ledgerPath, readLedgerLenient, samePath } from '../integration/ledger.m
 import { detectHarnesses, installHarnesses } from './harnesses.mjs';
 import { installMarketplacePlugins } from './marketplace.mjs';
 import { migrateEnrollment, migrateLegacyProject, migrateRuntimeLedger } from './migration.mjs';
-import { removeHarnesses } from './uninstall.mjs';
+import { openCodeConfigWarning, removeHarnesses } from './uninstall.mjs';
 import { verifyInstallation } from './verify.mjs';
 import { stageFederationService, federationDefinitionExists } from './federation.mjs';
 import { installShim } from './shim.mjs';
@@ -422,6 +422,11 @@ export async function executeSetup(parsed, discovery, options = {}) {
             : id === 'cursor' ? 'session hook registered'
             : 'session hooks ready';
           stepDone(output, `${harnessLabel(id)} — ${detail}`);
+          for (const warning of h.warnings || []) {
+            if (warning.kind === 'opencode_config_skipped') {
+              output.write(openCodeConfigWarning({ path: warning.detail, reason: warning.reason }));
+            }
+          }
         } else if (h?.state === 'skipped') {
           stepSkip(output, `${harnessLabel(id)} — skipped (plugin not selected)`);
         }
@@ -440,7 +445,7 @@ export async function executeSetup(parsed, discovery, options = {}) {
 
       if (toRemove.length) {
         stepStart(output, 'Removing deselected harnesses');
-        await removeHarnesses({
+        const removal = await removeHarnesses({
           ids: toRemove,
           home: discovery.home,
           globalRoot: discovery.globalRoot,
@@ -448,6 +453,7 @@ export async function executeSetup(parsed, discovery, options = {}) {
           cwd: discovery.workspace,
         });
         for (const id of toRemove) stepDone(output, `${harnessLabel(id)} — removed`);
+        if (removal.opencode?.config?.action === 'skipped') output.write(openCodeConfigWarning(removal.opencode.config));
       }
 
       stepStart(output, 'Verifying installation');

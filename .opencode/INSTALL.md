@@ -30,13 +30,26 @@ The plugin invokes the absolute private native runtime directly; setup writes
 that path in when the plugin is staged and rewrites it on update. There is no
 shared Node integration in the session path.
 
-**OpenCode collaboration compatibility is advertised — observed on OpenCode
-1.18.15.** The plugin's `experimental.chat.messages.transform` prepends the
-context to the first user message of a session, so it reaches the model without
-being written to the session store. That is worth knowing if you go looking for
-it: `opencode export` will not show the injected text, because the transform
-runs on the outbound message list rather than on the persisted session. Ask the
-model instead — that is the surface the context is delivered to.
+## OpenCode versions
+
+One plugin file serves both lines: 1.x and 2.x (supported from v2.5.0). It
+lives at `~/.config/opencode/plugins/loam.js` and both versions auto-discover
+it, so no `plugin` entry in `opencode.json` is needed. Setup removes loam's
+own entry if an earlier install added one (a file entry makes v2 fail with
+"configured plugin path must be a directory"); it warns with the reason when
+the config cannot be parsed or is policy-owned. After updating, existing users
+must re-run `npx @scchearn/loam setup` (not `loam update`) to get the new file.
+
+The context is injected at request-build time, never written to the session
+store, so `opencode export` will not show it. Ask the model instead.
+
+- **1.x** uses `experimental.chat.system.transform` for the context and
+  `chat.message` for per-turn drains and wake tagging.
+- **2.x** uses the `context` and `prompt` hooks. A drained item is appended to
+  the user prompt text, so it shows as user text. Wakes use
+  `ctx.session.synthetic`, and idle arrives as `session.execution.*` events.
+- Background code ingestion and harvest workers are skipped on 2.x for now.
+- The legacy clone plus `.opencode/plugins/loam.js` path does not load on 2.x.
 
 ## Updating
 

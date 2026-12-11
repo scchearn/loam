@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -11,52 +11,128 @@ import { LoamPlugin } from '../adapters/opencode.mjs';
 // top-level export as a plugin factory); test helpers ride on it as properties.
 const { createOpenCodeAdapter } = LoamPlugin;
 import { main as runIngestWorker } from '../adapters/ingest-worker.mjs';
-import { dedupe, mergeJsonConfig } from '../setup/config.mjs';
+import { ConfigError, dedupe, mergeJsonConfig } from '../setup/config.mjs';
 import {
   detectHarnesses,
   installHarnesses,
   reconcileOpenCodePluginEntry,
 } from '../setup/harnesses.mjs';
 
-test('opencode config plugin entries pointing at a repo-local loam.js are rewritten to the stable global path', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'loam-opencode-rewrite-'));
-  const stable = join(home, '.config', 'opencode', 'plugins', 'loam.js');
-  await mkdir(join(home, '.config', 'opencode', 'plugins'), { recursive: true });
+test('opencode config: loam-owned plugin entries are removed, everything else survives in order', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'loam-opencode-remove-'));
+  const configDir = join(home, '.config', 'opencode');
+  const configPath = join(configDir, 'opencode.json');
+  const stable = join(configDir, 'plugins', 'loam.js');
+  await mkdir(join(configDir, 'plugins'), { recursive: true });
   await writeFile(
-    join(home, '.config', 'opencode', 'opencode.json'),
+    configPath,
     JSON.stringify({
       plugin: [
-        '/home/sam/Nextcloud/Clients/Dikokotech/loam/.opencode/plugins/loam.js',
         'superpowers@git+https://github.com/obra/superpowers.git',
-        ['/repo/plugins/loam.js', { enabled: true }],
+        '/repo/.opencode/plugins/loam.js',
+        stable,
+        ['/repo/.opencode/plugins/loam.js', { enabled: true }],
+        [stable, { enabled: true }],
+        '/repo/plugins/loam.js',
+        'other-plugin',
+      ],
+      plugins: [
+        { package: stable, options: { a: 1 } },
+        { package: 'keep-me', options: {} },
+        '/repo/.opencode/plugins/loam.js',
+        'also-keep',
       ],
       mcp: { exa: { type: 'remote' } },
     }),
   );
 
   const result = await reconcileOpenCodePluginEntry(home, stable);
-  assert.equal(result.action, 'rewritten');
-  const config = JSON.parse(await readFile(join(home, '.config', 'opencode', 'opencode.json'), 'utf8'));
-  assert.equal(config.plugin[0], stable, 'a repo-local loam.js entry points at the stable path');
-  assert.equal(config.plugin[1], 'superpowers@git+https://github.com/obra/superpowers.git', 'unrelated entries survive');
-  assert.deepEqual(config.plugin[2], [stable, { enabled: true }], 'tuple entries are rewritten in place');
-  assert.deepEqual(config.mcp, { exa: { type: 'remote' } }, 'unrelated config sections survive');
+  assert.equal(result.action, 'removed');
+  assert.equal(result.path, configPath);
+  const config = JSON.parse(await readFile(configPath, 'utf8'));
+  assert.deepEqual(config.plugin, [
+    'superpowers@git+https://github.com/obra/superpowers.git',
+    '/repo/plugins/loam.js',
+    'other-plugin',
+  ], 'owned string and tuple entries go; a path without .opencode is not owned; order is preserved');
+  assert.deepEqual(config.plugins, [{ package: 'keep-me', options: {} }, 'also-keep']);
+  assert.deepEqual(config.mcp, { exa: { type: 'remote' } }, 'unrelated sections survive');
 
-  // Idempotent: a second pass rewrites nothing.
   const again = await reconcileOpenCodePluginEntry(home, stable);
-  assert.equal(again.action, 'unchanged');
+  assert.equal(again.action, 'unchanged', 'second run is idempotent');
+});
 
-  // A config with no Loam-owned entries is left alone.
-  await writeFile(
-    join(home, '.config', 'opencode', 'opencode.json'),
-    JSON.stringify({ plugin: ['other-plugin'] }),
-  );
-  const untouched = await reconcileOpenCodePluginEntry(home, stable);
-  assert.equal(untouched.action, 'unchanged');
-  assert.deepEqual(
-    JSON.parse(await readFile(join(home, '.config', 'opencode', 'opencode.json'), 'utf8')),
-    { plugin: ['other-plugin'] },
-  );
+test('opencode config: an emptied plugin array is kept as [] and untouched keys are not written', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'loam-opencode-empty-'));
+  const configDir = join(home, '.config', 'opencode');
+  const stable = join(configDir, 'plugins', 'loam.js');
+  await mkdir(configDir, { recursive: true });
+  await writeFile(join(configDir, 'opencode.json'), JSON.stringify({ plugin: [stable], plugins: ['keep'] }));
+  const result = await reconcileOpenCodePluginEntry(home, stable);
+  assert.equal(result.action, 'removed');
+  assert.deepEqual(JSON.parse(await readFile(join(configDir, 'opencode.json'), 'utf8')), { plugin: [], plugins: ['keep'] });
+});
+
+test('opencode config: absent, entry-free and commented configs', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'loam-opencode-states-'));
+  const configDir = join(home, '.config', 'opencode');
+  const stable = join(configDir, 'plugins', 'loam.js');
+  assert.deepEqual(await reconcileOpenCodePluginEntry(home, stable), { path: null, action: 'absent' });
+
+  await mkdir(configDir, { recursive: true });
+  const jsonPath = join(configDir, 'opencode.json');
+  await writeFile(jsonPath, JSON.stringify({ plugin: ['other-plugin'] }));
+  assert.equal((await reconcileOpenCodePluginEntry(home, stable)).action, 'unchanged');
+  assert.deepEqual(JSON.parse(await readFile(jsonPath, 'utf8')), { plugin: ['other-plugin'] });
+
+  // opencode.jsonc wins when both exist; comments make it unparsable -> skipped, bytes untouched.
+  const jsoncPath = join(configDir, 'opencode.jsonc');
+  const commented = `{\n  // keep my comment\n  "plugin": ["${stable.replaceAll('\\', '\\\\')}"]\n}\n`;
+  await writeFile(jsoncPath, commented);
+  const skipped = await reconcileOpenCodePluginEntry(home, stable);
+  assert.equal(skipped.action, 'skipped');
+  assert.equal(skipped.path, jsoncPath);
+  assert.equal(await readFile(jsoncPath, 'utf8'), commented, 'an unparsed config is never rewritten');
+  assert.deepEqual(JSON.parse(await readFile(jsonPath, 'utf8')), { plugin: ['other-plugin'] });
+  const leftovers = (await readdir(configDir)).filter((name) => name.includes('.backup-'));
+  assert.deepEqual(leftovers, [], 'no backup is created for a skipped config');
+});
+
+test('installHarnesses reports a commented opencode config as a warning and does not touch it', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'loam-opencode-warn-'));
+  const globalRoot = join(home, '.agents', 'loam');
+  const runtimePath = join(globalRoot, 'bin', '0.9.1', 'target', 'loam');
+  const configDir = join(home, '.config', 'opencode');
+  await mkdir(configDir, { recursive: true });
+  const stable = join(configDir, 'plugins', 'loam.js');
+  const commented = `{\n  // note\n  "plugin": [${JSON.stringify(stable)}]\n}\n`;
+  await writeFile(join(configDir, 'opencode.jsonc'), commented);
+  const result = await installHarnesses({ home, globalRoot, pluginVersion: '0.8.3', runtimePath });
+  assert.equal(result.opencode.state, 'ready');
+  assert.deepEqual(result.opencode.warnings, [
+    { kind: 'opencode_config_skipped', detail: join(configDir, 'opencode.jsonc'), reason: 'malformed JSON' },
+  ]);
+  assert.equal(await readFile(join(configDir, 'opencode.jsonc'), 'utf8'), commented);
+});
+
+test('a later harness failure restores the opencode config entry byte-for-byte and leaves no backup', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'loam-opencode-rollback-'));
+  const globalRoot = join(home, '.agents', 'loam');
+  const runtimePath = join(globalRoot, 'bin', '0.9.1', 'target', 'loam');
+  const configDir = join(home, '.config', 'opencode');
+  const stable = join(configDir, 'plugins', 'loam.js');
+  await mkdir(configDir, { recursive: true });
+  await mkdir(join(home, '.claude'), { recursive: true });
+  const original = `${JSON.stringify({ plugin: ['keep', stable, '/repo/.opencode/plugins/loam.js'] }, null, 4)}\n`;
+  await writeFile(join(configDir, 'opencode.json'), original);
+  // Malformed Claude settings make the Claude step (after OpenCode) fail.
+  await writeFile(join(home, '.claude', 'settings.json'), '{ not json');
+
+  const result = await installHarnesses({ home, globalRoot, pluginVersion: '0.8.3', runtimePath });
+  assert.equal(result.claude.state, 'partial');
+  assert.equal(await readFile(join(configDir, 'opencode.json'), 'utf8'), original);
+  const backups = (await readdir(configDir)).filter((name) => name.includes('.backup-'));
+  assert.deepEqual(backups, [], 'the reconcile backup is cleaned up on rollback');
 });
 
 test('OpenCode carries the full block in the system prompt and the federation refresh per turn', async () => {
@@ -438,6 +514,35 @@ test('malformed and policy-owned config is rejected without mutation', async () 
   await writeFile(managed, JSON.stringify({ managed: true, keep: 'yes' }));
   await assert.rejects(() => mergeJsonConfig({ filePath: managed, update: () => ({}) }), /policy-owned/);
   assert.deepEqual(JSON.parse(await readFile(managed, 'utf8')), { managed: true, keep: 'yes' });
+});
+
+test('config merge removes its own backup when the write fails', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'loam-config-writefail-'));
+  const filePath = join(home, 'opencode.json');
+  await writeFile(filePath, JSON.stringify({ keep: true }));
+  // A BigInt cannot be serialized, so the write step fails after the backup copy.
+  await assert.rejects(
+    () => mergeJsonConfig({ filePath, update: (config) => ({ ...config, bad: 1n }), dedupe: false }),
+    /config write failed/,
+  );
+  assert.deepEqual(JSON.parse(await readFile(filePath, 'utf8')), { keep: true });
+  assert.deepEqual((await readdir(home)).filter((name) => name.includes('.backup-')), []);
+});
+
+test('config merge reports an unwritable config directory as a ConfigError', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
+  const home = await mkdtemp(join(tmpdir(), 'loam-config-readonly-'));
+  const filePath = join(home, 'opencode.json');
+  await writeFile(filePath, JSON.stringify({ keep: true }));
+  await chmod(home, 0o500);
+  try {
+    await assert.rejects(
+      () => mergeJsonConfig({ filePath, update: (config) => ({ ...config, extra: 1 }) }),
+      (error) => error instanceof ConfigError && /config backup failed/.test(error.message),
+    );
+  } finally {
+    await chmod(home, 0o700);
+  }
+  assert.deepEqual(JSON.parse(await readFile(filePath, 'utf8')), { keep: true });
 });
 
 test('harness installation preserves unrelated hook commands containing loam', async () => {
@@ -823,4 +928,100 @@ test('Claude is not ready when the cached plugin is missing its required hooks',
   const detected = await detectHarnesses({ home, pluginVersion: '0.9.15' });
   assert.equal(detected.claude.marketplaceInstalled, true);
   assert.equal(detected.claude.marketplaceReady, false, 'a cache without a Stop hook is not ready');
+});
+
+test('opencode config: unrelated arrays with repeated values survive byte-for-byte', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'loam-opencode-dedupe-'));
+  const configDir = join(home, '.config', 'opencode');
+  const stable = join(configDir, 'plugins', 'loam.js');
+  await mkdir(configDir, { recursive: true });
+  const command = ['docker', 'run', '-e', 'A=1', '-e', 'B=2', 'img'];
+  await writeFile(join(configDir, 'opencode.json'), JSON.stringify({
+    plugin: ['/repo/.opencode/plugins/loam.js', 'other', 'other'],
+    mcp: { d: { command } },
+  }));
+  const result = await reconcileOpenCodePluginEntry(home, stable);
+  assert.equal(result.action, 'removed');
+  const config = JSON.parse(await readFile(join(configDir, 'opencode.json'), 'utf8'));
+  assert.deepEqual(config.mcp.d.command, command);
+  assert.deepEqual(config.plugin, ['other', 'other'], 'no array is deduplicated');
+});
+
+test('opencode config: a policy-owned config is skipped, not thrown', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'loam-opencode-policy-'));
+  const configDir = join(home, '.config', 'opencode');
+  const stable = join(configDir, 'plugins', 'loam.js');
+  await mkdir(configDir, { recursive: true });
+  const body = JSON.stringify({ managed: true, plugin: [stable] });
+  await writeFile(join(configDir, 'opencode.json'), body);
+  const result = await reconcileOpenCodePluginEntry(home, stable).catch((error) => ({ thrown: error }));
+  assert.equal(result.thrown, undefined);
+  assert.equal(result.action, 'skipped');
+  assert.match(result.reason, /policy-owned/);
+  assert.equal(await readFile(join(configDir, 'opencode.json'), 'utf8'), body);
+});
+
+test('opencode config: loam-owned stable-path entries as file:// URLs or ~/ paths are removed', async () => {
+  const { pathToFileURL } = await import('node:url');
+  const home = await mkdtemp(join(tmpdir(), 'loam-opencode-forms-'));
+  const configDir = join(home, '.config', 'opencode');
+  const stable = join(configDir, 'plugins', 'loam.js');
+  await mkdir(configDir, { recursive: true });
+  const configPath = join(configDir, 'opencode.json');
+  const forms = [
+    pathToFileURL(stable).href,
+    '~/.config/opencode/plugins/loam.js',
+    ['~/.config/opencode/plugins/loam.js', { x: 1 }],
+    { package: pathToFileURL(stable).href },
+  ];
+  for (const form of forms) {
+    await writeFile(configPath, JSON.stringify({ plugin: ['keep', form] }));
+    const result = await reconcileOpenCodePluginEntry(home, stable);
+    assert.equal(result.action, 'removed', JSON.stringify(form));
+    assert.deepEqual(JSON.parse(await readFile(configPath, 'utf8')), { plugin: ['keep'] });
+  }
+});
+
+test('opencode config: an unrelated loam.js (any form) is never treated as owned', async () => {
+  const { pathToFileURL } = await import('node:url');
+  const home = await mkdtemp(join(tmpdir(), 'loam-opencode-unrelated-'));
+  const configDir = join(home, '.config', 'opencode');
+  const stable = join(configDir, 'plugins', 'loam.js');
+  await mkdir(configDir, { recursive: true });
+  const configPath = join(configDir, 'opencode.json');
+  const body = JSON.stringify({
+    plugin: [
+      '/somewhere/else/plugins/loam.js',
+      pathToFileURL('/somewhere/else/plugins/loam.js').href,
+      '~/other/plugins/loam.js',
+      '~/.config/other/plugins/loam.js',
+    ],
+  });
+  await writeFile(configPath, body);
+  assert.equal((await reconcileOpenCodePluginEntry(home, stable)).action, 'unchanged');
+  assert.equal(await readFile(configPath, 'utf8'), body);
+});
+
+test('opencode config: an unparsed config that never mentions a loam plugin is unchanged, not skipped', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'loam-opencode-nomention-'));
+  const configDir = join(home, '.config', 'opencode');
+  const stable = join(configDir, 'plugins', 'loam.js');
+  await mkdir(configDir, { recursive: true });
+  const commented = '{\n  // note\n  "plugin": ["other"]\n}\n';
+  await writeFile(join(configDir, 'opencode.jsonc'), commented);
+  assert.equal((await reconcileOpenCodePluginEntry(home, stable)).action, 'unchanged');
+  const result = await installHarnesses({ home, globalRoot: join(home, '.agents', 'loam'), pluginVersion: '0.8.3', runtimePath: join(home, '.agents', 'loam', 'bin', '0.9.1', 'target', 'loam') });
+  assert.equal(result.opencode.warnings, undefined);
+  assert.equal(await readFile(join(configDir, 'opencode.jsonc'), 'utf8'), commented);
+});
+
+test('opencode config: a policy-owned config skip carries a policy reason on the install warning', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'loam-opencode-policy-warn-'));
+  const globalRoot = join(home, '.agents', 'loam');
+  const configDir = join(home, '.config', 'opencode');
+  await mkdir(configDir, { recursive: true });
+  await writeFile(join(configDir, 'opencode.json'), JSON.stringify({ managed: true, plugin: [join(configDir, 'plugins', 'loam.js')] }));
+  const result = await installHarnesses({ home, globalRoot, pluginVersion: '0.8.3', runtimePath: join(globalRoot, 'bin', '0.9.1', 'target', 'loam') });
+  assert.equal(result.opencode.warnings[0].kind, 'opencode_config_skipped');
+  assert.equal(result.opencode.warnings[0].reason, 'policy-owned config');
 });

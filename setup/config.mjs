@@ -1,4 +1,4 @@
-import { copyFile, readFile } from 'node:fs/promises';
+import { copyFile, readFile, rm } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 
@@ -39,7 +39,10 @@ function isPolicyOwned(config) {
   return config.managed === true || config.policyOwned === true || typeof config.managedBy === 'string';
 }
 
-export async function mergeJsonConfig({ filePath, update, policyOwned = false } = {}) {
+// `dedupe: false` writes `update`'s result verbatim. Hook configs rely on the
+// default; a user-owned config that setup only filters (opencode.json) must not
+// have unrelated arrays (e.g. an MCP `command` with repeated flags) rewritten.
+export async function mergeJsonConfig({ filePath, update, policyOwned = false, dedupe: shouldDedupe = true } = {}) {
   const destination = resolve(filePath);
   let current = {};
   let existed = false;
@@ -53,15 +56,24 @@ export async function mergeJsonConfig({ filePath, update, policyOwned = false } 
     throw new ConfigError(`malformed JSON: ${destination}`);
   }
   if (policyOwned || isPolicyOwned(current)) throw new ConfigError(`policy-owned config: ${destination}`);
-  const next = dedupeJson(typeof update === 'function' ? update(current) : { ...current, ...update });
+  const merged = typeof update === 'function' ? update(current) : { ...current, ...update };
+  const next = shouldDedupe ? dedupeJson(merged) : merged;
   let backupPath = null;
   if (existed) {
     backupPath = `${destination}.backup-${randomUUID()}`;
-    await copyFile(destination, backupPath);
+    try {
+      await copyFile(destination, backupPath);
+    } catch (error) {
+      // An unwritable config directory is a refusal callers can report, never a crash.
+      await rm(backupPath, { force: true }).catch(() => {});
+      throw new ConfigError(`config backup failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
   try {
     await writeAtomicFile(destination, `${JSON.stringify(next, null, 2)}\n`);
   } catch (error) {
+    // The original is untouched, so the backup this call made is orphaned: remove it.
+    if (backupPath) await rm(backupPath, { force: true }).catch(() => {});
     throw new ConfigError(`config write failed: ${error instanceof Error ? error.message : String(error)}`);
   }
   return { config: next, backupPath };

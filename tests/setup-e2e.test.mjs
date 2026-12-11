@@ -266,6 +266,49 @@ test('clean interactive install prints optional integration hints', async () => 
   assertOptionalIntegrationHints(capture.text());
 });
 
+test('setup warns about an unparseable opencode config, leaves it untouched, and still succeeds', async () => {
+  const fixture = await baseFixture();
+  const configDir = join(fixture.home, '.config', 'opencode');
+  await mkdir(configDir, { recursive: true });
+  const configPath = join(configDir, 'opencode.jsonc');
+  const commented = `{\n  // my comment\n  "plugin": [${JSON.stringify(join(configDir, 'plugins', 'loam.js'))}]\n}\n`;
+  await writeFile(configPath, commented);
+  const capture = outputCapture();
+  const code = await runSetup(parseArgs(['install', '--yes']), {
+    ...fixture,
+    packageRoot,
+    output: capture.output,
+    errorOutput: capture.output,
+  });
+
+  assert.equal(code, 0, capture.text());
+  assert.match(
+    capture.text(),
+    new RegExp(`OpenCode config warning: ${configPath.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')} could not be parsed; remove any loam plugin entry by hand`),
+  );
+  assert.equal(await readFile(configPath, 'utf8'), commented);
+});
+
+test('setup names a policy-owned opencode config accurately, not as unparsed', async () => {
+  const fixture = await baseFixture();
+  const configDir = join(fixture.home, '.config', 'opencode');
+  await mkdir(configDir, { recursive: true });
+  const configPath = join(configDir, 'opencode.json');
+  const body = JSON.stringify({ managed: true, plugin: [join(configDir, 'plugins', 'loam.js')] });
+  await writeFile(configPath, body);
+  const capture = outputCapture();
+  const code = await runSetup(parseArgs(['install', '--yes']), {
+    ...fixture,
+    packageRoot,
+    output: capture.output,
+    errorOutput: capture.output,
+  });
+  assert.equal(code, 0, capture.text());
+  assert.match(capture.text(), /OpenCode config warning: .*opencode\.json is policy-owned and was left unchanged; remove any loam plugin entry by hand/);
+  assert.doesNotMatch(capture.text(), /could not be parsed/);
+  assert.equal(await readFile(configPath, 'utf8'), body);
+});
+
 test('interactive install can select qmd and registers its managed MCP before completion', async () => {
   const fixture = await baseFixture();
   await mkdir(join(fixture.home, '.config', 'opencode'), { recursive: true });
@@ -953,6 +996,54 @@ test('harness readiness ignores hook paths outside the setup-owned root', async 
   result = await verifyInstallation({ discovery, packageRoot, runtimeRunner: fixture.smokeRunner });
   assert.equal(result.ready, true);
   assert.equal(result.harnesses.claude.ready, true);
+});
+
+test('OpenCode readiness exercises the v2 setup envelope and rejects a v1-only asset', async () => {
+  const { fixture, discovery } = await readyHarnessFixture();
+  const verify = () => verifyInstallation({ discovery, packageRoot, runtimeRunner: fixture.smokeRunner });
+
+  const ready = await verify();
+  assert.equal(ready.harnesses.opencode.ready, true, JSON.stringify(ready.harnesses.opencode));
+
+  // A staged asset from before the v2 setup builder shipped: same file minus
+  // the `createOpenCodeV2Setup` property. The stable plugin file is untouched,
+  // so only the envelope check can notice.
+  const metadata = JSON.parse(await readFile(join(fixture.home, '.agents', 'loam', 'install.json'), 'utf8'));
+  const assetPath = join(metadata.adapter_root, 'opencode.mjs');
+  const asset = await readFile(assetPath, 'utf8');
+  const v1Only = asset.replace('LoamPlugin.createOpenCodeV2Setup = createOpenCodeV2Setup;', '');
+  assert.notEqual(v1Only, asset, 'fixture must actually drop the v2 builder');
+  await writeFile(assetPath, v1Only);
+
+  const stale = await verify();
+  assert.equal(stale.harnesses.opencode.ready, false);
+  assert.equal(stale.harnesses.opencode.category, 'adapter_envelope_invalid');
+
+  // Default record without `setup`: OpenCode 2.x would reject it.
+  const noSetup = asset.replace('setup: setupV2', '');
+  assert.notEqual(noSetup, asset, 'fixture must actually drop default.setup');
+  await writeFile(assetPath, noSetup);
+  assert.equal((await verify()).harnesses.opencode.category, 'adapter_envelope_invalid');
+
+  // Context hook pushing the v1 shape (bare string) instead of a text object.
+  const badShape = asset.replace("if (text) event.system.push({ type: 'text', text });", 'if (text) event.system.push(text);');
+  assert.notEqual(badShape, asset, 'fixture must actually change the pushed shape');
+  await writeFile(assetPath, badShape);
+  assert.equal((await verify()).harnesses.opencode.category, 'adapter_envelope_invalid');
+});
+
+test('OpenCode readiness verification keeps adapter breadcrumbs off stderr', async () => {
+  const { fixture, discovery } = await readyHarnessFixture();
+  const lines = [];
+  const original = console.error;
+  console.error = (...args) => { lines.push(args.join(' ')); };
+  try {
+    const ready = await verifyInstallation({ discovery, packageRoot, runtimeRunner: fixture.smokeRunner });
+    assert.equal(ready.harnesses.opencode.ready, true);
+  } finally {
+    console.error = original;
+  }
+  assert.deepEqual(lines.filter((line) => line.includes('[loam]')), []);
 });
 
 test('harness readiness rejects duplicate setup-owned registrations', async () => {

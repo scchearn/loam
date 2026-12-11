@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 import { writeAtomicFile } from './atomic.mjs';
-import { mergeJsonConfig } from './config.mjs';
+import { ConfigError, mergeJsonConfig } from './config.mjs';
 
 const adapterRoot = fileURLToPath(new URL('../adapters', import.meta.url));
 const marketplaceAdapterPath = fileURLToPath(new URL('../plugins/loam-adapter/adapter.mjs', import.meta.url));
@@ -456,13 +456,65 @@ async function installCursor({ home, globalRoot, runtimePath }) {
   });
 }
 
-// A stale plugin entry in the user's opencode config pointing at a repo-local
-// `.opencode/plugins/loam.js` (the path most checkouts never shipped) would
-// leave OpenCode with a nonexistent plugin file and no adapter. OpenCode
-// auto-discovers `~/.config/opencode/plugins/*.js`, so the entry is rewritten
-// to the global stable path when it names a Loam-owned repo-local path. The
-// rewrite goes through the same atomic merge as every other harness config,
-// preserving unrelated entries. #88.
+// OpenCode auto-discovers `~/.config/opencode/plugins/*.js`, which covers both
+// OpenCode 1.x and 2.x. A config `plugin`/`plugins` entry naming a Loam file is
+// therefore never needed, and on 2.x it is harmful: v2 rejects file entries, so
+// a stale entry (the repo-local `.opencode/plugins/loam.js` a checkout once
+// advertised, or the stable path itself) breaks plugin loading. Setup and
+// uninstall remove such entries and never add one. The removal goes through the
+// same atomic merge as every other harness config, preserving unrelated entries
+// and their order; an unparsed config (comments in `opencode.jsonc`) is left
+// byte-for-byte untouched and reported as `skipped`. #88.
+const repoLocalLoamPlugin = new RegExp(
+  String.raw`(^|[/\\])\.opencode[/\\]plugins[/\\]loam\.js$`,
+  process.platform === 'win32' ? 'iu' : 'u',
+);
+
+// A plugin entry may name its file as a plain path, a `file://` URL, or a
+// home-relative `~/` path. Resolve the latter two to a plain path first; an
+// entry that cannot be resolved is not ours.
+function pluginEntryFilePath(value, home) {
+  if (value.startsWith('file:')) {
+    try { return fileURLToPath(value); } catch { return null; }
+  }
+  if (value === '~' || /^~[/\\]/u.test(value)) return join(home, value.slice(2));
+  return value;
+}
+
+function isOwnedPluginPath(value, stablePath, home) {
+  if (typeof value !== 'string' || !value) return false;
+  const path = pluginEntryFilePath(value, home);
+  if (!path) return false;
+  if (repoLocalLoamPlugin.test(path)) return true;
+  const normalize = (candidate) => (process.platform === 'win32' ? resolve(candidate).toLowerCase() : resolve(candidate));
+  return normalize(path) === normalize(stablePath);
+}
+
+// Entry shapes across `plugin` and `plugins`: a string, a `[path, options]`
+// tuple, or a `{package, options}` object.
+function pluginEntryPath(entry) {
+  if (Array.isArray(entry)) return entry[0];
+  if (entry && typeof entry === 'object') return entry.package;
+  return entry;
+}
+
+function stripOwnedPluginEntries(list, stablePath, home) {
+  return list.filter((entry) => !isOwnedPluginPath(pluginEntryPath(entry), stablePath, home));
+}
+
+export const POLICY_OWNED_REASON = 'policy-owned config';
+export const UNPARSED_REASON = 'malformed JSON';
+
+// A config we cannot parse (comments in `opencode.jsonc`) can only hold a loam
+// entry if its text names a `loam.js` plugin file: every owned form ends there.
+// Without that mention there is nothing to remove, so it is not worth a warning.
+async function unparsedOutcome(filePath) {
+  let text = '';
+  try { text = await readFile(filePath, 'utf8'); } catch { /* unreadable: fall through to skipped */ }
+  if (text && !/loam\.js/iu.test(text)) return { path: filePath, action: 'unchanged' };
+  return { path: filePath, action: 'skipped', reason: UNPARSED_REASON };
+}
+
 export async function reconcileOpenCodePluginEntry(home, stablePath) {
   const candidates = ['opencode.jsonc', 'opencode.json'].map((name) => join(home, '.config', 'opencode', name));
   const filePath = candidates.find((candidate) => existsSync(candidate));
@@ -472,23 +524,33 @@ export async function reconcileOpenCodePluginEntry(home, stablePath) {
     config = JSON.parse(await readFile(filePath, 'utf8'));
   } catch (error) {
     if (error?.code === 'ENOENT') return { path: filePath, action: 'absent' };
-    return { path: filePath, action: 'skipped', reason: 'malformed JSON' };
+    return unparsedOutcome(filePath);
   }
-  const plugin = Array.isArray(config.plugin) ? config.plugin : [];
-  const rewritten = plugin.map((spec) => {
-    const value = Array.isArray(spec) ? spec[0] : spec;
-    if (typeof value !== 'string') return spec;
-    const owned = /(^|[/\\])\.?opencode[/\\]plugins[/\\]loam\.js$/u.test(value)
-      || /(^|[/\\])plugins[/\\]loam\.js$/u.test(value);
-    if (!owned) return spec;
-    return Array.isArray(spec) ? [stablePath, spec[1]] : stablePath;
-  });
-  if (JSON.stringify(rewritten) === JSON.stringify(plugin)) return { path: filePath, action: 'unchanged' };
-  const merged = await mergeJsonConfig({
-    filePath,
-    update: (current) => ({ ...current, plugin: rewritten }),
-  });
-  return { ...merged, path: filePath, action: 'rewritten' };
+  if (!config || typeof config !== 'object' || Array.isArray(config)) {
+    return unparsedOutcome(filePath);
+  }
+  const filtered = {};
+  for (const key of ['plugin', 'plugins']) {
+    if (!Array.isArray(config[key])) continue;
+    const kept = stripOwnedPluginEntries(config[key], stablePath, home);
+    if (kept.length !== config[key].length) filtered[key] = kept;
+  }
+  if (Object.keys(filtered).length === 0) return { path: filePath, action: 'unchanged' };
+  try {
+    const merged = await mergeJsonConfig({
+      filePath,
+      update: (current) => ({ ...current, ...filtered }),
+      dedupe: false,
+    });
+    return { ...merged, path: filePath, action: 'removed' };
+  } catch (error) {
+    // Policy-owned or unwritable config: never abort a teardown/setup over it.
+    if (error instanceof ConfigError) {
+      const reason = error.message.startsWith('policy-owned config') ? POLICY_OWNED_REASON : error.message;
+      return { path: filePath, action: 'skipped', reason };
+    }
+    throw error;
+  }
 }
 
 export async function installHarnesses({
@@ -507,7 +569,16 @@ export async function installHarnesses({
   const affectedFiles = Object.entries(detected)
     .filter(([, harness]) => harness.state !== 'absent')
     .flatMap(([id]) => {
-      if (id === 'opencode') return ['loam.js', 'loam.mjs'].map((name) => join(home, '.config', 'opencode', 'plugins', name));
+      if (id === 'opencode') {
+        const configDir = join(home, '.config', 'opencode');
+        return [
+          ...['loam.js', 'loam.mjs'].map((name) => join(configDir, 'plugins', name)),
+          // The reconcile step may rewrite either config; a later harness
+          // failure must restore it byte-for-byte.
+          join(configDir, 'opencode.json'),
+          join(configDir, 'opencode.jsonc'),
+        ];
+      }
       const configPath = join(home, id === 'claude' ? '.claude' : id === 'codex' ? '.codex' : '.cursor', id === 'claude' ? 'settings.json' : 'hooks.json');
       if (id !== 'codex') return [configPath];
       const { profilePath, backupPath } = codexAgentPaths(home);
@@ -545,10 +616,19 @@ export async function installHarnesses({
         const source = await readFile(join(adapterRoot, 'opencode.mjs'), 'utf8');
         await writeAtomicFile(stablePath, renderOpenCodePlugin(source, runtimePath));
         await rm(join(dirname(stablePath), 'loam.mjs'), { force: true });
-        // #88: a stale repo-local plugin entry in opencode.json would point
-        // OpenCode at a nonexistent file; rewrite it to the stable global path.
-        await reconcileOpenCodePluginEntry(home, stablePath);
-        result[id] = { ...harness, state: 'ready', path: stablePath, versionRoot: assets.versionRoot };
+        // Auto-discovery loads the adapter; a config entry naming it is
+        // redundant on 1.x and rejected on 2.x, so remove it (never add one).
+        const reconciled = await reconcileOpenCodePluginEntry(home, stablePath);
+        if (reconciled.backupPath) backupPaths.push(reconciled.backupPath);
+        result[id] = {
+          ...harness,
+          state: 'ready',
+          path: stablePath,
+          versionRoot: assets.versionRoot,
+          ...(reconciled.action === 'skipped'
+            ? { warnings: [{ kind: 'opencode_config_skipped', detail: reconciled.path, reason: reconciled.reason }] }
+            : {}),
+        };
       } else if (id === 'claude') {
         const config = await installClaude({
           home,
