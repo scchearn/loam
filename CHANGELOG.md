@@ -6,7 +6,11 @@ All notable changes to loam are documented here. This file follows
 
 ## [Unreleased]
 
-Existing OpenCode users must re-run `npx @scchearn/loam setup` after updating.
+## [1.6.0]
+
+Plugin 1.6.0 adds OpenCode 2.x; the runtime stays 1.5.6. Existing OpenCode
+users must re-run `npx @scchearn/loam setup` after updating, so the new plugin
+file is written and loam's old `opencode.json` entry is removed.
 
 ### Added
 
