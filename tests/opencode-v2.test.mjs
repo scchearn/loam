@@ -472,9 +472,14 @@ async function buildWakeSetup({
   } finally {
     console.error = original;
   }
+  // The adapter's bounded-wait timers are unref'd (a plugin must never keep the
+  // host alive). Tests that hang a promise on purpose would then leave Node with
+  // an empty event loop before the bound fires (Node 22 cancels the whole file),
+  // so hold a ref'd keep-alive while the awaited step runs.
   const withStderr = async (fn) => {
     console.error = (...args) => { lines.push(args.join(' ')); };
-    try { return await fn(); } finally { console.error = original; }
+    const keepAlive = setInterval(() => {}, 1000);
+    try { return await fn(); } finally { clearInterval(keepAlive); console.error = original; }
   };
   return {
     hooks, listeners, synthCalls, promptCalls, getCalls, subscribeCalls, calls, lines, cleanup,
